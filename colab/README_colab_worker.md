@@ -20,3 +20,6 @@ COLAB_TIMEOUT_SECONDS=180
 ```
 
 При выключенном Colab достаточно переключить `COMPUTE_BACKEND=local_cpu` в `.env`: все автотесты и легкий CatBoost-движок продолжат работать автономно на CPU ноутбука.
+
+## Готовый ноутбук Google Colab
+Для быстрого запуска GPU-воркера (`TabPFN v2` + `CatBoost` + `MAPIE v1` + `LedoitWolfKnnOODDetector`) через Cloudflare Quick Tunnel откройте в Google Colab ноутбук [`colab/formsynth_gpu_worker.ipynb`](formsynth_gpu_worker.ipynb) (среда выполнения `T4 GPU` или `L4 GPU`).

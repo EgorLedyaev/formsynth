@@ -13,7 +13,7 @@ from ml_core.schemas.formulation import RetrotestRequest
 from sqlalchemy import select
 
 from app.core.config import get_settings
-from app.db.models import BackgroundJob
+from app.db.models import BackgroundJob, RetrotestRun
 from app.db.session import create_engine_and_sessionmaker, get_database_url, get_tenant_session
 from app.workers.celery_app import celery_app
 
@@ -35,6 +35,7 @@ async def _execute_retrotest(
     tenant_id: UUID,
     project_id: UUID,
     job_id: UUID,
+    run_id: UUID | None,
     retrotest_payload: dict[str, Any],
 ) -> dict[str, Any]:
     settings = get_settings()
@@ -54,7 +55,22 @@ async def _execute_retrotest(
                 job.status = "RUNNING"
                 job.progress_pct = 15
 
+            if run_id is not None:
+                run = (
+                    await session.execute(
+                        select(RetrotestRun).where(
+                            RetrotestRun.id == run_id,
+                            RetrotestRun.project_id == project_id,
+                            RetrotestRun.tenant_id == tenant_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if run is not None:
+                    run.status = "RUNNING"
+                    run.error_message = None
+
         try:
+            # Strict Pydantic validation with extra="forbid" guarantees zero PII leaves boundary
             request = RetrotestRequest.model_validate(retrotest_payload)
             backend = get_compute_backend(
                 settings.compute_backend,
@@ -77,8 +93,33 @@ async def _execute_retrotest(
                 if job is not None:
                     job.status = "SUCCEEDED"
                     job.progress_pct = 100
-                    job.result_json = result_dict
+                    job.result_json = {
+                        "run_id": str(run_id) if run_id is not None else None,
+                        "mode": result_dict["mode"],
+                        "alpha": result_dict["alpha"],
+                        "model_version": result_dict["model_version"],
+                        "metrics": result_dict["metrics"],
+                        "ood_summary": result_dict["ood_summary"],
+                    }
                     job.error_message = None
+
+                if run_id is not None:
+                    run = (
+                        await session.execute(
+                            select(RetrotestRun).where(
+                                RetrotestRun.id == run_id,
+                                RetrotestRun.project_id == project_id,
+                                RetrotestRun.tenant_id == tenant_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if run is not None:
+                        run.status = "SUCCEEDED"
+                        run.model_version = response.model_version
+                        run.metrics_json = result_dict["metrics"]
+                        run.predictions_json = result_dict["predictions"]
+                        run.ood_summary_json = result_dict["ood_summary"]
+                        run.error_message = None
 
             return result_dict
         except Exception as exc:
@@ -94,6 +135,20 @@ async def _execute_retrotest(
                 if job is not None:
                     job.status = "FAILED"
                     job.error_message = str(exc)
+
+                if run_id is not None:
+                    run = (
+                        await err_sess.execute(
+                            select(RetrotestRun).where(
+                                RetrotestRun.id == run_id,
+                                RetrotestRun.project_id == project_id,
+                                RetrotestRun.tenant_id == tenant_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if run is not None:
+                        run.status = "FAILED"
+                        run.error_message = str(exc)
             raise
     finally:
         await engine.dispose()
@@ -106,6 +161,7 @@ def run_retrotest_task(
     project_id: str,
     job_id: str,
     retrotest_payload: dict[str, Any],
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Run blind retrotesting through the configured hybrid ComputeBackend."""
     return _run_async_in_clean_loop(
@@ -113,6 +169,7 @@ def run_retrotest_task(
             tenant_id=UUID(tenant_id),
             project_id=UUID(project_id),
             job_id=UUID(job_id),
+            run_id=UUID(run_id) if run_id is not None else None,
             retrotest_payload=retrotest_payload,
         )
     )

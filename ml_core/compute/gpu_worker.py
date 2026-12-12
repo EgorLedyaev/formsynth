@@ -22,6 +22,8 @@ from ml_core.schemas.formulation import (
 )
 from ml_core.schemas.molecules import MoleculeGenerateRequest, MoleculeGenerateResponse
 
+GPU_WORKER_MODEL_VERSION = "gpu-tabpfn-catboost-mapie-v1"
+
 
 def _has_torch_package() -> bool:
     """Check whether PyTorch is installed without importing torch or torch.cuda."""
@@ -78,12 +80,14 @@ class GPUWorkerBackend(ComputeBackend):
 
     def run_retrotest(self, request: RetrotestRequest) -> RetrotestResponse:
         self._require_gpu_runtime()
-        raise UnsupportedBackendOperationError(
-            "GPU-accelerated TabPFN v2 retrotesting on gpu_worker is scheduled for Stage 2 "
-            "deployment; use local_cpu or colab_remote in Stage 0.",
-            operation="run_retrotest",
-            backend=self.backend_type.value,
-            planned_stage="Stage 2",
+        # Lazy import inside GPU runtime execution path to preserve zero-torch import invariant.
+        from ml_core.formulation.retrotest import run_blind_retrotest  # noqa: PLC0415
+
+        return run_blind_retrotest(
+            request,
+            use_tabpfn=True,
+            device="cuda",
+            model_version=GPU_WORKER_MODEL_VERSION,
         )
 
     def run_optimize(self, request: OptimizeRequest) -> OptimizeResponse:

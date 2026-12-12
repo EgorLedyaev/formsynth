@@ -24,6 +24,8 @@ MatchMethod = Literal["exact", "normalized", "token_fuzzy", "manual"]
 CensoredFlag = Literal["lt", "gt"]
 JobQueueName = Literal["cpu_etl", "gpu_compute"]
 JobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
+OodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OOD_HIGH_RISK"]
+SplitMode = Literal["kfold", "time_split"]
 
 
 # --- Health ---
@@ -405,3 +407,85 @@ class BackgroundJobOut(BaseModel):
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+# --- Blind Retrotesting (Stage 2) ---
+
+
+class RetrotestRunCreate(BaseModel):
+    mode: SplitMode = "kfold"
+    alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
+    n_splits: int = Field(default=5, ge=2, le=20)
+    target_names: list[str] | None = None
+    exclude_mass_balance_errors: bool = False
+
+
+class RetrotestRunAcceptedOut(BaseModel):
+    run_id: UUID
+    job_id: UUID
+    celery_task_id: str | None
+    queue: Literal["gpu_compute"] = "gpu_compute"
+    status: JobStatus
+
+
+class RetrotestMetricOut(BaseModel):
+    property_name: str
+    r2: float
+    mae: float
+    rmse: float
+    picp: float
+    baseline_r2: float
+    baseline_mae: float
+    n_evaluated: int
+
+
+class OodSummaryOut(BaseModel):
+    p90_threshold: float
+    p97_threshold: float
+    in_domain_count: int
+    borderline_count: int
+    ood_high_risk_count: int
+
+
+class RetrotestPointOut(BaseModel):
+    row_index: int
+    batch_id: UUID | None
+    batch_code: str
+    experiment_date: date | None
+    y_true: float
+    y_hat: float
+    y_low: float
+    y_high: float
+    alpha: float
+    abs_error: float
+    rel_error_pct: float | None
+    inside_interval: bool
+    ood_status: OodStatus | None
+    ood_distance: float | None
+    is_censored: bool
+
+
+class RetrotestRunSummaryOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    job_id: UUID | None
+    mode: SplitMode
+    alpha: float
+    n_splits: int
+    compute_backend: ComputeBackendMode
+    model_version: str | None
+    status: JobStatus
+    n_batches_used: int
+    n_excluded_batches: int
+    target_names: list[str]
+    metrics: list[RetrotestMetricOut]
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RetrotestRunDetailOut(RetrotestRunSummaryOut):
+    feature_names: list[str]
+    ood_summary: OodSummaryOut | None
+    predictions: dict[str, list[RetrotestPointOut]]
+    top_errors: dict[str, list[RetrotestPointOut]]

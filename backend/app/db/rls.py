@@ -30,6 +30,7 @@ RLS_TABLES: tuple[str, ...] = (
     "synonym_audit_logs",
     "molecules",
     "background_jobs",
+    "retrotest_runs",
 )
 
 ALL_RLS_TABLES: tuple[str, ...] = (TENANTS_TABLE, *RLS_TABLES)

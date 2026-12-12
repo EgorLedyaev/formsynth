@@ -23,6 +23,8 @@ export type JobStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
 
 export type OodStatus = "IN_DOMAIN" | "BORDERLINE" | "OOD_HIGH_RISK";
 
+export type SplitMode = "kfold" | "time_split";
+
 export interface HealthResponse {
   status: "ok" | "degraded";
   db: string;
@@ -319,6 +321,85 @@ export interface BackgroundJobOut {
   error_message: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface RetrotestRunCreate {
+  mode: SplitMode;
+  alpha?: number;
+  n_splits?: number;
+  target_names?: string[] | null;
+  exclude_mass_balance_errors?: boolean;
+}
+
+export interface RetrotestRunAcceptedOut {
+  run_id: string;
+  job_id: string;
+  celery_task_id: string | null;
+  queue: "gpu_compute";
+  status: JobStatus;
+}
+
+export interface RetrotestMetricOut {
+  property_name: string;
+  r2: number;
+  mae: number;
+  rmse: number;
+  picp: number;
+  baseline_r2: number;
+  baseline_mae: number;
+  n_evaluated: number;
+}
+
+export interface OodSummaryOut {
+  p90_threshold: number;
+  p97_threshold: number;
+  in_domain_count: number;
+  borderline_count: number;
+  ood_high_risk_count: number;
+}
+
+export interface RetrotestPointOut {
+  row_index: number;
+  batch_id: string | null;
+  batch_code: string;
+  experiment_date: string | null;
+  y_true: number;
+  y_hat: number;
+  y_low: number;
+  y_high: number;
+  alpha: number;
+  abs_error: number;
+  rel_error_pct: number | null;
+  inside_interval: boolean;
+  ood_status: OodStatus | null;
+  ood_distance: number | null;
+  is_censored: boolean;
+}
+
+export interface RetrotestRunSummaryOut {
+  id: string;
+  project_id: string;
+  job_id: string | null;
+  mode: SplitMode;
+  alpha: number;
+  n_splits: number;
+  compute_backend: ComputeBackendMode;
+  model_version: string | null;
+  status: JobStatus;
+  n_batches_used: number;
+  n_excluded_batches: number;
+  target_names: string[];
+  metrics: RetrotestMetricOut[];
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RetrotestRunDetailOut extends RetrotestRunSummaryOut {
+  feature_names: string[];
+  ood_summary: OodSummaryOut | null;
+  predictions: Record<string, RetrotestPointOut[]>;
+  top_errors: Record<string, RetrotestPointOut[]>;
 }
 
 export interface VerticalOption {

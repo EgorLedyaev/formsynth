@@ -198,8 +198,9 @@ class RetrotestRequest(BaseModel):
 
     feature_names: list[str] = Field(min_length=1)
     target_names: list[str] = Field(min_length=1)
-    X: list[list[float]]
+    X: list[list[float | None]]
     y: dict[str, list[float | None]]
+    censored_masks: dict[str, list[bool]] | None = None
     dates: list[date | None] | None = None
     mode: SplitMode = SplitMode.KFOLD
     alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
@@ -220,12 +221,16 @@ class RetrotestRequest(BaseModel):
                 raise ValueError(
                     f"Row {row_idx} in X has width {len(row)}, expected {n_features}."
                 )
-            if not all(math.isfinite(val) for val in row):
-                raise ValueError(f"Row {row_idx} in X contains non-finite values.")
+            for col_idx, val in enumerate(row):
+                if val is not None and not math.isfinite(val):
+                    raise ValueError(
+                        f"Row {row_idx}, col {col_idx} in X contains non-finite value."
+                    )
 
         if len(set(self.target_names)) != len(self.target_names):
             raise ValueError("RetrotestRequest.target_names must be unique.")
 
+        valid_target_set = set(self.target_names)
         missing_targets = [name for name in self.target_names if name not in self.y]
         if missing_targets:
             raise ValueError(f"Targets missing from y mapping: {missing_targets}.")
@@ -239,6 +244,19 @@ class RetrotestRequest(BaseModel):
                 if val is not None and not math.isfinite(val):
                     raise ValueError(
                         f"Target '{target_name}' contains non-finite value at row {idx}."
+                    )
+
+        if self.censored_masks is not None:
+            for target_name, mask in self.censored_masks.items():
+                if target_name not in valid_target_set:
+                    raise ValueError(
+                        f"censored_masks contains unknown target '{target_name}'; "
+                        f"expected one of {self.target_names}."
+                    )
+                if len(mask) != n_rows:
+                    raise ValueError(
+                        f"censored_masks['{target_name}'] has length {len(mask)}, "
+                        f"expected {n_rows}."
                     )
 
         if self.dates is not None and len(self.dates) != n_rows:
@@ -260,6 +278,40 @@ class RetrotestPredictionPoint(BaseModel):
     row_index: int = Field(ge=0)
     y_true: float
     y_pred: PropertyPredictionInterval
+    ood_status: OODStatus | None = None
+    ood_distance: float | None = Field(default=None, ge=0.0)
+    is_censored: bool = False
+
+    @model_validator(mode="after")
+    def _validate_finite_fields(self) -> RetrotestPredictionPoint:
+        if not math.isfinite(self.y_true):
+            raise ValueError(f"y_true must be finite (got {self.y_true}).")
+        if self.ood_distance is not None and not math.isfinite(self.ood_distance):
+            raise ValueError(f"ood_distance must be finite (got {self.ood_distance}).")
+        return self
+
+
+class OODSummarySchema(BaseModel):
+    """Out-of-distribution threshold and domain coverage summary for a retrotest run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    p90_threshold: float = Field(ge=0.0)
+    p97_threshold: float = Field(ge=0.0)
+    in_domain_count: int = Field(ge=0)
+    borderline_count: int = Field(ge=0)
+    ood_high_risk_count: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_thresholds(self) -> OODSummarySchema:
+        if not (math.isfinite(self.p90_threshold) and math.isfinite(self.p97_threshold)):
+            raise ValueError("OOD thresholds p90_threshold and p97_threshold must be finite.")
+        if self.p97_threshold < self.p90_threshold:
+            raise ValueError(
+                f"OOD p97_threshold ({self.p97_threshold}) must be >= "
+                f"p90_threshold ({self.p90_threshold})."
+            )
+        return self
 
 
 class RetrotestMetricRow(BaseModel):
@@ -287,6 +339,7 @@ class RetrotestResponse(BaseModel):
     model_version: str = Field(min_length=1)
     metrics: list[RetrotestMetricRow]
     predictions: dict[str, list[RetrotestPredictionPoint]]
+    ood_summary: OODSummarySchema | None = None
 
 
 class OptimizeRequest(BaseModel):

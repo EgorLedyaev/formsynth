@@ -23,8 +23,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from ml_core.compute.local_cpu import LocalCPUBackend
 from ml_core.contracts.errors import (
     ComputeBackendError,
+    ComputeBackendUnavailableError,
     UnsupportedBackendOperationError,
 )
+from ml_core.formulation.retrotest import run_blind_retrotest
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
     OptimizeRequest,
@@ -33,6 +35,9 @@ from ml_core.schemas.formulation import (
     RetrotestResponse,
 )
 from ml_core.schemas.molecules import MoleculeGenerateRequest, MoleculeGenerateResponse
+
+COLAB_GPU_MODEL_VERSION = "colab-tabpfn-catboost-mapie-v1"
+COLAB_CPU_MODEL_VERSION = "colab-cpu-catboost-et-hgb-mapie-v1"
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _cpu_fallback = LocalCPUBackend()
@@ -79,10 +84,27 @@ def _detect_runtime_device() -> tuple[str, str | None, float | None]:
     return "cuda", str(props.name), vram_gb
 
 
+def _resolve_retrotest_runtime() -> tuple[bool, str, str]:
+    """Resolve Stage 2 retrotest runtime lazily without top-level torch/tabpfn imports.
+
+    Returns ``(use_tabpfn, device, model_version)``:
+    - Uses ``TabPFN v2 + CatBoost + MAPIE v1`` on CUDA when both CUDA and ``tabpfn`` exist.
+    - Falls back cleanly to the CPU surrogate ensemble otherwise (e.g. local unit tests).
+    """
+    device, _, _ = _detect_runtime_device()
+    has_tabpfn = importlib.util.find_spec("tabpfn") is not None
+    if device == "cuda" and has_tabpfn:
+        return True, "cuda", COLAB_GPU_MODEL_VERSION
+    return False, "cpu", COLAB_CPU_MODEL_VERSION
+
+
 app = FastAPI(
     title="FormSynth Colab GPU Worker",
-    version="0.1.0",
-    description="Thin authenticated GPU compute worker for FormSynth hybrid development.",
+    version="0.2.0",
+    description=(
+        "Thin authenticated GPU compute worker for FormSynth Stage 2 Formulation Engine "
+        "(TabPFN v2 + CatBoost + MAPIE v1 + LedoitWolfKnnOODDetector)."
+    ),
 )
 
 
@@ -110,8 +132,19 @@ def health() -> WorkerHealthResponse:
 )
 def run_retrotest(request: RetrotestRequest) -> RetrotestResponse:
     """Execute blind retrotest on numeric matrix X and target dictionary y."""
+    use_tabpfn, device, model_version = _resolve_retrotest_runtime()
     try:
-        return _cpu_fallback.run_retrotest(request)
+        return run_blind_retrotest(
+            request,
+            use_tabpfn=use_tabpfn,
+            device=device,
+            model_version=model_version,
+        )
+    except ComputeBackendUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     except ComputeBackendError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

@@ -18,6 +18,10 @@ import type {
   ProjectCreate,
   ProjectOut,
   RefreshResponse,
+  RetrotestRunAcceptedOut,
+  RetrotestRunCreate,
+  RetrotestRunDetailOut,
+  RetrotestRunSummaryOut,
   TargetSpecCreate,
   TargetSpecOut,
   TargetSpecUpdate,
@@ -229,6 +233,50 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return parsed as T;
 }
 
+async function requestBlob(path: string, retryOn401 = true): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const token = getStoredAccessToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: "GET",
+      headers,
+    });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error
+        ? `Нет соединения с API (${API_BASE_URL}): ${err.message}`
+        : `Нет соединения с API (${API_BASE_URL})`;
+    throw new ApiError(0, message, null);
+  }
+
+  if (response.status === 401 && retryOn401) {
+    const refreshed = await attemptTokenRefresh();
+    if (refreshed) {
+      return requestBlob(path, false);
+    }
+    clearTokens();
+    if (onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+    }
+  }
+
+  if (!response.ok) {
+    const parsed = await parseResponseBody(response);
+    throw new ApiError(
+      response.status,
+      extractErrorDetail(parsed, response.status),
+      parsed,
+    );
+  }
+
+  return response.blob();
+}
+
 export const apiClient = {
   getHealth(): Promise<HealthResponse> {
     return request<HealthResponse>("/health", { auth: false, retryOn401: false });
@@ -438,5 +486,43 @@ export const apiClient = {
 
   getJob(jobId: string): Promise<BackgroundJobOut> {
     return request<BackgroundJobOut>(`/api/v1/jobs/${jobId}`);
+  },
+
+  startRetrotest(
+    projectId: string,
+    payload: RetrotestRunCreate,
+  ): Promise<RetrotestRunAcceptedOut> {
+    return request<RetrotestRunAcceptedOut>(
+      `/api/v1/projects/${projectId}/retrotest`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  listRetrotests(projectId: string): Promise<RetrotestRunSummaryOut[]> {
+    return request<RetrotestRunSummaryOut[]>(
+      `/api/v1/projects/${projectId}/retrotest`,
+    );
+  },
+
+  getRetrotest(
+    projectId: string,
+    runId: string,
+  ): Promise<RetrotestRunDetailOut> {
+    return request<RetrotestRunDetailOut>(
+      `/api/v1/projects/${projectId}/retrotest/${runId}`,
+    );
+  },
+
+  downloadRetrotestReport(
+    projectId: string,
+    runId: string,
+    format: "xlsx" | "pdf",
+  ): Promise<Blob> {
+    return requestBlob(
+      `/api/v1/projects/${projectId}/retrotest/${runId}/export?format=${format}`,
+    );
   },
 };

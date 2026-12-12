@@ -17,6 +17,7 @@ import { EtlMappingPage } from "./pages/EtlMappingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MaterialsEditorPage } from "./pages/MaterialsEditorPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
+import { RetrotestPage } from "./pages/RetrotestPage";
 
 const ACTIVE_PROJECT_STORAGE_KEY = "formsynth_active_project_id";
 
@@ -189,6 +190,17 @@ export function App() {
           <div className="panel">
             <div className="empty-state">
               Выберите или создайте проект в разделе «Проекты», чтобы настроить сырьё и допуски ГОСТ/ТУ.
+            </div>
+          </div>
+        ))}
+
+      {route === "retrotest" &&
+        (activeProject !== null ? (
+          <RetrotestPage project={activeProject} onJobsUpdated={refreshJobs} />
+        ) : (
+          <div className="panel">
+            <div className="empty-state">
+              Выберите или создайте проект в разделе «Проекты», чтобы запустить слепой ретро-тест и валидацию модели.
             </div>
           </div>
         ))}

@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for FormSynth (17 multi-tenant tables)."""
+"""SQLAlchemy 2.0 ORM models for FormSynth (18 multi-tenant tables)."""
 
 from __future__ import annotations
 
@@ -795,6 +795,105 @@ class BackgroundJob(Base):
         server_default=text("0"),
     )
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+
+class RetrotestRun(Base):
+    """Persisted blind retrotest execution, conformal intervals, OOD summary, and local ID map."""
+
+    __tablename__ = "retrotest_runs"
+    __table_args__ = (
+        CheckConstraint("mode IN ('kfold', 'time_split')", name="mode_valid"),
+        CheckConstraint("alpha > 0 AND alpha < 1", name="alpha_valid"),
+        CheckConstraint("n_splits >= 2 AND n_splits <= 20", name="n_splits_valid"),
+        CheckConstraint(
+            "compute_backend IN ('local_cpu', 'colab_remote', 'gpu_worker')",
+            name="compute_backend_valid",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED')",
+            name="status_valid",
+        ),
+        Index("ix_retrotest_runs_tenant_project", "tenant_id", "project_id"),
+        Index("ix_retrotest_runs_project_id", "project_id"),
+        Index("ix_retrotest_runs_job_id", "job_id"),
+        Index("ix_retrotest_runs_created_by", "created_by"),
+        Index("ix_retrotest_runs_project_created_at", "project_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    job_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("background_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    alpha: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.10,
+        server_default=text("0.10"),
+    )
+    n_splits: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=5,
+        server_default=text("5"),
+    )
+    compute_backend: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="PENDING",
+        server_default=text("'PENDING'"),
+    )
+    n_batches_used: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    n_excluded_batches: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    feature_names_json: Mapped[list[str] | None] = mapped_column(JSONBType, nullable=True)
+    target_names_json: Mapped[list[str] | None] = mapped_column(JSONBType, nullable=True)
+    batch_id_map_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    metrics_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONBType, nullable=True)
+    predictions_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    ood_summary_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
