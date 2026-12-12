@@ -169,6 +169,7 @@ export function App() {
           loading={loadingProjects}
           onSelectProject={handleSelectProject}
           onProjectCreated={handleProjectCreated}
+          onJobsUpdated={refreshJobs}
           onNavigate={setRoute}
         />
       )}

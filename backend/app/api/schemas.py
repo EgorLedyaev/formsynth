@@ -27,6 +27,7 @@ JobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
 OodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OOD_HIGH_RISK"]
 SplitMode = Literal["kfold", "time_split"]
 GoalComplianceStatus = Literal["PASS", "RISK"]
+DataProvenance = Literal["open_real_lab", "synthetic_demo"]
 
 
 # --- Health ---
@@ -596,3 +597,42 @@ class ActiveLearningFeedbackOut(BaseModel):
     batch_ids: list[UUID]
     linked_candidate_codes: list[str]
     next_run: OptimizationRunAcceptedOut | None = None
+
+
+# --- Demo Templates & Benchmark Projects (Stage 3.5) ---
+
+
+class DemoTemplateOut(BaseModel):
+    template_id: str
+    title: str
+    vertical: str
+    description: str
+    data_provenance: DataProvenance
+    source_name: str
+    source_url: str | None
+    license: str
+    n_batches_demo: int
+    n_batches_full: int
+    ingredient_count: int
+    target_names: list[str]
+    has_forbidden_pairs: bool
+    highlights: list[str]
+
+
+class CreateDemoProjectRequest(BaseModel):
+    project_name: str | None = Field(default=None, max_length=255)
+    run_retrotest: bool = True
+    run_optimization: bool = True
+    retrotest_mode: SplitMode = "kfold"
+    n_candidates: int = Field(default=8, ge=5, le=15)
+
+
+class CreateDemoProjectResponse(BaseModel):
+    project: ProjectOut
+    template_id: str
+    data_provenance: DataProvenance
+    imported_ingredients: int
+    imported_batches: int
+    imported_targets: int
+    retrotest_run: RetrotestRunAcceptedOut | None = None
+    optimization_run: OptimizationRunAcceptedOut | None = None

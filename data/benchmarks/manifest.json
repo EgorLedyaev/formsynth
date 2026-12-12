@@ -1,0 +1,183 @@
+{
+  "schema_version": "1.0",
+  "notes": "All three open_real_lab benchmarks are derived directly from verified CC BY 4.0 laboratory repositories with exact physical mass-fraction normalization (sum = 100.0 wt%). Wholesale prices in prices_limits.csv represent Russian industrial reference assumptions (RUB/kg) for multi-objective cost-vs-property Pareto optimization. For UCI concrete datasets without calendar dates, deterministic sequential campaign dates starting 2024-01-01 are assigned solely for reproducible time_split ordering; WBM Drilling Fluids uses real laboratory Test_Date (2023-01-10 to 2024-12-20).",
+  "templates": [
+    {
+      "template_id": "concrete_compressive_uci",
+      "title": "Высокопрочный бетон (UCI Concrete Strength)",
+      "vertical": "coatings_construction",
+      "description": "Реальные лабораторные испытания 7-компонентных бетонных смесей (цемент, доменный шлак, зола-унос, вода, суперпластификатор, щебень, песок) с возрастом твердения от 1 до 365 сут. Массовые расходы (кг/м³) пересчитаны в точные массовые доли (Σ = 100%).",
+      "data_provenance": "open_real_lab",
+      "source_name": "I-Cheng Yeh (1998), UCI Machine Learning Repository (ID 165)",
+      "source_url": "https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 1030,
+      "ingredient_count": 7,
+      "ingredient_codes": [
+        "CEMENT_OPC",
+        "SLAG_GGBS",
+        "FLY_ASH",
+        "WATER",
+        "SUPERPLASTICIZER",
+        "COARSE_AGGR",
+        "FINE_AGGR"
+      ],
+      "process_param_columns": [
+        "Возраст твердения, сут"
+      ],
+      "target_names": [
+        "Прочность при сжатии, МПа"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_campaign_index_2024_01_01",
+      "highlights": [
+        "Реальные лабораторные данные (1 030 замесов, демо-срез N=80, CC BY 4.0)",
+        "Сильная нелинейность гидратации: водоцементное отношение + возраст твердения",
+        "Оптимизация себестоимости смеси при целевой прочности ≥ 40 МПа (класс B30)"
+      ],
+      "files": {
+        "raw": "data/benchmarks/concrete_compressive_uci/raw_Concrete_Data.xls",
+        "normalized_batches": "data/benchmarks/concrete_compressive_uci/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/concrete_compressive_uci/demo_slice.csv",
+        "prices_limits": "data/benchmarks/concrete_compressive_uci/prices_limits.csv",
+        "targets": "data/benchmarks/concrete_compressive_uci/targets.json"
+      }
+    },
+    {
+      "template_id": "wbm_drilling_fluids_zenodo",
+      "title": "Буровые растворы на водной основе (WBM API RP 13B-1)",
+      "vertical": "petrochem_specialties",
+      "description": "Двухлетняя лабораторная кампания (2023–2024, ISO/IEC 17025) по реологии и фильтрации 12-компонентных буровых растворов (бентонит, барит, КМЦ, ПАЦ, ксантан, KCl/NaCl, смазка) при температурах 25–150 °C. Концентрации ppb пересчитаны в wt% по стандарту API RP 13B-1.",
+      "data_provenance": "open_real_lab",
+      "source_name": "RIPI & PUT Laboratory Campaign (2023–2024), Zenodo DOI 10.5281/zenodo.21868871",
+      "source_url": "https://doi.org/10.5281/zenodo.21868871",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 620,
+      "ingredient_count": 12,
+      "ingredient_codes": [
+        "WATER_BASE",
+        "BENTONITE",
+        "BARITE",
+        "CMC_HV",
+        "CMC_LV",
+        "PAC_R",
+        "PAC_L",
+        "XCD_POLYMER",
+        "KCL",
+        "NACL",
+        "KOH",
+        "LUBRICANT"
+      ],
+      "process_param_columns": [
+        "Температура испытания, °C"
+      ],
+      "target_names": [
+        "Пластическая вязкость PV, сП",
+        "ДНС (Yield Point), фунт/100 фут²",
+        "Фильтрация API, мл/30 мин"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "real_laboratory_test_date",
+      "highlights": [
+        "Реальные даты испытаний (2023–2024) и 6 семейств буровых растворов (CC BY 4.0)",
+        "12 компонентов + температура испытания (25–150 °C), 3 целевых показателя API RP 13B-1",
+        "Включает левоцензурированный показатель фильтрации API (порог обнаружения 2,0 мл)"
+      ],
+      "files": {
+        "raw": "data/benchmarks/wbm_drilling_fluids_zenodo/raw_wbm_drilling_fluids.xlsx",
+        "normalized_batches": "data/benchmarks/wbm_drilling_fluids_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/wbm_drilling_fluids_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/wbm_drilling_fluids_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/wbm_drilling_fluids_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "concrete_slump_uci",
+      "title": "Реология и прочность бетона (UCI Concrete Slump, 3 цели)",
+      "vertical": "coatings_construction",
+      "description": "Многокритериальный лабораторный датасет (N=103) с тремя конфликтующими целями: 28-суточная прочность при сжатии, осадка конуса (Slump) и расплыв конуса (Flow) для 7-компонентных бетонных составов (Σ = 100 wt%).",
+      "data_provenance": "open_real_lab",
+      "source_name": "I-Cheng Yeh (2007), UCI Machine Learning Repository (ID 182)",
+      "source_url": "https://archive.ics.uci.edu/dataset/182/concrete+slump+test",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 103,
+      "n_batches_full": 103,
+      "ingredient_count": 7,
+      "ingredient_codes": [
+        "CEMENT_OPC",
+        "SLAG_GGBS",
+        "FLY_ASH",
+        "WATER",
+        "SUPERPLASTICIZER",
+        "COARSE_AGGR",
+        "FINE_AGGR"
+      ],
+      "process_param_columns": [],
+      "target_names": [
+        "Прочность при сжатии (28 сут), МПа",
+        "Осадка конуса (Slump), см",
+        "Расплыв конуса (Flow), см"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_campaign_index_2024_01_01",
+      "highlights": [
+        "Компактный реальный small-data кейс (N=103, CC BY 4.0) без синтетических строк",
+        "Классический Парето-конфликт: удобоукладываемость (Slump/Flow) против прочности 28 сут",
+        "Чистый 7-компонентный симплекс с жёстким балансом Σ = 100%"
+      ],
+      "files": {
+        "raw": "data/benchmarks/concrete_slump_uci/raw_slump_test.data",
+        "normalized_batches": "data/benchmarks/concrete_slump_uci/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/concrete_slump_uci/demo_slice.csv",
+        "prices_limits": "data/benchmarks/concrete_slump_uci/prices_limits.csv",
+        "targets": "data/benchmarks/concrete_slump_uci/targets.json"
+      }
+    },
+    {
+      "template_id": "pp_compound_synthetic",
+      "title": "ПП-компаунд с импортозамещением эластомера (Синтетический демо-стенд)",
+      "vertical": "petrochem_specialties",
+      "description": "Грязный цеховой журнал экструзии полипропиленовых компаундов ПП-Т (45 замесов, из них 2 намеренных протокольных выброса, пропуски «н/д», цензурированное «<4.0», ошибки баланса масс и несовместимая пара POE-8150 / POE-CN815) для проверки ETL и запретных пар.",
+      "data_provenance": "synthetic_demo",
+      "source_name": "FormSynth Internal ETL & Constraint Showcase Fixture",
+      "source_url": null,
+      "license": "Internal Demo Fixture",
+      "n_batches_demo": 45,
+      "n_batches_full": 45,
+      "ingredient_count": 6,
+      "ingredient_codes": [
+        "PP_01030",
+        "TALC_MT",
+        "POE_8150",
+        "POE_CN_815",
+        "AO_1010",
+        "CA_ST"
+      ],
+      "process_param_columns": [
+        "Т экструзии, °С",
+        "Шнек, об/мин"
+      ],
+      "target_names": [
+        "Удар Шарпи, кДж/м2",
+        "ПТР, г/10мин",
+        "Модуль изгиба, МПа"
+      ],
+      "has_forbidden_pairs": true,
+      "date_provenance": "synthetic_workshop_log_2025_2026",
+      "highlights": [
+        "Демонстрирует полный цикл очистки грязного Excel: синонимы, «н/д», «<4.0», выбросы",
+        "Жёсткая запретная пара импортозамещения: POE_8150 ⊥ POE_CN_815",
+        "Синтетический стенд — явно промаркирован как synthetic_demo отдельно от открытых лаб. баз"
+      ],
+      "files": {
+        "raw": "data/samples/dirty_compound_log.xlsx",
+        "normalized_batches": "data/samples/dirty_compound_log.xlsx",
+        "demo_slice": "data/samples/dirty_compound_log.xlsx",
+        "prices_limits": "data/samples/raw_prices_limits.csv",
+        "targets": null
+      }
+    }
+  ]
+}

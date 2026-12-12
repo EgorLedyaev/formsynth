@@ -507,6 +507,44 @@ export interface ActiveLearningFeedbackOut {
   next_run: OptimizationRunAcceptedOut | null;
 }
 
+export type DataProvenance = "open_real_lab" | "synthetic_demo";
+
+export interface DemoTemplateOut {
+  template_id: string;
+  title: string;
+  vertical: string;
+  description: string;
+  data_provenance: DataProvenance;
+  source_name: string;
+  source_url: string | null;
+  license: string;
+  n_batches_demo: number;
+  n_batches_full: number;
+  ingredient_count: number;
+  target_names: string[];
+  has_forbidden_pairs: boolean;
+  highlights: string[];
+}
+
+export interface CreateDemoProjectRequest {
+  project_name?: string | null;
+  run_retrotest?: boolean;
+  run_optimization?: boolean;
+  retrotest_mode?: SplitMode;
+  n_candidates?: number;
+}
+
+export interface CreateDemoProjectResponse {
+  project: ProjectOut;
+  template_id: string;
+  data_provenance: DataProvenance;
+  imported_ingredients: number;
+  imported_batches: number;
+  imported_targets: number;
+  retrotest_run: RetrotestRunAcceptedOut | null;
+  optimization_run: OptimizationRunAcceptedOut | null;
+}
+
 export interface VerticalOption {
   value: string;
   label: string;

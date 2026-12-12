@@ -42,6 +42,8 @@ RUN groupadd --gid 10001 formsynth \
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=formsynth:formsynth backend /app/backend
 COPY --chown=formsynth:formsynth ml_core /app/ml_core
+COPY --chown=formsynth:formsynth data/benchmarks /app/data/benchmarks
+COPY --chown=formsynth:formsynth data/samples /app/data/samples
 
 WORKDIR /app/backend
 USER formsynth

@@ -1,0 +1,18 @@
+[
+  {
+    "property_name": "Прочность при сжатии, МПа",
+    "unit": "МПа",
+    "min_limit": 40.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость сырья",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": 3300.0,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

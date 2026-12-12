@@ -5,6 +5,9 @@ import type {
   BatchListOut,
   BatchOut,
   BatchUpdateRequest,
+  CreateDemoProjectRequest,
+  CreateDemoProjectResponse,
+  DemoTemplateOut,
   EtlSummaryOut,
   ForbiddenPairCreate,
   ForbiddenPairOut,
@@ -312,6 +315,23 @@ export const apiClient = {
       method: "POST",
       body: payload,
     });
+  },
+
+  listDemoTemplates(): Promise<DemoTemplateOut[]> {
+    return request<DemoTemplateOut[]>("/api/v1/demo-templates");
+  },
+
+  createProjectFromDemo(
+    templateId: string,
+    payload?: CreateDemoProjectRequest,
+  ): Promise<CreateDemoProjectResponse> {
+    return request<CreateDemoProjectResponse>(
+      `/api/v1/projects/from-demo/${encodeURIComponent(templateId)}`,
+      {
+        method: "POST",
+        body: payload ?? {},
+      },
+    );
   },
 
   listIngredients(projectId: string): Promise<IngredientOut[]> {
