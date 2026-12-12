@@ -20,6 +20,8 @@ from app.db.models import (
     EtlUpload,
     ExperimentBatch,
     Ingredient,
+    OptimizationCandidate,
+    OptimizationRun,
     Project,
     RetrotestRun,
     Tenant,
@@ -91,6 +93,10 @@ async def test_postgresql16_rls_physical_tenant_isolation(
     batch_b_id = uuid4()
     run_a_id = uuid4()
     run_b_id = uuid4()
+    opt_run_a_id = uuid4()
+    opt_run_b_id = uuid4()
+    cand_a_id = uuid4()
+    cand_b_id = uuid4()
 
     password = f"RlsTest-{secrets.token_hex(6)}!"
     pw_hash = hash_password(password)
@@ -103,7 +109,7 @@ async def test_postgresql16_rls_physical_tenant_isolation(
     seed_engine, seed_session_factory = create_engine_and_sessionmaker(seed_url)
 
     try:
-        for tid, slug, name, email, pid, iid, uid, bid, rid, code in (
+        for tid, slug, name, email, pid, iid, uid, bid, rid, orid, cid, code in (
             (
                 tenant_a_id,
                 slug_a,
@@ -114,6 +120,8 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                 upload_a_id,
                 batch_a_id,
                 run_a_id,
+                opt_run_a_id,
+                cand_a_id,
                 "A-001",
             ),
             (
@@ -126,6 +134,8 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                 upload_b_id,
                 batch_b_id,
                 run_b_id,
+                opt_run_b_id,
+                cand_b_id,
                 "B-001",
             ),
         ):
@@ -203,11 +213,54 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                         created_by=user.id,
                     )
                 )
+                await s.flush()
+                s.add(
+                    OptimizationRun(
+                        id=orid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        retrotest_run_id=rid,
+                        iteration_number=1,
+                        n_candidates=8,
+                        alpha=0.10,
+                        compute_backend="local_cpu",
+                        status="SUCCEEDED",
+                        n_training_samples=10,
+                        created_by=user.id,
+                    )
+                )
+                await s.flush()
+                s.add(
+                    OptimizationCandidate(
+                        id=cid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        run_id=orid,
+                        rank=1,
+                        candidate_code=f"FS-{code}",
+                        ingredient_shares_json={f"ING_{code}": 100.0},
+                        mass_sum_pct=100.0,
+                        process_params_json={},
+                        predictions_json={},
+                        compliance_json={},
+                        cost_per_ton_rub=100000.0,
+                        ood_status="IN_DOMAIN",
+                        ood_distance=0.5,
+                    )
+                )
                 await s.commit()
 
         # 3. Unset app.current_tenant_id MUST physically return 0 rows on every business table
         async with app_session_factory() as unset_sess:
-            for model_cls in (Project, Ingredient, EtlUpload, ExperimentBatch, RetrotestRun):
+            for model_cls in (
+                Project,
+                Ingredient,
+                EtlUpload,
+                ExperimentBatch,
+                RetrotestRun,
+                OptimizationRun,
+                OptimizationCandidate,
+            ):
                 rows = list((await unset_sess.execute(select(model_cls))).scalars())
                 assert len(rows) == 0, f"Unset tenant context leaked rows from {model_cls.__name__}"
 
@@ -219,12 +272,18 @@ async def test_postgresql16_rls_physical_tenant_isolation(
             upload_ids = {u.id for u in (await sess_a.execute(select(EtlUpload))).scalars()}
             batch_ids = {b.id for b in (await sess_a.execute(select(ExperimentBatch))).scalars()}
             run_ids = {r.id for r in (await sess_a.execute(select(RetrotestRun))).scalars()}
+            opt_run_ids = {o.id for o in (await sess_a.execute(select(OptimizationRun))).scalars()}
+            cand_ids = {
+                c.id for c in (await sess_a.execute(select(OptimizationCandidate))).scalars()
+            }
 
             assert proj_a_id in proj_ids and proj_b_id not in proj_ids
             assert ing_a_id in ing_ids and ing_b_id not in ing_ids
             assert upload_a_id in upload_ids and upload_b_id not in upload_ids
             assert batch_a_id in batch_ids and batch_b_id not in batch_ids
             assert run_a_id in run_ids and run_b_id not in run_ids
+            assert opt_run_a_id in opt_run_ids and opt_run_b_id not in opt_run_ids
+            assert cand_a_id in cand_ids and cand_b_id not in cand_ids
 
         # 5. FastAPI HTTP requests with Tenant A JWT via PG16 auth_lookup_user()
         monkeypatch.setenv("DATABASE_URL", test_db_url)
@@ -264,6 +323,12 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                 headers=headers_a,
             )
             assert cross_retro.status_code == 404
+
+            cross_opt = await client.get(
+                f"/api/v1/projects/{proj_b_id}/optimizations/{opt_run_b_id}",
+                headers=headers_a,
+            )
+            assert cross_opt.status_code == 404
     finally:
         # Clean up seeded test tenants
         for tid in (tenant_a_id, tenant_b_id):

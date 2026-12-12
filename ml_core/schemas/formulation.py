@@ -113,6 +113,34 @@ class GroupConstraintSchema(BaseModel):
         return self
 
 
+class ProcessParamBoundsSchema(BaseModel):
+    """Hard bounds for a continuous manufacturing process parameter (e.g., extrusion temp)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    min_value: float | None = None
+    max_value: float | None = None
+    unit: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> ProcessParamBoundsSchema:
+        if self.min_value is not None and not math.isfinite(self.min_value):
+            raise ValueError(f"ProcessParamBoundsSchema.min_value must be finite ({self.name}).")
+        if self.max_value is not None and not math.isfinite(self.max_value):
+            raise ValueError(f"ProcessParamBoundsSchema.max_value must be finite ({self.name}).")
+        if (
+            self.min_value is not None
+            and self.max_value is not None
+            and self.min_value > self.max_value
+        ):
+            raise ValueError(
+                f"ProcessParamBoundsSchema '{self.name}' min_value ({self.min_value}) "
+                f"must be <= max_value ({self.max_value})."
+            )
+        return self
+
+
 class TargetSpecSchema(BaseModel):
     """GOST/TU target specification for an optimization objective."""
 
@@ -356,12 +384,20 @@ class OptimizeRequest(BaseModel):
     n_candidates: int = Field(default=10, ge=5, le=15)
     alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
     mass_balance_epsilon: float = Field(default=DEFAULT_MASS_BALANCE_EPSILON, gt=0.0, le=5.0)
+    process_param_bounds: list[ProcessParamBoundsSchema] = Field(default_factory=list)
+    random_seed: int = Field(default=42, ge=0)
+    candidate_id_prefix: str = Field(default="FS-2026", min_length=1)
+    primary_property_name: str | None = None
 
     @model_validator(mode="after")
     def _validate_simplex_feasibility(self) -> OptimizeRequest:
         codes = [item.canonical_code for item in self.ingredients]
         if len(set(codes)) != len(codes):
             raise ValueError("OptimizeRequest.ingredients canonical_code values must be unique.")
+
+        proc_names = [item.name for item in self.process_param_bounds]
+        if len(set(proc_names)) != len(proc_names):
+            raise ValueError("OptimizeRequest.process_param_bounds name values must be unique.")
 
         min_total = sum(item.min_pct for item in self.ingredients)
         max_total = sum(item.max_pct for item in self.ingredients)

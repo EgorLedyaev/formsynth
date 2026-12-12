@@ -402,6 +402,111 @@ export interface RetrotestRunDetailOut extends RetrotestRunSummaryOut {
   top_errors: Record<string, RetrotestPointOut[]>;
 }
 
+export type GoalComplianceStatus = "PASS" | "RISK";
+
+export interface PredictionIntervalOut {
+  y_hat: number;
+  y_low: number;
+  y_high: number;
+  alpha: number;
+}
+
+export interface OptimizationRunCreate {
+  baseline_batch_id?: string | null;
+  baseline_cost_per_ton_rub?: number | null;
+  n_candidates?: number;
+  alpha?: number;
+  retrotest_run_id?: string | null;
+  parent_run_id?: string | null;
+  primary_property_name?: string | null;
+  exclude_mass_balance_errors?: boolean;
+}
+
+export interface OptimizationRunAcceptedOut {
+  run_id: string;
+  job_id: string;
+  celery_task_id: string | null;
+  queue: "gpu_compute";
+  status: JobStatus;
+  iteration_number: number;
+}
+
+export interface OptimizationCandidateOut {
+  id: string;
+  rank: number;
+  candidate_code: string;
+  ingredient_shares: Record<string, number>;
+  mass_sum_pct: number;
+  process_params: Record<string, number>;
+  predictions: Record<string, PredictionIntervalOut>;
+  compliance: Record<string, GoalComplianceStatus>;
+  cost_per_ton_rub: number;
+  savings_rub_per_ton: number | null;
+  savings_pct: number | null;
+  ood_status: OodStatus;
+  ood_distance: number;
+  feedback_batch_id: string | null;
+}
+
+export interface ParetoPointOut {
+  candidate_id: string;
+  is_baseline: boolean;
+  cost_per_ton_rub: number;
+  primary_property_name: string;
+  primary_property_value: number;
+  ood_status: OodStatus;
+}
+
+export interface OptimizationRunSummaryOut {
+  id: string;
+  project_id: string;
+  job_id: string | null;
+  retrotest_run_id: string | null;
+  parent_run_id: string | null;
+  iteration_number: number;
+  baseline_batch_id: string | null;
+  baseline_cost_per_ton_rub: number | null;
+  n_candidates: number;
+  alpha: number;
+  compute_backend: ComputeBackendMode;
+  model_version: string | null;
+  status: JobStatus;
+  n_training_samples: number;
+  candidate_count: number;
+  feedback_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OptimizationRunDetailOut extends OptimizationRunSummaryOut {
+  warnings: string[];
+  pareto_points: ParetoPointOut[];
+  candidates: OptimizationCandidateOut[];
+  retrotest_metrics: RetrotestMetricOut[];
+  primary_property_name: string | null;
+}
+
+export interface ActiveLearningFeedbackItemCreate {
+  candidate_code: string;
+  experiment_date?: string | null;
+  measured_properties: Record<string, number | string | null>;
+  actual_process_params?: Record<string, number | null>;
+  technologist_note?: string | null;
+}
+
+export interface ActiveLearningFeedbackRequest {
+  items: ActiveLearningFeedbackItemCreate[];
+  trigger_next_iteration?: boolean;
+}
+
+export interface ActiveLearningFeedbackOut {
+  recorded_batches: number;
+  batch_ids: string[];
+  linked_candidate_codes: string[];
+  next_run: OptimizationRunAcceptedOut | null;
+}
+
 export interface VerticalOption {
   value: string;
   label: string;

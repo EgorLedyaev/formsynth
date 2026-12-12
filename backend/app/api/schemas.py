@@ -26,6 +26,7 @@ JobQueueName = Literal["cpu_etl", "gpu_compute"]
 JobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
 OodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OOD_HIGH_RISK"]
 SplitMode = Literal["kfold", "time_split"]
+GoalComplianceStatus = Literal["PASS", "RISK"]
 
 
 # --- Health ---
@@ -489,3 +490,109 @@ class RetrotestRunDetailOut(RetrotestRunSummaryOut):
     ood_summary: OodSummaryOut | None
     predictions: dict[str, list[RetrotestPointOut]]
     top_errors: dict[str, list[RetrotestPointOut]]
+
+
+# --- Multi-Objective Optimization & Active Learning (Stage 3) ---
+
+
+class PredictionIntervalOut(BaseModel):
+    y_hat: float
+    y_low: float
+    y_high: float
+    alpha: float
+
+
+class OptimizationRunCreate(BaseModel):
+    baseline_batch_id: UUID | None = None
+    baseline_cost_per_ton_rub: float | None = Field(default=None, ge=0.0)
+    n_candidates: int = Field(default=10, ge=5, le=15)
+    alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
+    retrotest_run_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    primary_property_name: str | None = None
+    exclude_mass_balance_errors: bool = False
+
+
+class OptimizationRunAcceptedOut(BaseModel):
+    run_id: UUID
+    job_id: UUID
+    celery_task_id: str | None
+    queue: Literal["gpu_compute"] = "gpu_compute"
+    status: JobStatus
+    iteration_number: int
+
+
+class OptimizationCandidateOut(BaseModel):
+    id: UUID
+    rank: int
+    candidate_code: str
+    ingredient_shares: dict[str, float]
+    mass_sum_pct: float
+    process_params: dict[str, float]
+    predictions: dict[str, PredictionIntervalOut]
+    compliance: dict[str, GoalComplianceStatus]
+    cost_per_ton_rub: float
+    savings_rub_per_ton: float | None
+    savings_pct: float | None
+    ood_status: OodStatus
+    ood_distance: float
+    feedback_batch_id: UUID | None
+
+
+class ParetoPointOut(BaseModel):
+    candidate_id: str
+    is_baseline: bool
+    cost_per_ton_rub: float
+    primary_property_name: str
+    primary_property_value: float
+    ood_status: OodStatus
+
+
+class OptimizationRunSummaryOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    job_id: UUID | None
+    retrotest_run_id: UUID | None
+    parent_run_id: UUID | None
+    iteration_number: int
+    baseline_batch_id: UUID | None
+    baseline_cost_per_ton_rub: float | None
+    n_candidates: int
+    alpha: float
+    compute_backend: ComputeBackendMode
+    model_version: str | None
+    status: JobStatus
+    n_training_samples: int
+    candidate_count: int
+    feedback_count: int
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class OptimizationRunDetailOut(OptimizationRunSummaryOut):
+    warnings: list[str]
+    pareto_points: list[ParetoPointOut]
+    candidates: list[OptimizationCandidateOut]
+    retrotest_metrics: list[RetrotestMetricOut]
+    primary_property_name: str | None
+
+
+class ActiveLearningFeedbackItemCreate(BaseModel):
+    candidate_code: str = Field(min_length=1)
+    experiment_date: date | None = None
+    measured_properties: dict[str, float | str | None]
+    actual_process_params: dict[str, float | None] = Field(default_factory=dict)
+    technologist_note: str | None = None
+
+
+class ActiveLearningFeedbackRequest(BaseModel):
+    items: list[ActiveLearningFeedbackItemCreate] = Field(min_length=1)
+    trigger_next_iteration: bool = False
+
+
+class ActiveLearningFeedbackOut(BaseModel):
+    recorded_batches: int
+    batch_ids: list[UUID]
+    linked_candidate_codes: list[str]
+    next_run: OptimizationRunAcceptedOut | None = None

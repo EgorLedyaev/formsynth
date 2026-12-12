@@ -1,4 +1,6 @@
 import type {
+  ActiveLearningFeedbackOut,
+  ActiveLearningFeedbackRequest,
   BackgroundJobOut,
   BatchListOut,
   BatchOut,
@@ -15,6 +17,10 @@ import type {
   IngredientUpdate,
   LoginRequest,
   LoginResponse,
+  OptimizationRunAcceptedOut,
+  OptimizationRunCreate,
+  OptimizationRunDetailOut,
+  OptimizationRunSummaryOut,
   ProjectCreate,
   ProjectOut,
   RefreshResponse,
@@ -523,6 +529,75 @@ export const apiClient = {
   ): Promise<Blob> {
     return requestBlob(
       `/api/v1/projects/${projectId}/retrotest/${runId}/export?format=${format}`,
+    );
+  },
+
+  startOptimization(
+    projectId: string,
+    payload: OptimizationRunCreate,
+  ): Promise<OptimizationRunAcceptedOut> {
+    return request<OptimizationRunAcceptedOut>(
+      `/api/v1/projects/${projectId}/optimizations`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  listOptimizations(projectId: string): Promise<OptimizationRunSummaryOut[]> {
+    return request<OptimizationRunSummaryOut[]>(
+      `/api/v1/projects/${projectId}/optimizations`,
+    );
+  },
+
+  getOptimization(
+    projectId: string,
+    runId: string,
+  ): Promise<OptimizationRunDetailOut> {
+    return request<OptimizationRunDetailOut>(
+      `/api/v1/projects/${projectId}/optimizations/${runId}`,
+    );
+  },
+
+  downloadOptimizationPassport(
+    projectId: string,
+    runId: string,
+    format: "pdf" | "xlsx",
+  ): Promise<Blob> {
+    return requestBlob(
+      `/api/v1/projects/${projectId}/optimizations/${runId}/passport?format=${format}`,
+    );
+  },
+
+  submitOptimizationFeedback(
+    projectId: string,
+    runId: string,
+    payload: ActiveLearningFeedbackRequest,
+  ): Promise<ActiveLearningFeedbackOut> {
+    return request<ActiveLearningFeedbackOut>(
+      `/api/v1/projects/${projectId}/optimizations/${runId}/feedback`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  uploadOptimizationFeedbackXlsx(
+    projectId: string,
+    runId: string,
+    file: File,
+    triggerNextIteration: boolean,
+  ): Promise<ActiveLearningFeedbackOut> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return request<ActiveLearningFeedbackOut>(
+      `/api/v1/projects/${projectId}/optimizations/${runId}/feedback/upload-xlsx?trigger_next_iteration=${String(triggerNextIteration)}`,
+      {
+        method: "POST",
+        formData,
+      },
     );
   },
 };

@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for FormSynth (18 multi-tenant tables)."""
+"""SQLAlchemy 2.0 ORM models for FormSynth (20 multi-tenant tables)."""
 
 from __future__ import annotations
 
@@ -459,6 +459,7 @@ class ExperimentBatch(Base):
         Index("ix_experiment_batches_tenant_project", "tenant_id", "project_id"),
         Index("ix_experiment_batches_project_id", "project_id"),
         Index("ix_experiment_batches_upload_id", "upload_id"),
+        Index("ix_experiment_batches_source_candidate_id", "source_candidate_id"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -475,6 +476,16 @@ class ExperimentBatch(Base):
     upload_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("etl_uploads.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source_candidate_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "optimization_candidates.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_experiment_batches_source_cand_id",
+        ),
         nullable=True,
     )
     batch_code: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -913,3 +924,188 @@ class RetrotestRun(Base):
         onupdate=utcnow,
         server_default=func.now(),
     )
+
+
+class OptimizationRun(Base):
+    """Multi-objective formulation optimization run (Stage 3 Pareto + Active Learning)."""
+
+    __tablename__ = "optimization_runs"
+    __table_args__ = (
+        CheckConstraint("n_candidates >= 5 AND n_candidates <= 15", name="n_candidates_valid"),
+        CheckConstraint("alpha > 0 AND alpha < 1", name="alpha_valid"),
+        CheckConstraint("iteration_number >= 1", name="iteration_number_valid"),
+        CheckConstraint(
+            "compute_backend IN ('local_cpu', 'colab_remote', 'gpu_worker')",
+            name="compute_backend_valid",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED')",
+            name="status_valid",
+        ),
+        Index("ix_optimization_runs_tenant_project", "tenant_id", "project_id"),
+        Index("ix_optimization_runs_project_id", "project_id"),
+        Index("ix_optimization_runs_job_id", "job_id"),
+        Index("ix_optimization_runs_retrotest_run_id", "retrotest_run_id"),
+        Index("ix_optimization_runs_parent_run_id", "parent_run_id"),
+        Index("ix_optimization_runs_baseline_batch_id", "baseline_batch_id"),
+        Index("ix_optimization_runs_created_by", "created_by"),
+        Index("ix_optimization_runs_project_created_at", "project_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    job_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("background_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    retrotest_run_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("retrotest_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    parent_run_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("optimization_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    iteration_number: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+    baseline_batch_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("experiment_batches.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    baseline_cost_per_ton_rub: Mapped[float | None] = mapped_column(Float, nullable=True)
+    baseline_property_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    primary_property_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    n_candidates: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=10,
+        server_default=text("10"),
+    )
+    alpha: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.10,
+        server_default=text("0.10"),
+    )
+    compute_backend: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="PENDING",
+        server_default=text("'PENDING'"),
+    )
+    n_training_samples: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    warnings_json: Mapped[list[str] | None] = mapped_column(JSONBType, nullable=True)
+    pareto_points_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONBType, nullable=True
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+    candidates: Mapped[list[OptimizationCandidate]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="OptimizationCandidate.rank.asc()",
+    )
+
+
+class OptimizationCandidate(Base):
+    """Ranked candidate formulation obeying 100% simplex and incompatibility constraints."""
+
+    __tablename__ = "optimization_candidates"
+    __table_args__ = (
+        UniqueConstraint("run_id", "rank", name="uq_optimization_candidates_run_rank"),
+        UniqueConstraint("run_id", "candidate_code", name="uq_optimization_candidates_run_code"),
+        CheckConstraint("rank >= 1", name="rank_valid"),
+        CheckConstraint("cost_per_ton_rub >= 0", name="cost_non_negative"),
+        CheckConstraint(
+            "ood_status IN ('IN_DOMAIN', 'BORDERLINE', 'OOD_HIGH_RISK')",
+            name="ood_status_valid",
+        ),
+        CheckConstraint("ood_distance >= 0", name="ood_distance_non_negative"),
+        Index("ix_optimization_candidates_tenant_project", "tenant_id", "project_id"),
+        Index("ix_optimization_candidates_run_id", "run_id"),
+        Index("ix_optimization_candidates_feedback_batch_id", "feedback_batch_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("optimization_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    ingredient_shares_json: Mapped[dict[str, float]] = mapped_column(JSONBType, nullable=False)
+    mass_sum_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    process_params_json: Mapped[dict[str, float]] = mapped_column(JSONBType, nullable=False)
+    predictions_json: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    compliance_json: Mapped[dict[str, str]] = mapped_column(JSONBType, nullable=False)
+    cost_per_ton_rub: Mapped[float] = mapped_column(Float, nullable=False)
+    savings_rub_per_ton: Mapped[float | None] = mapped_column(Float, nullable=True)
+    savings_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ood_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    ood_distance: Mapped[float] = mapped_column(Float, nullable=False)
+    feedback_batch_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("experiment_batches.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+
+    run: Mapped[OptimizationRun] = relationship(back_populates="candidates")

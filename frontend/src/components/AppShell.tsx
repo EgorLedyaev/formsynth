@@ -8,7 +8,12 @@ import type {
 } from "../api/types";
 import { ComputeBackendBadge, JobStatusBadge } from "./StatusBadges";
 
-export type AppRoute = "projects" | "etl" | "materials" | "retrotest";
+export type AppRoute =
+  | "projects"
+  | "etl"
+  | "materials"
+  | "retrotest"
+  | "optimization";
 
 interface AppShellProps {
   user: UserOut;
@@ -29,6 +34,7 @@ const ROUTE_TITLES: Record<AppRoute, string> = {
   etl: "Загрузка журналов и ETL-диагностика",
   materials: "Справочник сырья, ограничения и допуски ГОСТ/ТУ",
   retrotest: "Слепой ретро-тест и валидация доверия",
+  optimization: "Байесовская оптимизация и Паспорт кандидатов",
 };
 
 const ROLE_LABELS: Record<UserOut["role"], string> = {
@@ -167,6 +173,15 @@ export function AppShell({
             disabled={activeProject === null}
           >
             <span>Слепой ретро-тест</span>
+          </button>
+
+          <button
+            type="button"
+            className={`rail-nav-btn ${route === "optimization" ? "is-active" : ""}`}
+            onClick={() => onNavigate("optimization")}
+            disabled={activeProject === null}
+          >
+            <span>Оптимизация и Паспорт</span>
           </button>
         </nav>
 

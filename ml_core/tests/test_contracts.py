@@ -34,6 +34,7 @@ from ml_core import (
     OODStatus,
     OptimizationDirection,
     OptimizeRequest,
+    OptimizeResponse,
     ParetoPoint,
     PassportHeader,
     PropertyPredictionInterval,
@@ -111,6 +112,24 @@ def _make_synthetic_compound_request(
 
 
 def _make_sample_optimize_request() -> OptimizeRequest:
+    rng = np.random.default_rng(77)
+    samples: list[FormulationSampleSchema] = []
+    for idx in range(15):
+        talc = float(round(rng.uniform(12.0, 28.0), 2))
+        poe = float(round(rng.uniform(4.0, 16.0), 2))
+        pp = float(round(100.0 - talc - poe, 2))
+        impact = float(8.5 + 0.45 * poe - 0.14 * talc + 0.04 * pp + rng.normal(0.0, 0.25))
+        samples.append(
+            FormulationSampleSchema(
+                sample_index=idx,
+                experiment_date=date(2025, 3, 1) + timedelta(days=idx * 2),
+                ingredient_shares={"PP_01030": pp, "TALC_M15": talc, "POE_8150": poe},
+                targets={"impact_strength_kj_m2": impact},
+                mass_sum_pct=round(pp + talc + poe, 4),
+                passed_spec=impact >= 12.0,
+            )
+        )
+
     return OptimizeRequest(
         ingredients=[
             IngredientConstraintSchema(
@@ -143,16 +162,7 @@ def _make_sample_optimize_request() -> OptimizeRequest:
                 direction=OptimizationDirection.MAXIMIZE,
             )
         ],
-        historical_samples=[
-            FormulationSampleSchema(
-                sample_index=0,
-                experiment_date=date(2025, 3, 1),
-                ingredient_shares={"PP_01030": 70.0, "TALC_M15": 20.0, "POE_8150": 10.0},
-                targets={"impact_strength_kj_m2": 13.5},
-                mass_sum_pct=100.0,
-                passed_spec=True,
-            )
-        ],
+        historical_samples=samples,
         baseline_cost_per_ton_rub=144_900.0,
         n_candidates=8,
     )
@@ -435,9 +445,9 @@ def test_local_cpu_retrotest_kfold_and_time_split_no_leakage() -> None:
 
 def test_local_cpu_future_stage_operations_raise_explicit_error() -> None:
     backend = LocalCPUBackend()
-    with pytest.raises(UnsupportedBackendOperationError) as opt_exc:
-        backend.run_optimize(_make_sample_optimize_request())
-    assert opt_exc.value.planned_stage == "Stage 3"
+    opt_resp = backend.run_optimize(_make_sample_optimize_request())
+    assert len(opt_resp.candidates) == 8
+    assert opt_resp.n_training_samples == 15
 
     with pytest.raises(UnsupportedBackendOperationError) as mol_exc:
         backend.run_molecules_generate(MoleculeGenerateRequest(seed_smiles=["CCO"]))
@@ -579,7 +589,9 @@ def test_colab_fastapi_worker_endpoints_and_auth(monkeypatch: pytest.MonkeyPatch
         headers=auth_headers,
         json=_make_sample_optimize_request().model_dump(mode="json"),
     )
-    assert res_opt.status_code == 501
+    assert res_opt.status_code == 200
+    parsed_opt = OptimizeResponse.model_validate(res_opt.json())
+    assert len(parsed_opt.candidates) == 8
 
     res_mol = client.post(
         "/v1/molecules/generate",

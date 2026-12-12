@@ -1,6 +1,7 @@
 import type {
   CensoredFlag,
   ComputeBackendMode,
+  GoalComplianceStatus,
   JobStatus,
   MatchMethod,
   OodStatus,
@@ -129,4 +130,11 @@ export function OodStatusBadge({ status }: { status: OodStatus }) {
     return <span className="chip chip-mono chip-warn">BORDERLINE</span>;
   }
   return <span className="chip chip-mono chip-err">OOD_HIGH_RISK</span>;
+}
+
+export function GoalComplianceBadge({ status }: { status: GoalComplianceStatus }) {
+  if (status === "PASS") {
+    return <span className="chip chip-mono chip-pass">PASS</span>;
+  }
+  return <span className="chip chip-mono chip-warn">RISK</span>;
 }

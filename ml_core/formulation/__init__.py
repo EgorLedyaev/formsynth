@@ -1,8 +1,21 @@
-"""FormSynth Formulation Engine (Core 1): surrogate ensemble, MAPIE v1 conformal, OOD, retrotest."""
+"""FormSynth Formulation Engine (Core 1): ensemble, MAPIE v1, OOD, retrotest, optimizer."""
 
 from ml_core.formulation.conformal import MapieConformalPredictor
+from ml_core.formulation.constraints import (
+    enumerate_feasible_active_subsets,
+    resolve_process_param_bounds,
+    sample_feasible_formulations,
+    sample_process_params,
+    validate_candidate_constraints,
+)
 from ml_core.formulation.ensemble import FormulationEnsembleRegressor, build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
+from ml_core.formulation.optimizer import (
+    DEFAULT_CPU_OPT_MODEL_VERSION,
+    DEFAULT_GPU_OPT_MODEL_VERSION,
+    build_pareto_points,
+    run_multi_objective_optimization,
+)
 from ml_core.formulation.retrotest import (
     DEFAULT_CPU_MODEL_VERSION,
     DEFAULT_GPU_MODEL_VERSION,
@@ -11,10 +24,19 @@ from ml_core.formulation.retrotest import (
 
 __all__ = [
     "DEFAULT_CPU_MODEL_VERSION",
+    "DEFAULT_CPU_OPT_MODEL_VERSION",
     "DEFAULT_GPU_MODEL_VERSION",
+    "DEFAULT_GPU_OPT_MODEL_VERSION",
     "FormulationEnsembleRegressor",
     "LedoitWolfKnnOODDetector",
     "MapieConformalPredictor",
     "build_formulation_pipeline",
+    "build_pareto_points",
+    "enumerate_feasible_active_subsets",
+    "resolve_process_param_bounds",
     "run_blind_retrotest",
+    "run_multi_objective_optimization",
+    "sample_feasible_formulations",
+    "sample_process_params",
+    "validate_candidate_constraints",
 ]

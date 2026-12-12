@@ -1157,14 +1157,245 @@ a:focus-visible {
   gap: 6px;
 }
 
+/* Stage 3: Optimization, Pareto Chart & Active Learning */
+.opt-controls-grid {
+  display: grid;
+  grid-template-columns:
+    minmax(200px, 1.2fr)
+    minmax(150px, 0.9fr)
+    minmax(125px, 0.7fr)
+    minmax(190px, 1.1fr)
+    minmax(220px, 1.35fr)
+    auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.opt-warnings-banner {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background-color: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12.5px;
+}
+
+.opt-warnings-title {
+  font-weight: 600;
+  margin-bottom: 5px;
+}
+
+.opt-warnings-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pareto-chart-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pareto-chart-stage {
+  position: relative;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+}
+
+.pareto-chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.pareto-baseline-label {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  fill: #ffffff;
+}
+
+.pareto-rank-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  fill: var(--ink-primary);
+  stroke: #ffffff;
+  stroke-width: 3px;
+  paint-order: stroke;
+  pointer-events: none;
+}
+
+.pareto-rank-label.is-active {
+  fill: var(--accent);
+  font-size: 12px;
+}
+
+.opt-candidates-table td {
+  vertical-align: top;
+}
+
+.opt-composition-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 205px;
+  max-width: 280px;
+}
+
+.opt-ingredients-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.opt-ing-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border-subtle);
+  background-color: #f8f9fb;
+  font-size: 11.5px;
+  color: var(--ink-primary);
+}
+
+.opt-ing-code {
+  color: var(--ink-secondary);
+  font-weight: 600;
+}
+
+.opt-mass-sum {
+  display: flex;
+  align-items: center;
+}
+
+.opt-params-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 120px;
+  font-size: 12px;
+}
+
+.opt-param-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.opt-param-name {
+  color: var(--ink-secondary);
+}
+
+.opt-predictions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 250px;
+}
+
+.opt-pred-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--border-subtle);
+}
+
+.opt-pred-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.opt-pred-name {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.opt-pred-val {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.opt-pred-ci {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.opt-pred-status {
+  justify-self: end;
+}
+
+.opt-ood-cell,
+.opt-feedback-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.opt-feedback-panel {
+  border-color: var(--accent-border);
+}
+
+.opt-feedback-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.opt-measured-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.opt-measured-card {
+  padding: 10px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: #fafbfc;
+}
+
+.opt-feedback-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1320px) {
+  .opt-controls-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 1120px) {
   .retrotest-controls-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .opt-controls-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 640px) {
-  .retrotest-controls-grid {
+  .retrotest-controls-grid,
+  .opt-controls-grid {
     grid-template-columns: 1fr;
   }
 

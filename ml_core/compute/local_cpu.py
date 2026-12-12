@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from ml_core.contracts.compute_backend import ComputeBackend
 from ml_core.contracts.errors import UnsupportedBackendOperationError
+from ml_core.formulation.optimizer import (
+    DEFAULT_CPU_OPT_MODEL_VERSION,
+    run_multi_objective_optimization,
+)
 from ml_core.formulation.retrotest import DEFAULT_CPU_MODEL_VERSION, run_blind_retrotest
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
@@ -42,12 +46,13 @@ class LocalCPUBackend(ComputeBackend):
         )
 
     def run_optimize(self, request: OptimizeRequest) -> OptimizeResponse:
-        raise UnsupportedBackendOperationError(
-            "Multi-objective Bayesian formulation optimization (BayBE / BoTorch qNEHVI) "
-            "is scheduled for Stage 3 and is not yet implemented in LocalCPUBackend.",
-            operation="run_optimize",
-            backend=self.backend_type.value,
-            planned_stage="Stage 3",
+        return run_multi_objective_optimization(
+            request,
+            use_botorch=False,
+            use_tabpfn=False,
+            device="cpu",
+            model_version=DEFAULT_CPU_OPT_MODEL_VERSION,
+            allow_cpu_fallback=True,
         )
 
     def run_molecules_generate(

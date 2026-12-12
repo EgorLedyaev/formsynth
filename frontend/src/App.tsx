@@ -16,6 +16,7 @@ import type { AppRoute } from "./components/AppShell";
 import { EtlMappingPage } from "./pages/EtlMappingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MaterialsEditorPage } from "./pages/MaterialsEditorPage";
+import { OptimizationPage } from "./pages/OptimizationPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { RetrotestPage } from "./pages/RetrotestPage";
 
@@ -201,6 +202,17 @@ export function App() {
           <div className="panel">
             <div className="empty-state">
               Выберите или создайте проект в разделе «Проекты», чтобы запустить слепой ретро-тест и валидацию модели.
+            </div>
+          </div>
+        ))}
+
+      {route === "optimization" &&
+        (activeProject !== null ? (
+          <OptimizationPage project={activeProject} onJobsUpdated={refreshJobs} />
+        ) : (
+          <div className="panel">
+            <div className="empty-state">
+              Выберите или создайте проект в разделе «Проекты», чтобы запустить байесовскую оптимизацию и получить Паспорт кандидатов.
             </div>
           </div>
         ))}

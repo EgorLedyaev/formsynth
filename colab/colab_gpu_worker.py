@@ -26,6 +26,7 @@ from ml_core.contracts.errors import (
     ComputeBackendUnavailableError,
     UnsupportedBackendOperationError,
 )
+from ml_core.formulation.optimizer import run_multi_objective_optimization
 from ml_core.formulation.retrotest import run_blind_retrotest
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
@@ -38,6 +39,9 @@ from ml_core.schemas.molecules import MoleculeGenerateRequest, MoleculeGenerateR
 
 COLAB_GPU_MODEL_VERSION = "colab-tabpfn-catboost-mapie-v1"
 COLAB_CPU_MODEL_VERSION = "colab-cpu-catboost-et-hgb-mapie-v1"
+COLAB_OPT_BOTORCH_TABPFN_MODEL_VERSION = "colab-botorch-qnehvi-tabpfn-mapie-v1"
+COLAB_OPT_BOTORCH_CATBOOST_MODEL_VERSION = "colab-botorch-qnehvi-catboost-mapie-v1"
+COLAB_OPT_CPU_MODEL_VERSION = "colab-cpu-pareto-catboost-mapie-v1"
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _cpu_fallback = LocalCPUBackend()
@@ -98,12 +102,39 @@ def _resolve_retrotest_runtime() -> tuple[bool, str, str]:
     return False, "cpu", COLAB_CPU_MODEL_VERSION
 
 
+def _resolve_optimize_runtime() -> tuple[bool, bool, str, str]:
+    """Resolve Stage 3 optimization runtime lazily without top-level ML/GPU imports.
+
+    Returns ``(use_botorch, use_tabpfn, device, model_version)``:
+    - Uses BoTorch qNEHVI (+ TabPFN v2 when installed) on CUDA if both CUDA and
+      ``botorch`` are available.
+    - Falls back cleanly to CPU/non-BoTorch Pareto optimization otherwise.
+    """
+    device, _, _ = _detect_runtime_device()
+    has_cuda = device == "cuda"
+    has_botorch = importlib.util.find_spec("botorch") is not None
+    has_tabpfn = importlib.util.find_spec("tabpfn") is not None
+    # Lazy optional BayBE check without importing baybe at module load time.
+    _ = importlib.util.find_spec("baybe")
+
+    if has_cuda and has_botorch:
+        model_version = (
+            COLAB_OPT_BOTORCH_TABPFN_MODEL_VERSION
+            if has_tabpfn
+            else COLAB_OPT_BOTORCH_CATBOOST_MODEL_VERSION
+        )
+        return True, has_tabpfn, "cuda", model_version
+
+    return False, has_cuda and has_tabpfn, device, COLAB_OPT_CPU_MODEL_VERSION
+
+
 app = FastAPI(
     title="FormSynth Colab GPU Worker",
-    version="0.2.0",
+    version="0.3.0",
     description=(
-        "Thin authenticated GPU compute worker for FormSynth Stage 2 Formulation Engine "
-        "(TabPFN v2 + CatBoost + MAPIE v1 + LedoitWolfKnnOODDetector)."
+        "Thin authenticated GPU compute worker for FormSynth Stage 2–3 Formulation Engine "
+        "(TabPFN v2 + CatBoost + MAPIE v1 + LedoitWolfKnnOODDetector + "
+        "BoTorch qNEHVI Pareto Simplex Optimizer)."
     ),
 )
 
@@ -159,11 +190,19 @@ def run_retrotest(request: RetrotestRequest) -> RetrotestResponse:
 )
 def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
     """Execute multi-objective Pareto formulation optimization (Stage 3)."""
+    use_botorch, use_tabpfn, device, model_version = _resolve_optimize_runtime()
     try:
-        return _cpu_fallback.run_optimize(request)
-    except UnsupportedBackendOperationError as exc:
+        return run_multi_objective_optimization(
+            request,
+            use_botorch=use_botorch,
+            use_tabpfn=use_tabpfn,
+            device=device,
+            model_version=model_version,
+            allow_cpu_fallback=True,
+        )
+    except ComputeBackendUnavailableError as exc:
         raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
     except ComputeBackendError as exc:

@@ -23,6 +23,7 @@ from ml_core.schemas.formulation import (
 from ml_core.schemas.molecules import MoleculeGenerateRequest, MoleculeGenerateResponse
 
 GPU_WORKER_MODEL_VERSION = "gpu-tabpfn-catboost-mapie-v1"
+GPU_WORKER_OPT_MODEL_VERSION = "gpu-tabpfn-botorch-qnehvi-mapie-v1"
 
 
 def _has_torch_package() -> bool:
@@ -92,12 +93,16 @@ class GPUWorkerBackend(ComputeBackend):
 
     def run_optimize(self, request: OptimizeRequest) -> OptimizeResponse:
         self._require_gpu_runtime()
-        raise UnsupportedBackendOperationError(
-            "GPU-accelerated BayBE / BoTorch qNEHVI optimization on gpu_worker is scheduled "
-            "for Stage 3.",
-            operation="run_optimize",
-            backend=self.backend_type.value,
-            planned_stage="Stage 3",
+        # Lazy import inside GPU runtime execution path to preserve zero-torch import invariant.
+        from ml_core.formulation.optimizer import run_multi_objective_optimization  # noqa: PLC0415
+
+        return run_multi_objective_optimization(
+            request,
+            use_botorch=True,
+            use_tabpfn=True,
+            device="cuda",
+            model_version=GPU_WORKER_OPT_MODEL_VERSION,
+            allow_cpu_fallback=True,
         )
 
     def run_molecules_generate(
