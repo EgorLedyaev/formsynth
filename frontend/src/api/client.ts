@@ -1,0 +1,442 @@
+import type {
+  BackgroundJobOut,
+  BatchListOut,
+  BatchOut,
+  BatchUpdateRequest,
+  EtlSummaryOut,
+  ForbiddenPairCreate,
+  ForbiddenPairOut,
+  GroupConstraintCreate,
+  GroupConstraintOut,
+  HealthResponse,
+  IngredientCreate,
+  IngredientCsvImportOut,
+  IngredientOut,
+  IngredientUpdate,
+  LoginRequest,
+  LoginResponse,
+  ProjectCreate,
+  ProjectOut,
+  RefreshResponse,
+  TargetSpecCreate,
+  TargetSpecOut,
+  TargetSpecUpdate,
+  UploadCommitRequest,
+  UploadCommitResponse,
+  UploadPreviewOut,
+  UserOut,
+} from "./types";
+
+const ACCESS_TOKEN_KEY = "formsynth_access_token";
+const REFRESH_TOKEN_KEY = "formsynth_refresh_token";
+
+export const API_BASE_URL: string = (
+  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000"
+).replace(/\/+$/, "");
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly detail: string;
+  public readonly body: unknown;
+
+  constructor(status: number, detail: string, body: unknown = null) {
+    super(detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.body = body;
+  }
+}
+
+export function getStoredAccessToken(): string | null {
+  return window.localStorage.getItem(ACCESS_TOKEN_KEY);
+}
+
+export function getStoredRefreshToken(): string | null {
+  return window.localStorage.getItem(REFRESH_TOKEN_KEY);
+}
+
+export function storeTokens(accessToken: string, refreshToken: string): void {
+  window.localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
+  window.localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+}
+
+export function clearTokens(): void {
+  window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+  window.localStorage.removeItem(REFRESH_TOKEN_KEY);
+}
+
+type UnauthorizedHandler = () => void;
+let onUnauthorizedCallback: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  onUnauthorizedCallback = handler;
+}
+
+function extractErrorDetail(body: unknown, fallbackStatus: number): string {
+  if (typeof body === "object" && body !== null) {
+    const record = body as Record<string, unknown>;
+    if (typeof record.detail === "string" && record.detail.trim().length > 0) {
+      return record.detail;
+    }
+    if (Array.isArray(record.detail)) {
+      const messages = record.detail
+        .map((entry: unknown) => {
+          if (typeof entry === "object" && entry !== null) {
+            const item = entry as Record<string, unknown>;
+            if (typeof item.msg === "string") {
+              const loc = Array.isArray(item.loc) ? item.loc.join(".") : "";
+              return loc ? `${loc}: ${item.msg}` : item.msg;
+            }
+          }
+          return null;
+        })
+        .filter((msg): msg is string => msg !== null);
+      if (messages.length > 0) {
+        return messages.join("; ");
+      }
+    }
+    if (typeof record.message === "string" && record.message.trim().length > 0) {
+      return record.message;
+    }
+  }
+  return `Ошибка запроса к серверу (HTTP ${fallbackStatus})`;
+}
+
+async function parseResponseBody(response: Response): Promise<unknown> {
+  if (response.status === 204) {
+    return null;
+  }
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      return (await response.json()) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  const text = await response.text();
+  return text.length > 0 ? { detail: text } : null;
+}
+
+let refreshPromise: Promise<boolean> | null = null;
+
+async function attemptTokenRefresh(): Promise<boolean> {
+  if (refreshPromise !== null) {
+    return refreshPromise;
+  }
+
+  const refreshToken = getStoredRefreshToken();
+  if (!refreshToken) {
+    return false;
+  }
+
+  refreshPromise = (async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+
+      if (!response.ok) {
+        clearTokens();
+        return false;
+      }
+
+      const data = (await response.json()) as RefreshResponse;
+      storeTokens(data.access_token, data.refresh_token);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+interface RequestOptions {
+  method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  body?: unknown;
+  formData?: FormData;
+  auth?: boolean;
+  retryOn401?: boolean;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const {
+    method = "GET",
+    body,
+    formData,
+    auth = true,
+    retryOn401 = true,
+  } = options;
+
+  const headers: Record<string, string> = {};
+  if (auth) {
+    const token = getStoredAccessToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  let fetchBody: BodyInit | undefined;
+  if (formData !== undefined) {
+    fetchBody = formData;
+  } else if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    fetchBody = JSON.stringify(body);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method,
+      headers,
+      body: fetchBody,
+    });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error
+        ? `Нет соединения с API (${API_BASE_URL}): ${err.message}`
+        : `Нет соединения с API (${API_BASE_URL})`;
+    throw new ApiError(0, message, null);
+  }
+
+  if (response.status === 401 && auth && retryOn401) {
+    const refreshed = await attemptTokenRefresh();
+    if (refreshed) {
+      return request<T>(path, { ...options, retryOn401: false });
+    }
+    clearTokens();
+    if (onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+    }
+  }
+
+  const parsed = await parseResponseBody(response);
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      extractErrorDetail(parsed, response.status),
+      parsed,
+    );
+  }
+
+  return parsed as T;
+}
+
+export const apiClient = {
+  getHealth(): Promise<HealthResponse> {
+    return request<HealthResponse>("/health", { auth: false, retryOn401: false });
+  },
+
+  async login(payload: LoginRequest): Promise<LoginResponse> {
+    const data = await request<LoginResponse>("/api/v1/auth/login", {
+      method: "POST",
+      body: payload,
+      auth: false,
+      retryOn401: false,
+    });
+    storeTokens(data.access_token, data.refresh_token);
+    return data;
+  },
+
+  getMe(): Promise<UserOut> {
+    return request<UserOut>("/api/v1/auth/me");
+  },
+
+  listProjects(): Promise<ProjectOut[]> {
+    return request<ProjectOut[]>("/api/v1/projects");
+  },
+
+  createProject(payload: ProjectCreate): Promise<ProjectOut> {
+    return request<ProjectOut>("/api/v1/projects", {
+      method: "POST",
+      body: payload,
+    });
+  },
+
+  listIngredients(projectId: string): Promise<IngredientOut[]> {
+    return request<IngredientOut[]>(`/api/v1/projects/${projectId}/ingredients`);
+  },
+
+  createIngredient(projectId: string, payload: IngredientCreate): Promise<IngredientOut> {
+    return request<IngredientOut>(`/api/v1/projects/${projectId}/ingredients`, {
+      method: "POST",
+      body: payload,
+    });
+  },
+
+  updateIngredient(
+    projectId: string,
+    ingredientId: string,
+    payload: IngredientUpdate,
+  ): Promise<IngredientOut> {
+    return request<IngredientOut>(
+      `/api/v1/projects/${projectId}/ingredients/${ingredientId}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+  },
+
+  deleteIngredient(projectId: string, ingredientId: string): Promise<void> {
+    return request<void>(`/api/v1/projects/${projectId}/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+  },
+
+  importIngredientsCsv(projectId: string, file: File): Promise<IngredientCsvImportOut> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return request<IngredientCsvImportOut>(
+      `/api/v1/projects/${projectId}/ingredients/import-csv`,
+      {
+        method: "POST",
+        formData,
+      },
+    );
+  },
+
+  listForbiddenPairs(projectId: string): Promise<ForbiddenPairOut[]> {
+    return request<ForbiddenPairOut[]>(
+      `/api/v1/projects/${projectId}/constraints/forbidden-pairs`,
+    );
+  },
+
+  createForbiddenPair(
+    projectId: string,
+    payload: ForbiddenPairCreate,
+  ): Promise<ForbiddenPairOut> {
+    return request<ForbiddenPairOut>(
+      `/api/v1/projects/${projectId}/constraints/forbidden-pairs`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  deleteForbiddenPair(projectId: string, pairId: string): Promise<void> {
+    return request<void>(
+      `/api/v1/projects/${projectId}/constraints/forbidden-pairs/${pairId}`,
+      {
+        method: "DELETE",
+      },
+    );
+  },
+
+  listGroupConstraints(projectId: string): Promise<GroupConstraintOut[]> {
+    return request<GroupConstraintOut[]>(
+      `/api/v1/projects/${projectId}/constraints/groups`,
+    );
+  },
+
+  createGroupConstraint(
+    projectId: string,
+    payload: GroupConstraintCreate,
+  ): Promise<GroupConstraintOut> {
+    return request<GroupConstraintOut>(
+      `/api/v1/projects/${projectId}/constraints/groups`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  deleteGroupConstraint(projectId: string, groupId: string): Promise<void> {
+    return request<void>(
+      `/api/v1/projects/${projectId}/constraints/groups/${groupId}`,
+      {
+        method: "DELETE",
+      },
+    );
+  },
+
+  listTargets(projectId: string): Promise<TargetSpecOut[]> {
+    return request<TargetSpecOut[]>(`/api/v1/projects/${projectId}/targets`);
+  },
+
+  createTarget(projectId: string, payload: TargetSpecCreate): Promise<TargetSpecOut> {
+    return request<TargetSpecOut>(`/api/v1/projects/${projectId}/targets`, {
+      method: "POST",
+      body: payload,
+    });
+  },
+
+  updateTarget(
+    projectId: string,
+    targetId: string,
+    payload: TargetSpecUpdate,
+  ): Promise<TargetSpecOut> {
+    return request<TargetSpecOut>(
+      `/api/v1/projects/${projectId}/targets/${targetId}`,
+      {
+        method: "PATCH",
+        body: payload,
+      },
+    );
+  },
+
+  deleteTarget(projectId: string, targetId: string): Promise<void> {
+    return request<void>(`/api/v1/projects/${projectId}/targets/${targetId}`, {
+      method: "DELETE",
+    });
+  },
+
+  uploadFilePreview(projectId: string, file: File): Promise<UploadPreviewOut> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return request<UploadPreviewOut>(`/api/v1/projects/${projectId}/uploads`, {
+      method: "POST",
+      formData,
+    });
+  },
+
+  commitUpload(
+    projectId: string,
+    uploadId: string,
+    payload: UploadCommitRequest,
+  ): Promise<UploadCommitResponse> {
+    return request<UploadCommitResponse>(
+      `/api/v1/projects/${projectId}/uploads/${uploadId}/commit`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  listBatches(projectId: string): Promise<BatchListOut> {
+    return request<BatchListOut>(`/api/v1/projects/${projectId}/batches`);
+  },
+
+  updateBatch(
+    projectId: string,
+    batchId: string,
+    payload: BatchUpdateRequest,
+  ): Promise<BatchOut> {
+    return request<BatchOut>(`/api/v1/projects/${projectId}/batches/${batchId}`, {
+      method: "PATCH",
+      body: payload,
+    });
+  },
+
+  getEtlSummary(projectId: string): Promise<EtlSummaryOut> {
+    return request<EtlSummaryOut>(`/api/v1/projects/${projectId}/etl-summary`);
+  },
+
+  listJobs(): Promise<BackgroundJobOut[]> {
+    return request<BackgroundJobOut[]>("/api/v1/jobs");
+  },
+
+  getJob(jobId: string): Promise<BackgroundJobOut> {
+    return request<BackgroundJobOut>(`/api/v1/jobs/${jobId}`);
+  },
+};

@@ -1,0 +1,356 @@
+export type ComputeBackendMode = "local_cpu" | "colab_remote" | "gpu_worker";
+
+export type UserRole = "admin" | "technologist" | "viewer";
+
+export type TargetDirection = "maximize" | "minimize" | "target_range";
+
+export type ColumnRole =
+  | "batch_code"
+  | "experiment_date"
+  | "ingredient"
+  | "process_param"
+  | "target_property"
+  | "note"
+  | "ignore";
+
+export type MatchMethod = "exact" | "normalized" | "token_fuzzy" | "manual";
+
+export type CensoredFlag = "lt" | "gt";
+
+export type JobQueueName = "cpu_etl" | "gpu_compute";
+
+export type JobStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
+
+export type OodStatus = "IN_DOMAIN" | "BORDERLINE" | "OOD_HIGH_RISK";
+
+export interface HealthResponse {
+  status: "ok" | "degraded";
+  db: string;
+  redis: string;
+  compute_backend: ComputeBackendMode;
+}
+
+export interface UserOut {
+  id: string;
+  tenant_id: string;
+  tenant_slug: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+  tenant_slug?: string | null;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: "bearer";
+  user: UserOut;
+}
+
+export interface RefreshRequest {
+  refresh_token: string;
+}
+
+export interface RefreshResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: "bearer";
+}
+
+export interface ProjectOut {
+  id: string;
+  tenant_id: string;
+  name: string;
+  vertical: string;
+  description: string | null;
+  mass_balance_epsilon: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectCreate {
+  name: string;
+  vertical: string;
+  description?: string | null;
+  mass_balance_epsilon?: number;
+}
+
+export interface IngredientOut {
+  id: string;
+  project_id: string;
+  canonical_code: string;
+  canonical_name: string;
+  category: string | null;
+  price_rub_per_kg: number;
+  min_pct: number;
+  max_pct: number;
+  is_import_replaced: boolean;
+  synonyms: string[];
+}
+
+export interface IngredientCreate {
+  canonical_code: string;
+  canonical_name: string;
+  category?: string | null;
+  price_rub_per_kg: number;
+  min_pct: number;
+  max_pct: number;
+  is_import_replaced?: boolean;
+  synonyms?: string[];
+}
+
+export type IngredientUpdate = Partial<IngredientCreate>;
+
+export interface IngredientCsvImportOut {
+  imported_ingredients: number;
+  imported_synonyms: number;
+  imported_forbidden_pairs: number;
+  ingredients: IngredientOut[];
+}
+
+export interface ForbiddenPairOut {
+  id: string;
+  project_id: string;
+  ingredient_a_id: string;
+  ingredient_b_id: string;
+  ingredient_a_code: string;
+  ingredient_b_code: string;
+  reason: string | null;
+}
+
+export interface ForbiddenPairCreate {
+  ingredient_a_id: string;
+  ingredient_b_id: string;
+  reason?: string | null;
+}
+
+export interface GroupConstraintOut {
+  id: string;
+  project_id: string;
+  name: string;
+  category: string | null;
+  ingredient_ids: string[];
+  min_sum_pct: number;
+  max_sum_pct: number;
+}
+
+export interface GroupConstraintCreate {
+  name: string;
+  category?: string | null;
+  ingredient_ids?: string[];
+  min_sum_pct: number;
+  max_sum_pct: number;
+}
+
+export interface TargetSpecOut {
+  id: string;
+  project_id: string;
+  property_name: string;
+  unit: string | null;
+  min_limit: number | null;
+  max_limit: number | null;
+  direction: TargetDirection;
+  is_cost_target: boolean;
+}
+
+export interface TargetSpecCreate {
+  property_name: string;
+  unit?: string | null;
+  min_limit?: number | null;
+  max_limit?: number | null;
+  direction: TargetDirection;
+  is_cost_target?: boolean;
+}
+
+export type TargetSpecUpdate = Partial<TargetSpecCreate>;
+
+export interface ColumnMappingItem {
+  column_name: string;
+  role: ColumnRole;
+  canonical_ingredient_id: string | null;
+  canonical_code: string | null;
+  match_method: MatchMethod | null;
+  confidence: number | null;
+  unit: string | null;
+}
+
+export interface DetectedTargetOut {
+  property_name: string;
+  min_limit: number | null;
+  max_limit: number | null;
+  direction: TargetDirection;
+  unit: string | null;
+  is_cost_target: boolean;
+}
+
+export interface UploadPreviewOut {
+  upload_id: string;
+  filename: string;
+  file_format: "xlsx" | "csv" | "pdf";
+  sheets: string[];
+  selected_sheet: string | null;
+  detected_header_row: number;
+  columns: string[];
+  preview_rows: Record<string, string | number | null>[];
+  suggested_mapping: ColumnMappingItem[];
+  detected_targets: DetectedTargetOut[];
+}
+
+export interface UploadCommitRequest {
+  sheet_name?: string | null;
+  header_row_index: number;
+  column_mapping: ColumnMappingItem[];
+  import_detected_targets: boolean;
+  mass_balance_epsilon?: number;
+  gt_multiplier?: number;
+}
+
+export interface UploadCommitResponse {
+  job_id: string;
+  celery_task_id: string | null;
+  queue: "cpu_etl";
+  status: string;
+}
+
+export interface OutlierDetail {
+  property_name: string;
+  value: number;
+  modified_z_score: number;
+  reason: string;
+}
+
+export interface BatchIngredientOut {
+  ingredient_id: string;
+  canonical_code: string;
+  canonical_name: string;
+  raw_column_name: string | null;
+  raw_share_pct: number;
+  effective_share_pct: number;
+  out_of_bounds_flag: boolean;
+}
+
+export interface BatchProcessParamOut {
+  name: string;
+  unit: string | null;
+  value: number | null;
+  raw_value: string | null;
+  is_missing: boolean;
+}
+
+export interface BatchPropertyOut {
+  property_name: string;
+  value: number | null;
+  raw_value: string | null;
+  is_missing: boolean;
+  censored_flag: CensoredFlag | null;
+  censored_limit: number | null;
+  outlier_suspect: boolean;
+  modified_z_score: number | null;
+}
+
+export interface BatchOut {
+  id: string;
+  project_id: string;
+  upload_id: string | null;
+  batch_code: string;
+  experiment_date: string | null;
+  mass_sum_pct: number | null;
+  mass_balance_error: boolean;
+  mass_normalized: boolean;
+  outlier_suspect: boolean;
+  outlier_details: OutlierDetail[];
+  passed_spec: boolean | null;
+  excluded_from_training: boolean;
+  cost_per_ton_rub: number | null;
+  technologist_note: string | null;
+  ingredients: BatchIngredientOut[];
+  process_params: BatchProcessParamOut[];
+  properties: BatchPropertyOut[];
+}
+
+export interface BatchListOut {
+  total: number;
+  items: BatchOut[];
+}
+
+export interface BatchUpdateRequest {
+  excluded_from_training?: boolean;
+  normalize_mass_balance?: boolean;
+  updated_shares?: Record<string, number>;
+}
+
+export interface SynonymAuditItem {
+  id: string;
+  raw_name: string;
+  canonical_ingredient_id: string;
+  canonical_code: string;
+  canonical_name: string;
+  match_method: string;
+  confidence: number;
+  created_at: string;
+}
+
+export interface EtlSummaryOut {
+  total_batches: number;
+  failed_spec_batches: number;
+  mass_balance_error_count: number;
+  outlier_suspect_count: number;
+  censored_value_count: number;
+  excluded_from_training_count: number;
+  missing_ratio_by_column: Record<string, number>;
+  synonym_audit: SynonymAuditItem[];
+}
+
+export interface BackgroundJobOut {
+  id: string;
+  project_id: string | null;
+  celery_task_id: string | null;
+  queue_name: JobQueueName;
+  job_type: string;
+  status: JobStatus;
+  progress_pct: number;
+  result_json: Record<string, unknown> | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VerticalOption {
+  value: string;
+  label: string;
+  subtitle: string;
+}
+
+export const INDUSTRIAL_VERTICALS: readonly VerticalOption[] = [
+  {
+    value: "petrochem_specialties",
+    label: "Нефтегаз, нефтехимия и спецхимия",
+    subtitle: "Полимерные компаунды, присадки, ПАВ, нефтепромысловые реагенты",
+  },
+  {
+    value: "agrochem",
+    label: "Агрохимия",
+    subtitle: "Препаративные формы СЗР, адъюванты, микроудобрения",
+  },
+  {
+    value: "cosmetics_household",
+    label: "Косметика и бытовая химия",
+    subtitle: "Эмульсии, моющие средства, СТМ-составы",
+  },
+  {
+    value: "coatings_construction",
+    label: "ЛКМ, клеи и строительная химия",
+    subtitle: "Краски, смолы, сухие смеси, добавки в бетон",
+  },
+  {
+    value: "pharma_biotech",
+    label: "Фармацевтика и биотех",
+    subtitle: "Эксципиенты, буферные системы, готовые лекарственные формы",
+  },
+] as const;

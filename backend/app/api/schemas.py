@@ -1,0 +1,407 @@
+"""Pydantic v2 API schemas matching frontend/src/api/types.ts 1:1."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ComputeBackendMode = Literal["local_cpu", "colab_remote", "gpu_worker"]
+UserRole = Literal["admin", "technologist", "viewer"]
+TargetDirection = Literal["maximize", "minimize", "target_range"]
+ColumnRole = Literal[
+    "batch_code",
+    "experiment_date",
+    "ingredient",
+    "process_param",
+    "target_property",
+    "note",
+    "ignore",
+]
+MatchMethod = Literal["exact", "normalized", "token_fuzzy", "manual"]
+CensoredFlag = Literal["lt", "gt"]
+JobQueueName = Literal["cpu_etl", "gpu_compute"]
+JobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
+
+
+# --- Health ---
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"]
+    db: str
+    redis: str
+    compute_backend: ComputeBackendMode
+
+
+# --- Auth ---
+
+
+class UserOut(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    tenant_slug: str
+    email: str
+    full_name: str
+    role: UserRole
+    is_active: bool
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1)
+    tenant_slug: str | None = None
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        cleaned = value.strip()
+        if "@" not in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Invalid email address format.")
+        return cleaned
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: Literal["bearer"] = "bearer"
+    user: UserOut
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=1)
+
+
+class RefreshResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: Literal["bearer"] = "bearer"
+
+
+# --- Projects ---
+
+
+class ProjectOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    name: str
+    vertical: str
+    description: str | None
+    mass_balance_epsilon: float
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    vertical: str = Field(min_length=1, max_length=120)
+    description: str | None = None
+    mass_balance_epsilon: float = Field(default=0.5, gt=0.0, le=5.0)
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    vertical: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = None
+    mass_balance_epsilon: float | None = Field(default=None, gt=0.0, le=5.0)
+
+
+# --- Ingredients & Constraints ---
+
+
+class IngredientOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    canonical_code: str
+    canonical_name: str
+    category: str | None
+    price_rub_per_kg: float
+    min_pct: float
+    max_pct: float
+    is_import_replaced: bool
+    synonyms: list[str]
+
+
+class IngredientCreate(BaseModel):
+    canonical_code: str = Field(min_length=1, max_length=128)
+    canonical_name: str = Field(min_length=1, max_length=255)
+    category: str | None = Field(default=None, max_length=128)
+    price_rub_per_kg: float = Field(ge=0.0)
+    min_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    max_pct: float = Field(default=100.0, ge=0.0, le=100.0)
+    is_import_replaced: bool = False
+    synonyms: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> IngredientCreate:
+        if self.min_pct > self.max_pct:
+            raise ValueError("min_pct must be <= max_pct")
+        return self
+
+
+class IngredientUpdate(BaseModel):
+    canonical_code: str | None = Field(default=None, min_length=1, max_length=128)
+    canonical_name: str | None = Field(default=None, min_length=1, max_length=255)
+    category: str | None = Field(default=None, max_length=128)
+    price_rub_per_kg: float | None = Field(default=None, ge=0.0)
+    min_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    max_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    is_import_replaced: bool | None = None
+    synonyms: list[str] | None = None
+
+
+class IngredientCsvImportOut(BaseModel):
+    imported_ingredients: int
+    imported_synonyms: int
+    imported_forbidden_pairs: int
+    ingredients: list[IngredientOut]
+
+
+class ForbiddenPairOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    ingredient_a_id: UUID
+    ingredient_b_id: UUID
+    ingredient_a_code: str
+    ingredient_b_code: str
+    reason: str | None
+
+
+class ForbiddenPairCreate(BaseModel):
+    ingredient_a_id: UUID
+    ingredient_b_id: UUID
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def _check_distinct(self) -> ForbiddenPairCreate:
+        if self.ingredient_a_id == self.ingredient_b_id:
+            raise ValueError("ingredient_a_id and ingredient_b_id must be distinct")
+        return self
+
+
+class GroupConstraintOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    name: str
+    category: str | None
+    ingredient_ids: list[UUID]
+    min_sum_pct: float
+    max_sum_pct: float
+
+
+class GroupConstraintCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    category: str | None = Field(default=None, max_length=128)
+    ingredient_ids: list[UUID] = Field(default_factory=list)
+    min_sum_pct: float = Field(ge=0.0, le=100.0)
+    max_sum_pct: float = Field(ge=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _check_sum_bounds(self) -> GroupConstraintCreate:
+        if self.min_sum_pct > self.max_sum_pct:
+            raise ValueError("min_sum_pct must be <= max_sum_pct")
+        return self
+
+
+class TargetSpecOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    project_id: UUID
+    property_name: str
+    unit: str | None
+    min_limit: float | None
+    max_limit: float | None
+    direction: TargetDirection
+    is_cost_target: bool
+
+
+class TargetSpecCreate(BaseModel):
+    property_name: str = Field(min_length=1, max_length=255)
+    unit: str | None = Field(default=None, max_length=64)
+    min_limit: float | None = None
+    max_limit: float | None = None
+    direction: TargetDirection
+    is_cost_target: bool = False
+
+    @model_validator(mode="after")
+    def _check_limits(self) -> TargetSpecCreate:
+        if (
+            self.min_limit is not None
+            and self.max_limit is not None
+            and self.min_limit > self.max_limit
+        ):
+            raise ValueError("min_limit must be <= max_limit")
+        return self
+
+
+class TargetSpecUpdate(BaseModel):
+    property_name: str | None = Field(default=None, min_length=1, max_length=255)
+    unit: str | None = Field(default=None, max_length=64)
+    min_limit: float | None = None
+    max_limit: float | None = None
+    direction: TargetDirection | None = None
+    is_cost_target: bool | None = None
+
+
+# --- ETL Upload & Batches ---
+
+
+class ColumnMappingItem(BaseModel):
+    column_name: str
+    role: ColumnRole
+    canonical_ingredient_id: UUID | None = None
+    canonical_code: str | None = None
+    match_method: MatchMethod | None = None
+    confidence: float | None = None
+    unit: str | None = None
+
+
+class DetectedTargetOut(BaseModel):
+    property_name: str
+    min_limit: float | None
+    max_limit: float | None
+    direction: TargetDirection
+    unit: str | None
+    is_cost_target: bool
+
+
+class UploadPreviewOut(BaseModel):
+    upload_id: UUID
+    filename: str
+    file_format: Literal["xlsx", "csv", "pdf"]
+    sheets: list[str]
+    selected_sheet: str | None
+    detected_header_row: int
+    columns: list[str]
+    preview_rows: list[dict[str, str | int | float | None]]
+    suggested_mapping: list[ColumnMappingItem]
+    detected_targets: list[DetectedTargetOut]
+
+
+class UploadCommitRequest(BaseModel):
+    sheet_name: str | None = None
+    header_row_index: int = Field(ge=0)
+    column_mapping: list[ColumnMappingItem]
+    import_detected_targets: bool = True
+    mass_balance_epsilon: float | None = Field(default=None, gt=0.0, le=5.0)
+    gt_multiplier: float = Field(default=1.0, gt=0.0, le=10.0)
+
+
+class UploadCommitResponse(BaseModel):
+    job_id: UUID
+    celery_task_id: str | None
+    queue: Literal["cpu_etl"] = "cpu_etl"
+    status: str
+
+
+class OutlierDetail(BaseModel):
+    property_name: str
+    value: float
+    modified_z_score: float
+    reason: str
+
+
+class BatchIngredientOut(BaseModel):
+    ingredient_id: UUID
+    canonical_code: str
+    canonical_name: str
+    raw_column_name: str | None
+    raw_share_pct: float
+    effective_share_pct: float
+    out_of_bounds_flag: bool
+
+
+class BatchProcessParamOut(BaseModel):
+    name: str
+    unit: str | None
+    value: float | None
+    raw_value: str | None
+    is_missing: bool
+
+
+class BatchPropertyOut(BaseModel):
+    property_name: str
+    value: float | None
+    raw_value: str | None
+    is_missing: bool
+    censored_flag: CensoredFlag | None
+    censored_limit: float | None
+    outlier_suspect: bool
+    modified_z_score: float | None
+
+
+class BatchOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    upload_id: UUID | None
+    batch_code: str
+    experiment_date: date | None
+    mass_sum_pct: float | None
+    mass_balance_error: bool
+    mass_normalized: bool
+    outlier_suspect: bool
+    outlier_details: list[OutlierDetail]
+    passed_spec: bool | None
+    excluded_from_training: bool
+    cost_per_ton_rub: float | None
+    technologist_note: str | None
+    ingredients: list[BatchIngredientOut]
+    process_params: list[BatchProcessParamOut]
+    properties: list[BatchPropertyOut]
+
+
+class BatchListOut(BaseModel):
+    total: int
+    items: list[BatchOut]
+
+
+class BatchUpdateRequest(BaseModel):
+    excluded_from_training: bool | None = None
+    normalize_mass_balance: bool | None = None
+    updated_shares: dict[str, float] | None = None
+
+
+class SynonymAuditItem(BaseModel):
+    id: UUID
+    raw_name: str
+    canonical_ingredient_id: UUID
+    canonical_code: str
+    canonical_name: str
+    match_method: str
+    confidence: float
+    created_at: datetime
+
+
+class EtlSummaryOut(BaseModel):
+    total_batches: int
+    failed_spec_batches: int
+    mass_balance_error_count: int
+    outlier_suspect_count: int
+    censored_value_count: int
+    excluded_from_training_count: int
+    missing_ratio_by_column: dict[str, float]
+    synonym_audit: list[SynonymAuditItem]
+
+
+# --- Jobs ---
+
+
+class BackgroundJobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    project_id: UUID | None
+    celery_task_id: str | None
+    queue_name: JobQueueName
+    job_type: str
+    status: JobStatus
+    progress_pct: int
+    result_json: dict[str, Any] | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime

@@ -1,0 +1,1 @@
+"""FormSynth backend application package."""

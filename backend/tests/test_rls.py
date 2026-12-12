@@ -1,0 +1,249 @@
+"""Real PostgreSQL 16 Row-Level Security (RLS) multi-tenant physical isolation tests."""
+
+from __future__ import annotations
+
+import os
+import secrets
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, select, text
+
+from alembic import command
+from app.core.config import get_settings
+from app.core.security import hash_password
+from app.db.models import (
+    EtlUpload,
+    ExperimentBatch,
+    Ingredient,
+    Project,
+    Tenant,
+    User,
+)
+from app.db.rls import set_tenant_context
+from app.db.session import create_engine_and_sessionmaker, dispose_db, init_db
+from app.main import create_app
+
+
+def _run_alembic_upgrade(migration_db_url: str) -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    prev = os.environ.get("MIGRATION_DATABASE_URL")
+    os.environ["MIGRATION_DATABASE_URL"] = migration_db_url
+    try:
+        command.upgrade(alembic_cfg, "head")
+    finally:
+        if prev is None:
+            os.environ.pop("MIGRATION_DATABASE_URL", None)
+        else:
+            os.environ["MIGRATION_DATABASE_URL"] = prev
+
+
+@pytest.mark.asyncio
+async def test_postgresql16_rls_physical_tenant_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify PG16 RLS physically returns 0 Tenant B rows when querying as Tenant A or unset."""
+    test_db_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if not test_db_url:
+        pytest.skip("PG16 TEST_DATABASE_URL not set")
+
+    migration_db_url = (
+        os.environ.get("TEST_MIGRATION_DATABASE_URL", "").strip()
+        or os.environ.get("MIGRATION_DATABASE_URL", "").strip()
+    )
+    if migration_db_url:
+        _run_alembic_upgrade(migration_db_url)
+
+    app_engine, app_session_factory = create_engine_and_sessionmaker(test_db_url)
+
+    # 1. Confirm runtime connection is a non-superuser role with NOBYPASSRLS (formsynth_app)
+    async with app_session_factory() as check_session:
+        role_row = (
+            await check_session.execute(
+                text(
+                    "SELECT current_user, rolsuper, rolbypassrls "
+                    "FROM pg_roles WHERE rolname = current_user"
+                )
+            )
+        ).mappings().one()
+        assert role_row["rolsuper"] is False, "Runtime DB role must NOT be a superuser"
+        assert role_row["rolbypassrls"] is False, "Runtime DB role must have NOBYPASSRLS"
+
+    # 2. Seed Tenant A & Tenant B data (via migrator if available, else via tenant-scoped inserts)
+    run_suffix = secrets.token_hex(4)
+    tenant_a_id = uuid4()
+    tenant_b_id = uuid4()
+    proj_a_id = uuid4()
+    proj_b_id = uuid4()
+    ing_a_id = uuid4()
+    ing_b_id = uuid4()
+    upload_a_id = uuid4()
+    upload_b_id = uuid4()
+    batch_a_id = uuid4()
+    batch_b_id = uuid4()
+
+    password = f"RlsTest-{secrets.token_hex(6)}!"
+    pw_hash = hash_password(password)
+    email_a = f"rls_a_{run_suffix}@tenant-a.local"
+    email_b = f"rls_b_{run_suffix}@tenant-b.local"
+    slug_a = f"rls-tenant-a-{run_suffix}"
+    slug_b = f"rls-tenant-b-{run_suffix}"
+
+    seed_url = migration_db_url or test_db_url
+    seed_engine, seed_session_factory = create_engine_and_sessionmaker(seed_url)
+
+    try:
+        for tid, slug, name, email, pid, iid, uid, bid, code in (
+            (
+                tenant_a_id,
+                slug_a,
+                "RLS Tenant A",
+                email_a,
+                proj_a_id,
+                ing_a_id,
+                upload_a_id,
+                batch_a_id,
+                "A-001",
+            ),
+            (
+                tenant_b_id,
+                slug_b,
+                "RLS Tenant B",
+                email_b,
+                proj_b_id,
+                ing_b_id,
+                upload_b_id,
+                batch_b_id,
+                "B-001",
+            ),
+        ):
+            async with seed_session_factory() as s:
+                await set_tenant_context(s, tid)
+                s.add(Tenant(id=tid, name=name, slug=slug, plan="enterprise"))
+                await s.flush()
+                user = User(
+                    tenant_id=tid,
+                    email=email,
+                    full_name=name,
+                    role="technologist",
+                    password_hash=pw_hash,
+                    is_active=True,
+                )
+                s.add(user)
+                await s.flush()
+                s.add(
+                    Project(
+                        id=pid,
+                        tenant_id=tid,
+                        name=f"Project {slug}",
+                        vertical="petrochem_specialties",
+                        created_by=user.id,
+                    )
+                )
+                await s.flush()
+                s.add(
+                    Ingredient(
+                        id=iid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        canonical_code=f"ING_{code}",
+                        canonical_name=f"Material {code}",
+                        price_rub_per_kg=Decimal("100.00"),
+                        min_pct=Decimal("0.000"),
+                        max_pct=Decimal("100.000"),
+                    )
+                )
+                s.add(
+                    EtlUpload(
+                        id=uid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        filename=f"{code}.xlsx",
+                        file_format="xlsx",
+                        storage_path=f"{tid}/{pid}/{code}.xlsx",
+                        status="COMPLETED",
+                        uploaded_by=user.id,
+                    )
+                )
+                await s.flush()
+                s.add(
+                    ExperimentBatch(
+                        id=bid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        upload_id=uid,
+                        batch_code=code,
+                        mass_sum_pct=Decimal("100.0000"),
+                    )
+                )
+                await s.commit()
+
+        # 3. Unset app.current_tenant_id MUST physically return 0 rows on every business table
+        async with app_session_factory() as unset_sess:
+            for model_cls in (Project, Ingredient, EtlUpload, ExperimentBatch):
+                rows = list((await unset_sess.execute(select(model_cls))).scalars())
+                assert len(rows) == 0, f"Unset tenant context leaked rows from {model_cls.__name__}"
+
+        # 4. Raw queries (NO WHERE tenant_id!) as Tenant A MUST return 0 Tenant B rows
+        async with app_session_factory() as sess_a:
+            await set_tenant_context(sess_a, tenant_a_id)
+            proj_ids = {p.id for p in (await sess_a.execute(select(Project))).scalars()}
+            ing_ids = {i.id for i in (await sess_a.execute(select(Ingredient))).scalars()}
+            upload_ids = {u.id for u in (await sess_a.execute(select(EtlUpload))).scalars()}
+            batch_ids = {b.id for b in (await sess_a.execute(select(ExperimentBatch))).scalars()}
+
+            assert proj_a_id in proj_ids and proj_b_id not in proj_ids
+            assert ing_a_id in ing_ids and ing_b_id not in ing_ids
+            assert upload_a_id in upload_ids and upload_b_id not in upload_ids
+            assert batch_a_id in batch_ids and batch_b_id not in batch_ids
+
+        # 5. FastAPI HTTP requests with Tenant A JWT via PG16 auth_lookup_user()
+        monkeypatch.setenv("DATABASE_URL", test_db_url)
+        monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "uploads"))
+        monkeypatch.setenv("JWT_SECRET_KEY", secrets.token_urlsafe(48))
+        monkeypatch.setenv("CELERY_TASK_ALWAYS_EAGER", "true")
+        get_settings.cache_clear()
+        await dispose_db()
+        init_db(test_db_url)
+
+        app = create_app()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            login_resp = await client.post(
+                "/api/v1/auth/login",
+                json={"email": email_a, "password": password, "tenant_slug": slug_a},
+            )
+            assert login_resp.status_code == 200, login_resp.text
+            headers_a = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
+
+            proj_list_resp = await client.get("/api/v1/projects", headers=headers_a)
+            assert proj_list_resp.status_code == 200
+            returned_ids = {item["id"] for item in proj_list_resp.json()}
+            assert str(proj_a_id) in returned_ids
+            assert str(proj_b_id) not in returned_ids
+
+            cross_resp = await client.get(f"/api/v1/projects/{proj_b_id}", headers=headers_a)
+            assert cross_resp.status_code == 404
+
+            cross_batches = await client.get(
+                f"/api/v1/projects/{proj_b_id}/batches",
+                headers=headers_a,
+            )
+            assert cross_batches.status_code == 404
+    finally:
+        # Clean up seeded test tenants
+        for tid in (tenant_a_id, tenant_b_id):
+            async with seed_session_factory() as cleanup_sess:
+                await set_tenant_context(cleanup_sess, tid)
+                await cleanup_sess.execute(delete(Tenant).where(Tenant.id == tid))
+                await cleanup_sess.commit()
+        await dispose_db()
+        await app_engine.dispose()
+        await seed_engine.dispose()
+        get_settings.cache_clear()

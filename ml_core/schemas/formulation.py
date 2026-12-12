@@ -1,0 +1,379 @@
+"""Formulation Engine (Core 1) domain schemas, validators, and invariants."""
+
+from __future__ import annotations
+
+import math
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from ml_core.schemas.common import (
+    GoalComplianceStatus,
+    OODStatus,
+    OptimizationDirection,
+    SplitMode,
+)
+
+DEFAULT_MASS_BALANCE_EPSILON = 0.5
+_MASS_SUM_CONSISTENCY_TOL = 1e-3
+
+
+def compute_cost_per_ton(
+    shares_pct: dict[str, float],
+    prices_rub_per_kg: dict[str, float],
+) -> float:
+    """Compute formulation raw-material cost in RUB per metric ton.
+
+    Implements the domain invariant from ``docs/03_domain_invariants.md``:
+    ``cost_per_ton = sum((x_i / 100.0) * price_per_kg_i * 1000.0)``.
+    """
+    total = 0.0
+    for code, share in shares_pct.items():
+        if not math.isfinite(share) or share < 0.0:
+            raise ValueError(
+                f"Ingredient '{code}' share must be a finite non-negative number, got {share}."
+            )
+        if code not in prices_rub_per_kg:
+            raise KeyError(f"Missing price in prices_rub_per_kg for ingredient '{code}'.")
+        price = prices_rub_per_kg[code]
+        if not math.isfinite(price) or price < 0.0:
+            raise ValueError(
+                f"Ingredient '{code}' price must be a finite non-negative number, got {price}."
+            )
+        total += (share / 100.0) * price * 1000.0
+    return total
+
+
+class IngredientConstraintSchema(BaseModel):
+    """Raw material bounds and pricing constraints for simplex optimization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    canonical_code: str = Field(min_length=1)
+    price_rub_per_kg: float = Field(ge=0.0)
+    min_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    max_pct: float = Field(default=100.0, ge=0.0, le=100.0)
+    category: str | None = None
+    is_import_replaced: bool = False
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> IngredientConstraintSchema:
+        if not (0.0 <= self.min_pct <= self.max_pct <= 100.0):
+            raise ValueError(
+                f"Bounds must satisfy 0 <= min_pct <= max_pct <= 100 "
+                f"(got min_pct={self.min_pct}, max_pct={self.max_pct})."
+            )
+        return self
+
+
+class ForbiddenPairSchema(BaseModel):
+    """Hard constraint forbidding two incompatible ingredients in the same batch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ingredient_a_code: str = Field(min_length=1)
+    ingredient_b_code: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_distinct_pair(self) -> ForbiddenPairSchema:
+        if self.ingredient_a_code == self.ingredient_b_code:
+            raise ValueError(
+                "ForbiddenPairSchema requires two distinct ingredient codes "
+                f"(got '{self.ingredient_a_code}' for both)."
+            )
+        return self
+
+
+class GroupConstraintSchema(BaseModel):
+    """Sum-share bounds across a named group of ingredients (e.g., total fillers)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    ingredient_codes: list[str] = Field(min_length=1)
+    min_sum_pct: float = Field(ge=0.0, le=100.0)
+    max_sum_pct: float = Field(ge=0.0, le=100.0)
+
+    @field_validator("ingredient_codes")
+    @classmethod
+    def _validate_codes(cls, value: list[str]) -> list[str]:
+        if any(not code.strip() for code in value):
+            raise ValueError("GroupConstraintSchema.ingredient_codes must not contain blank items.")
+        if len(set(value)) != len(value):
+            raise ValueError("GroupConstraintSchema.ingredient_codes must be unique.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_sum_bounds(self) -> GroupConstraintSchema:
+        if not (0.0 <= self.min_sum_pct <= self.max_sum_pct <= 100.0):
+            raise ValueError(
+                f"Group bounds must satisfy 0 <= min_sum_pct <= max_sum_pct <= 100 "
+                f"(got min_sum_pct={self.min_sum_pct}, max_sum_pct={self.max_sum_pct})."
+            )
+        return self
+
+
+class TargetSpecSchema(BaseModel):
+    """GOST/TU target specification for an optimization objective."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    property_name: str = Field(min_length=1)
+    unit: str | None = None
+    min_limit: float | None = None
+    max_limit: float | None = None
+    direction: OptimizationDirection
+    is_cost_target: bool = False
+
+    @model_validator(mode="after")
+    def _validate_limits(self) -> TargetSpecSchema:
+        if (
+            self.min_limit is not None
+            and self.max_limit is not None
+            and self.min_limit > self.max_limit
+        ):
+            raise ValueError(
+                f"TargetSpecSchema min_limit ({self.min_limit}) must be <= "
+                f"max_limit ({self.max_limit})."
+            )
+        return self
+
+
+class PropertyPredictionInterval(BaseModel):
+    """Conformal prediction interval (MAPIE-compatible) for a single target property."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    y_hat: float
+    y_low: float
+    y_high: float
+    alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
+
+    @model_validator(mode="after")
+    def _validate_interval(self) -> PropertyPredictionInterval:
+        if not (
+            math.isfinite(self.y_low) and math.isfinite(self.y_hat) and math.isfinite(self.y_high)
+        ):
+            raise ValueError("Prediction interval bounds and point estimate must be finite.")
+        if not (self.y_low <= self.y_hat <= self.y_high):
+            raise ValueError(
+                "Prediction interval must satisfy y_low <= y_hat <= y_high "
+                f"(got y_low={self.y_low}, y_hat={self.y_hat}, y_high={self.y_high})."
+            )
+        return self
+
+
+class FormulationSampleSchema(BaseModel):
+    """De-identified historical laboratory batch (numeric/canonical codes only, zero PII)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sample_index: int = Field(ge=0)
+    experiment_date: date | None = None
+    ingredient_shares: dict[str, float]
+    process_params: dict[str, float | None] = Field(default_factory=dict)
+    targets: dict[str, float | None] = Field(default_factory=dict)
+    mass_sum_pct: float = Field(ge=0.0)
+    mass_balance_error: bool = False
+    outlier_suspect: bool = False
+    passed_spec: bool | None = None
+
+    @field_validator("ingredient_shares")
+    @classmethod
+    def _validate_shares(cls, value: dict[str, float]) -> dict[str, float]:
+        for code, share in value.items():
+            if not code.strip():
+                raise ValueError("Ingredient canonical code must not be empty.")
+            if not math.isfinite(share) or share < 0.0:
+                raise ValueError(
+                    f"Ingredient '{code}' share must be finite and >= 0 (got {share})."
+                )
+        return value
+
+
+class RetrotestRequest(BaseModel):
+    """De-identified numeric matrix payload for blind retrotesting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    feature_names: list[str] = Field(min_length=1)
+    target_names: list[str] = Field(min_length=1)
+    X: list[list[float]]
+    y: dict[str, list[float | None]]
+    dates: list[date | None] | None = None
+    mode: SplitMode = SplitMode.KFOLD
+    alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
+    n_splits: int = Field(default=5, ge=2, le=20)
+
+    @model_validator(mode="after")
+    def _validate_matrix_consistency(self) -> RetrotestRequest:
+        n_rows = len(self.X)
+        if n_rows < 5:
+            raise ValueError(f"RetrotestRequest requires at least 5 rows in X (got {n_rows}).")
+
+        n_features = len(self.feature_names)
+        if len(set(self.feature_names)) != n_features:
+            raise ValueError("RetrotestRequest.feature_names must be unique.")
+
+        for row_idx, row in enumerate(self.X):
+            if len(row) != n_features:
+                raise ValueError(
+                    f"Row {row_idx} in X has width {len(row)}, expected {n_features}."
+                )
+            if not all(math.isfinite(val) for val in row):
+                raise ValueError(f"Row {row_idx} in X contains non-finite values.")
+
+        if len(set(self.target_names)) != len(self.target_names):
+            raise ValueError("RetrotestRequest.target_names must be unique.")
+
+        missing_targets = [name for name in self.target_names if name not in self.y]
+        if missing_targets:
+            raise ValueError(f"Targets missing from y mapping: {missing_targets}.")
+
+        for target_name, values in self.y.items():
+            if len(values) != n_rows:
+                raise ValueError(
+                    f"Target '{target_name}' has length {len(values)}, expected {n_rows}."
+                )
+            for idx, val in enumerate(values):
+                if val is not None and not math.isfinite(val):
+                    raise ValueError(
+                        f"Target '{target_name}' contains non-finite value at row {idx}."
+                    )
+
+        if self.dates is not None and len(self.dates) != n_rows:
+            raise ValueError(f"dates has length {len(self.dates)}, expected {n_rows}.")
+
+        if self.mode == SplitMode.KFOLD and self.n_splits > n_rows:
+            raise ValueError(
+                f"n_splits ({self.n_splits}) cannot exceed number of rows ({n_rows})."
+            )
+
+        return self
+
+
+class RetrotestPredictionPoint(BaseModel):
+    """Single out-of-sample actual-vs-predicted point from blind retrotesting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    row_index: int = Field(ge=0)
+    y_true: float
+    y_pred: PropertyPredictionInterval
+
+
+class RetrotestMetricRow(BaseModel):
+    """Aggregated blind retrotest quality metrics for one target property."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    property_name: str = Field(min_length=1)
+    r2: float
+    mae: float = Field(ge=0.0)
+    rmse: float = Field(ge=0.0)
+    picp: float = Field(ge=0.0, le=1.0)
+    baseline_r2: float
+    baseline_mae: float = Field(ge=0.0)
+    n_evaluated: int = Field(ge=1)
+
+
+class RetrotestResponse(BaseModel):
+    """Complete blind retrotesting report across all requested targets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: SplitMode
+    alpha: float = Field(gt=0.0, lt=1.0)
+    model_version: str = Field(min_length=1)
+    metrics: list[RetrotestMetricRow]
+    predictions: dict[str, list[RetrotestPredictionPoint]]
+
+
+class OptimizeRequest(BaseModel):
+    """De-identified optimization request for multi-objective Pareto candidate generation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ingredients: list[IngredientConstraintSchema] = Field(min_length=1)
+    forbidden_pairs: list[ForbiddenPairSchema] = Field(default_factory=list)
+    group_constraints: list[GroupConstraintSchema] = Field(default_factory=list)
+    targets: list[TargetSpecSchema] = Field(min_length=1)
+    historical_samples: list[FormulationSampleSchema] = Field(min_length=1)
+    baseline_cost_per_ton_rub: float | None = Field(default=None, ge=0.0)
+    n_candidates: int = Field(default=10, ge=5, le=15)
+    alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
+    mass_balance_epsilon: float = Field(default=DEFAULT_MASS_BALANCE_EPSILON, gt=0.0, le=5.0)
+
+    @model_validator(mode="after")
+    def _validate_simplex_feasibility(self) -> OptimizeRequest:
+        codes = [item.canonical_code for item in self.ingredients]
+        if len(set(codes)) != len(codes):
+            raise ValueError("OptimizeRequest.ingredients canonical_code values must be unique.")
+
+        min_total = sum(item.min_pct for item in self.ingredients)
+        max_total = sum(item.max_pct for item in self.ingredients)
+        if min_total > 100.0 + self.mass_balance_epsilon:
+            raise ValueError(
+                f"Infeasible simplex bounds: sum(min_pct)={min_total:.3f}% exceeds "
+                f"100% + epsilon ({100.0 + self.mass_balance_epsilon:.3f}%)."
+            )
+        if max_total < 100.0 - self.mass_balance_epsilon:
+            raise ValueError(
+                f"Infeasible simplex bounds: sum(max_pct)={max_total:.3f}% is below "
+                f"100% - epsilon ({100.0 - self.mass_balance_epsilon:.3f}%)."
+            )
+        return self
+
+
+class CandidateFormulation(BaseModel):
+    """Single recommended candidate formulation obeying the 100% simplex invariant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rank: int = Field(ge=1)
+    candidate_id: str = Field(min_length=1)
+    ingredient_shares: dict[str, float]
+    mass_sum_pct: float
+    process_params: dict[str, float] = Field(default_factory=dict)
+    predictions: dict[str, PropertyPredictionInterval]
+    compliance: dict[str, GoalComplianceStatus]
+    cost_per_ton_rub: float = Field(ge=0.0)
+    savings_rub_per_ton: float | None = None
+    savings_pct: float | None = None
+    ood_status: OODStatus
+    ood_distance: float = Field(ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_simplex_and_shares(self) -> CandidateFormulation:
+        if not self.ingredient_shares:
+            raise ValueError("CandidateFormulation.ingredient_shares must not be empty.")
+        for code, share in self.ingredient_shares.items():
+            if not math.isfinite(share) or not (0.0 <= share <= 100.0):
+                raise ValueError(
+                    f"Candidate '{self.candidate_id}' ingredient '{code}' share "
+                    f"must satisfy 0 <= x <= 100 (got {share})."
+                )
+        computed_sum = sum(self.ingredient_shares.values())
+        if abs(self.mass_sum_pct - computed_sum) > _MASS_SUM_CONSISTENCY_TOL:
+            raise ValueError(
+                f"Candidate '{self.candidate_id}' mass_sum_pct ({self.mass_sum_pct:.4f}) "
+                f"does not match sum(ingredient_shares) ({computed_sum:.4f})."
+            )
+        if abs(self.mass_sum_pct - 100.0) > DEFAULT_MASS_BALANCE_EPSILON:
+            raise ValueError(
+                f"Candidate '{self.candidate_id}' violates mass balance invariant: "
+                f"mass_sum_pct={self.mass_sum_pct:.4f}% is outside 100.0 +/- "
+                f"{DEFAULT_MASS_BALANCE_EPSILON}%."
+            )
+        return self
+
+
+class OptimizeResponse(BaseModel):
+    """Output payload of multi-objective candidate optimization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_version: str = Field(min_length=1)
+    n_training_samples: int = Field(ge=1)
+    candidates: list[CandidateFormulation]
+    warnings: list[str] = Field(default_factory=list)
