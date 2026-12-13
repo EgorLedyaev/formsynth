@@ -233,30 +233,19 @@ export function ActualVsPredictedChart({
   const insideCount = points.filter((p) => p.inside_interval).length;
 
   return (
-    <div className="parity-chart-wrap">
-      <div className="parity-chart-head">
-        <div>
-          <h3 className="parity-chart-title">
-            Факт против Прогноза · {propertyName}
-          </h3>
-          <p className="panel-subtitle">
-            Равномасштабная диаграмма паритета с конформными интервалами MAPIE ({confidencePct}%)
-          </p>
+    <div className="chart-wrap">
+      <div className="chart-head">
+        <div className="chart-title">
+          Факт / Прогноз · {propertyName}
         </div>
-
-        <div className="chip-group">
-          <span className="chip chip-mono">Точек: {points.length}</span>
-          <span className="chip chip-mono chip-accent">
-            В ИД: {insideCount}/{points.length} (
-            {((insideCount / points.length) * 100).toFixed(1)}%)
-          </span>
-          {metric !== null && (
-            <span className="chip chip-mono">R² = {formatNum(metric.r2, 3)}</span>
-          )}
+        <div className="chart-meta">
+          Точек: {points.length} · В интервале MAPIE {confidencePct}%: {insideCount}/{points.length} (
+          {((insideCount / points.length) * 100).toFixed(1)}%)
+          {metric !== null ? ` · R² = ${formatNum(metric.r2, 3)}` : ""}
         </div>
       </div>
 
-      <div className="parity-chart-stage">
+      <div className="chart-stage">
         <svg
           className="parity-chart-svg"
           viewBox={`0 0 ${VIEWBOX_WIDTH} ${VIEWBOX_HEIGHT}`}
@@ -616,32 +605,27 @@ export function ActualVsPredictedChart({
               <dt>Покрытие MAPIE</dt>
               <dd>
                 <span
-                  className={`chip ${
-                    activePoint.inside_interval ? "chip-pass" : "chip-err"
+                  className={`inline-badge ${
+                    activePoint.inside_interval ? "is-ok" : "is-err"
                   }`}
                 >
                   {activePoint.inside_interval ? "Да" : "Нет"}
                 </span>
               </dd>
 
-              <dt>OOD статус</dt>
-              <dd className="parity-tooltip-ood">
+              <dt>OOD</dt>
+              <dd>
                 {activePoint.ood_status !== null ? (
                   <OodStatusBadge status={activePoint.ood_status} />
                 ) : (
-                  <span className="chip">н/д</span>
-                )}
-                {activePoint.ood_distance !== null && (
-                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                    d = {formatNum(activePoint.ood_distance, 3)}
-                  </span>
+                  <span className="muted">н/д</span>
                 )}
               </dd>
             </dl>
 
             {activePoint.is_censored && (
-              <div className="parity-tooltip-censored">
-                <span className="chip chip-warn">Цензурированное измерение</span>
+              <div style={{ marginTop: 6 }}>
+                <span className="inline-badge is-warn">Цензурированное</span>
               </div>
             )}
           </div>
@@ -654,7 +638,7 @@ export function ActualVsPredictedChart({
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="8" cy="8" r="4.6" fill="#1d4ed8" stroke="#ffffff" strokeWidth="1.2" />
           </svg>
-          <span>В ИД и IN_DOMAIN</span>
+          <span>В области, в интервале</span>
         </div>
 
         <div className="parity-legend-item">
@@ -667,7 +651,7 @@ export function ActualVsPredictedChart({
             />
             <circle cx="8" cy="8" r="1.6" fill="#fffbeb" />
           </svg>
-          <span>BORDERLINE (граница области)</span>
+          <span>На границе OOD</span>
         </div>
 
         <div className="parity-legend-item">
@@ -685,7 +669,7 @@ export function ActualVsPredictedChart({
             <line x1="5.6" y1="5.6" x2="10.4" y2="10.4" stroke="#ffffff" strokeWidth="1.3" />
             <line x1="10.4" y1="5.6" x2="5.6" y2="10.4" stroke="#ffffff" strokeWidth="1.3" />
           </svg>
-          <span>OOD_HIGH_RISK или вне ИД</span>
+          <span>Вне области OOD / вне интервала</span>
         </div>
 
         <div className="parity-legend-item">

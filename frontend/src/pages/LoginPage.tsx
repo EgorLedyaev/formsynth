@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type { HealthResponse, UserOut } from "../api/types";
-import { ComputeBackendBadge } from "../components/StatusBadges";
+import { formatComputeBackend } from "../components/StatusBadges";
 
 interface LoginPageProps {
   health: HealthResponse | null;
@@ -20,6 +20,7 @@ export function LoginPage({
   const [email, setEmail] = useState<string>("");
   const [password, setPassword] = useState<string>("");
   const [tenantSlug, setTenantSlug] = useState<string>("");
+  const [showTenantField, setShowTenantField] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [retryingSession, setRetryingSession] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -30,7 +31,7 @@ export function LoginPage({
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
-      setErrorMessage("Укажите корпоративную почту и пароль.");
+      setErrorMessage("Укажите почту и пароль.");
       return;
     }
 
@@ -47,7 +48,7 @@ export function LoginPage({
       if (err instanceof ApiError) {
         setErrorMessage(err.detail);
       } else {
-        setErrorMessage("Не удалось выполнить вход. Проверьте доступность API.");
+        setErrorMessage("Не удалось выполнить вход. Проверьте доступность сервера.");
       }
     } finally {
       setSubmitting(false);
@@ -55,51 +56,43 @@ export function LoginPage({
   }
 
   return (
-    <div className="login-page">
-      <div className="login-card">
+    <div className="login-viewport">
+      <div className="login-box">
         <div className="login-brand">
-          <span className="rail-brand-mark" aria-hidden="true">
-            FS
+          <span className="brand-mark" aria-hidden="true">
+            ФС
           </span>
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 16 }}>ФормСинтез</div>
-            <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-              FormSynth Industrial R&amp;D Platform
-            </div>
-          </div>
+          <span className="brand-name">ФормСинтез</span>
         </div>
 
-        <h1 className="login-heading">Вход в лабораторный контур</h1>
-        <p className="login-desc">
-          Авторизация с изоляцией данных по тенанту (PostgreSQL RLS).
-        </p>
+        <h1 className="login-title">Вход в ФормСинтез</h1>
 
         {sessionWarning !== null && (
-          <div className="alert alert-warn" role="status" style={{ marginBottom: 14 }}>
+          <div className="banner banner-warn" role="status" style={{ marginBottom: 12 }}>
             <span>{sessionWarning}</span>
             {onRetrySession !== undefined && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn-secondary btn-xs"
                 disabled={retryingSession}
                 onClick={() => {
                   setRetryingSession(true);
                   void onRetrySession().finally(() => setRetryingSession(false));
                 }}
               >
-                {retryingSession ? "Проверка..." : "Повторить"}
+                {retryingSession ? "Проверка…" : "Повторить"}
               </button>
             )}
           </div>
         )}
 
         {errorMessage !== null && (
-          <div className="alert alert-err" role="alert" style={{ marginBottom: 14 }}>
+          <div className="banner banner-err" role="alert" style={{ marginBottom: 12 }}>
             <span>{errorMessage}</span>
           </div>
         )}
 
-        <form className="login-form" onSubmit={(e) => void handleSubmit(e)} noValidate>
+        <form className="login-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="field">
             <label htmlFor="login-email" className="field-label">
               Электронная почта
@@ -109,9 +102,10 @@ export function LoginPage({
               type="email"
               className="input"
               autoComplete="username"
-              placeholder="technologist@plant.ru"
+              placeholder="name@company.ru"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
+              disabled={submitting}
               required
             />
           </div>
@@ -127,50 +121,57 @@ export function LoginPage({
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              disabled={submitting}
               required
             />
           </div>
 
-          <div className="field">
-            <label htmlFor="login-tenant" className="field-label">
-              Идентификатор предприятия (tenant_slug, опционально)
-            </label>
-            <input
-              id="login-tenant"
-              type="text"
-              className="input mono"
-              placeholder="например, polyplast-rd"
-              value={tenantSlug}
-              onChange={(e) => setTenantSlug(e.target.value)}
-            />
-            <span className="field-hint">
-              Оставьте пустым, если почта привязана к одному предприятию.
-            </span>
-          </div>
+          {showTenantField ? (
+            <div className="field">
+              <label htmlFor="login-tenant" className="field-label">
+                Код организации (необязательно)
+              </label>
+              <input
+                id="login-tenant"
+                type="text"
+                className="input mono"
+                placeholder="например, lab-a"
+                value={tenantSlug}
+                onChange={(e) => setTenantSlug(e.target.value)}
+                disabled={submitting}
+              />
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              style={{ alignSelf: "flex-start", paddingLeft: 0 }}
+              onClick={() => setShowTenantField(true)}
+            >
+              Указать организацию
+            </button>
+          )}
 
           <button
             type="submit"
-            className="btn btn-primary"
+            className="btn-primary login-submit"
             disabled={submitting}
-            aria-busy={submitting}
-            style={{ width: "100%", padding: "9px 14px", marginTop: 4 }}
           >
-            {submitting ? "Выполняется вход..." : "Войти в систему"}
+            {submitting ? "Вход…" : "Войти"}
           </button>
         </form>
 
-        <div
-          className="split-row"
-          style={{
-            marginTop: 18,
-            paddingTop: 14,
-            borderTop: "1px solid var(--border-subtle)",
-            fontSize: 12,
-            color: "var(--ink-muted)",
-          }}
-        >
-          <span>Контур вычислений</span>
-          <ComputeBackendBadge mode={health?.compute_backend ?? null} />
+        <div className="login-footer">
+          <span className="inline-row" style={{ gap: 6 }}>
+            <span
+              className={`status-dot-inline ${
+                health?.status === "ok" ? "is-ok" : "is-warn"
+              }`}
+              aria-hidden="true"
+            />
+            {health?.status === "ok" ? "Сервер доступен" : "Нет связи с сервером"}
+          </span>
+          <span>{formatComputeBackend(health?.compute_backend)}</span>
         </div>
       </div>
     </div>

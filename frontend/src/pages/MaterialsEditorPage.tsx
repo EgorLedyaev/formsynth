@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
   ForbiddenPairOut,
@@ -9,1066 +9,780 @@ import type {
   TargetDirection,
   TargetSpecOut,
 } from "../api/types";
+import { formatTargetDirection } from "../components/StatusBadges";
 
 interface MaterialsEditorPageProps {
   project: ProjectOut;
 }
 
-type MaterialsTab = "ingredients" | "forbidden" | "groups" | "targets";
-
 interface IngredientDraft {
   canonical_code: string;
   canonical_name: string;
-  category: string;
   price_rub_per_kg: string;
   min_pct: string;
   max_pct: string;
-  is_import_replaced: boolean;
-  synonyms_text: string;
-  dirty: boolean;
+  synonyms: string;
 }
 
 interface TargetDraft {
   property_name: string;
   unit: string;
+  direction: TargetDirection;
   min_limit: string;
   max_limit: string;
-  direction: TargetDirection;
-  is_cost_target: boolean;
-  dirty: boolean;
 }
 
-const DIRECTION_OPTIONS: readonly { value: TargetDirection; label: string }[] = [
-  { value: "maximize", label: "Максимизировать (↑)" },
-  { value: "minimize", label: "Минимизировать (↓)" },
-  { value: "target_range", label: "Удержать в допуске [min; max]" },
-];
-
-function parseSynonyms(text: string): string[] {
-  return text
-    .split(/[;,]/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-}
-
-function parseRequiredFloat(text: string): number | null {
-  const trimmed = text.trim();
-  if (!trimmed) {
+function parseOptionalNumber(raw: string): number | null {
+  const trimmed = raw.trim().replace(",", ".");
+  if (trimmed.length === 0) {
     return null;
   }
-  const value = Number(trimmed.replace(/\s+/g, "").replace(",", "."));
-  return Number.isNaN(value) || !Number.isFinite(value) ? null : value;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
 }
 
-function parseOptionalFloat(text: string): { value: number | null; valid: boolean } {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return { value: null, valid: true };
+function formatNum(value: number | null, digits = 2): string {
+  if (value === null || !Number.isFinite(value)) {
+    return "—";
   }
-  const value = Number(trimmed.replace(/\s+/g, "").replace(",", "."));
-  if (Number.isNaN(value) || !Number.isFinite(value)) {
-    return { value: null, valid: false };
-  }
-  return { value, valid: true };
-}
-
-function toIngredientDraft(ing: IngredientOut): IngredientDraft {
-  return {
-    canonical_code: ing.canonical_code,
-    canonical_name: ing.canonical_name,
-    category: ing.category ?? "",
-    price_rub_per_kg: String(ing.price_rub_per_kg),
-    min_pct: String(ing.min_pct),
-    max_pct: String(ing.max_pct),
-    is_import_replaced: ing.is_import_replaced,
-    synonyms_text: ing.synonyms.join("; "),
-    dirty: false,
-  };
-}
-
-function toTargetDraft(target: TargetSpecOut): TargetDraft {
-  return {
-    property_name: target.property_name,
-    unit: target.unit ?? "",
-    min_limit: target.min_limit !== null ? String(target.min_limit) : "",
-    max_limit: target.max_limit !== null ? String(target.max_limit) : "",
-    direction: target.direction,
-    is_cost_target: target.is_cost_target,
-    dirty: false,
-  };
+  return value.toLocaleString("ru-RU", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
 }
 
 export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   const csvInputRef = useRef<HTMLInputElement | null>(null);
-
-  const [activeTab, setActiveTab] = useState<MaterialsTab>("ingredients");
-  const [loading, setLoading] = useState<boolean>(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [infoMessage, setInfoMessage] = useState<string | null>(null);
-
   const [ingredients, setIngredients] = useState<IngredientOut[]>([]);
-  const [ingredientDrafts, setIngredientDrafts] = useState<Record<string, IngredientDraft>>({});
-  const [savingIngIds, setSavingIngIds] = useState<Record<string, boolean>>({});
-  const [importingCsv, setImportingCsv] = useState<boolean>(false);
-
   const [forbiddenPairs, setForbiddenPairs] = useState<ForbiddenPairOut[]>([]);
   const [groupConstraints, setGroupConstraints] = useState<GroupConstraintOut[]>([]);
-
   const [targets, setTargets] = useState<TargetSpecOut[]>([]);
-  const [targetDrafts, setTargetDrafts] = useState<Record<string, TargetDraft>>({});
-  const [savingTargetIds, setSavingTargetIds] = useState<Record<string, boolean>>({});
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  // New ingredient form state
-  const [newCode, setNewCode] = useState<string>("");
-  const [newName, setNewName] = useState<string>("");
-  const [newCategory, setNewCategory] = useState<string>("");
-  const [newPrice, setNewPrice] = useState<string>("0");
-  const [newMinPct, setNewMinPct] = useState<string>("0");
-  const [newMaxPct, setNewMaxPct] = useState<string>("100");
-  const [newImportReplaced, setNewImportReplaced] = useState<boolean>(false);
-  const [newSynonyms, setNewSynonyms] = useState<string>("");
-  const [addingIngredient, setAddingIngredient] = useState<boolean>(false);
+  const [ingSearch, setIngSearch] = useState<string>("");
+  const [showAddIngredient, setShowAddIngredient] = useState<boolean>(false);
+  const [newIng, setNewIng] = useState<IngredientDraft>({
+    canonical_code: "",
+    canonical_name: "",
+    price_rub_per_kg: "150",
+    min_pct: "0",
+    max_pct: "100",
+    synonyms: "",
+  });
+  const [editingIngId, setEditingIngId] = useState<string | null>(null);
+  const [editIngDraft, setEditIngDraft] = useState<IngredientDraft | null>(null);
+  const [savingIng, setSavingIng] = useState<boolean>(false);
+  const [importingCsv, setImportingCsv] = useState<boolean>(false);
 
-  // New forbidden pair state
-  const [pairAId, setPairAId] = useState<string>("");
-  const [pairBId, setPairBId] = useState<string>("");
+  // Forbidden pair form
+  const [pairA, setPairA] = useState<string>("");
+  const [pairB, setPairB] = useState<string>("");
   const [pairReason, setPairReason] = useState<string>("");
-  const [addingPair, setAddingPair] = useState<boolean>(false);
+  const [savingPair, setSavingPair] = useState<boolean>(false);
 
-  // New group constraint state
+  // Group constraint form
   const [groupName, setGroupName] = useState<string>("");
-  const [groupCategory, setGroupCategory] = useState<string>("");
+  const [groupMin, setGroupMin] = useState<string>("0");
+  const [groupMax, setGroupMax] = useState<string>("100");
   const [groupSelectedIds, setGroupSelectedIds] = useState<string[]>([]);
-  const [groupMinSum, setGroupMinSum] = useState<string>("0");
-  const [groupMaxSum, setGroupMaxSum] = useState<string>("100");
-  const [addingGroup, setAddingGroup] = useState<boolean>(false);
+  const [savingGroup, setSavingGroup] = useState<boolean>(false);
 
-  // New target spec state
-  const [newTargetProp, setNewTargetProp] = useState<string>("");
-  const [newTargetUnit, setNewTargetUnit] = useState<string>("");
-  const [newTargetMin, setNewTargetMin] = useState<string>("");
-  const [newTargetMax, setNewTargetMax] = useState<string>("");
-  const [newTargetDir, setNewTargetDir] = useState<TargetDirection>("maximize");
-  const [newTargetCost, setNewTargetCost] = useState<boolean>(false);
-  const [addingTarget, setAddingTarget] = useState<boolean>(false);
-
-  const syncIngredientState = useCallback((list: IngredientOut[]): void => {
-    setIngredients(list);
-    const drafts: Record<string, IngredientDraft> = {};
-    for (const item of list) {
-      drafts[item.id] = toIngredientDraft(item);
-    }
-    setIngredientDrafts(drafts);
-  }, []);
-
-  const syncTargetState = useCallback((list: TargetSpecOut[]): void => {
-    setTargets(list);
-    const drafts: Record<string, TargetDraft> = {};
-    for (const item of list) {
-      drafts[item.id] = toTargetDraft(item);
-    }
-    setTargetDrafts(drafts);
-  }, []);
+  // Targets form
+  const [showAddTarget, setShowAddTarget] = useState<boolean>(false);
+  const [newTarget, setNewTarget] = useState<TargetDraft>({
+    property_name: "",
+    unit: "",
+    direction: "maximize",
+    min_limit: "",
+    max_limit: "",
+  });
+  const [editingTargetId, setEditingTargetId] = useState<string | null>(null);
+  const [editTargetDraft, setEditTargetDraft] = useState<TargetDraft | null>(null);
+  const [savingTarget, setSavingTarget] = useState<boolean>(false);
 
   const loadAll = useCallback(async (): Promise<void> => {
     setLoading(true);
+    setErrorMessage(null);
     try {
-      const [ingList, pairsList, groupsList, targetsList] = await Promise.all([
+      const [ings, pairs, groups, specs] = await Promise.all([
         apiClient.listIngredients(project.id),
         apiClient.listForbiddenPairs(project.id),
         apiClient.listGroupConstraints(project.id),
         apiClient.listTargets(project.id),
       ]);
-      syncIngredientState(ingList);
-      setForbiddenPairs(pairsList);
-      setGroupConstraints(groupsList);
-      syncTargetState(targetsList);
+      setIngredients(ings);
+      setForbiddenPairs(pairs);
+      setGroupConstraints(groups);
+      setTargets(specs);
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось загрузить справочник сырья и ограничений.");
-      }
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.detail
+          : "Не удалось загрузить справочник сырья и допусков.",
+      );
     } finally {
       setLoading(false);
     }
-  }, [project.id, syncIngredientState, syncTargetState]);
+  }, [project.id]);
 
   useEffect(() => {
-    setErrorMessage(null);
-    setInfoMessage(null);
+    setEditingIngId(null);
+    setEditingTargetId(null);
+    setNotice(null);
     void loadAll();
-  }, [project.id, loadAll]);
+  }, [loadAll]);
 
-  async function handleCsvImport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const file = event.target.files?.[0];
-    event.target.value = "";
+  const filteredIngredients = useMemo(() => {
+    const q = ingSearch.trim().toLowerCase();
+    if (!q) {
+      return ingredients;
+    }
+    return ingredients.filter(
+      (i) =>
+        i.canonical_code.toLowerCase().includes(q) ||
+        i.canonical_name.toLowerCase().includes(q) ||
+        i.synonyms.some((s) => s.toLowerCase().includes(q)),
+    );
+  }, [ingredients, ingSearch]);
+
+  const ingredientCodeMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const i of ingredients) {
+      map.set(i.id, i.canonical_code);
+    }
+    return map;
+  }, [ingredients]);
+
+  async function handleImportCsv(file: File | null): Promise<void> {
     if (!file) {
       return;
     }
-
-    setErrorMessage(null);
-    setInfoMessage(null);
     setImportingCsv(true);
+    setErrorMessage(null);
+    setNotice(null);
     try {
       const res = await apiClient.importIngredientsCsv(project.id, file);
-      syncIngredientState(res.ingredients);
-      const pairs = await apiClient.listForbiddenPairs(project.id);
-      setForbiddenPairs(pairs);
-      setInfoMessage(
-        `Импорт CSV завершён: сырья — ${res.imported_ingredients}, синонимов — ${res.imported_synonyms}, запрещённых пар — ${res.imported_forbidden_pairs}.`,
+      setNotice(
+        `Загружено сырья: ${res.imported_ingredients}, синонимов: ${res.imported_synonyms}, запретных пар: ${res.imported_forbidden_pairs}.`,
       );
+      await loadAll();
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Ошибка при импорте прайс-листа CSV.");
-      }
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Ошибка импорта прайса CSV.",
+      );
     } finally {
       setImportingCsv(false);
     }
   }
 
-  function updateIngredientDraftField<K extends keyof IngredientDraft>(
-    ingredientId: string,
-    field: K,
-    value: IngredientDraft[K],
-  ): void {
-    setIngredientDrafts((prev) => {
-      const current = prev[ingredientId];
-      if (!current) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [ingredientId]: {
-          ...current,
-          [field]: value,
-          dirty: true,
-        },
-      };
+  async function handleCreateIngredient(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    setErrorMessage(null);
+    const price = parseOptionalNumber(newIng.price_rub_per_kg);
+    const minP = parseOptionalNumber(newIng.min_pct);
+    const maxP = parseOptionalNumber(newIng.max_pct);
+    if (!newIng.canonical_code.trim() || !newIng.canonical_name.trim()) {
+      setErrorMessage("Укажите код и название компонента.");
+      return;
+    }
+    if (price === null || minP === null || maxP === null || minP > maxP) {
+      setErrorMessage("Проверьте цену и границы долей (мин ≤ макс).");
+      return;
+    }
+
+    setSavingIng(true);
+    try {
+      const created = await apiClient.createIngredient(project.id, {
+        canonical_code: newIng.canonical_code.trim(),
+        canonical_name: newIng.canonical_name.trim(),
+        price_rub_per_kg: price,
+        min_pct: minP,
+        max_pct: maxP,
+        synonyms: newIng.synonyms
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0),
+      });
+      setIngredients((prev) => [...prev, created]);
+      setNewIng({
+        canonical_code: "",
+        canonical_name: "",
+        price_rub_per_kg: "150",
+        min_pct: "0",
+        max_pct: "100",
+        synonyms: "",
+      });
+      setShowAddIngredient(false);
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось добавить компонент.",
+      );
+    } finally {
+      setSavingIng(false);
+    }
+  }
+
+  function startEditIngredient(ing: IngredientOut): void {
+    setEditingIngId(ing.id);
+    setEditIngDraft({
+      canonical_code: ing.canonical_code,
+      canonical_name: ing.canonical_name,
+      price_rub_per_kg: String(ing.price_rub_per_kg),
+      min_pct: String(ing.min_pct),
+      max_pct: String(ing.max_pct),
+      synonyms: ing.synonyms.join(", "),
     });
   }
 
-  async function handleSaveIngredient(ingredientId: string): Promise<void> {
-    const draft = ingredientDrafts[ingredientId];
-    if (!draft) {
+  async function handleSaveIngredient(id: string): Promise<void> {
+    if (!editIngDraft) {
+      return;
+    }
+    const price = parseOptionalNumber(editIngDraft.price_rub_per_kg);
+    const minP = parseOptionalNumber(editIngDraft.min_pct);
+    const maxP = parseOptionalNumber(editIngDraft.max_pct);
+    if (price === null || minP === null || maxP === null || minP > maxP) {
+      setErrorMessage("Проверьте цену и границы долей.");
       return;
     }
 
-    const price = parseRequiredFloat(draft.price_rub_per_kg);
-    const minPct = parseRequiredFloat(draft.min_pct);
-    const maxPct = parseRequiredFloat(draft.max_pct);
-    if (price === null || price < 0) {
-      setErrorMessage("Цена сырья должна быть неотрицательным числом.");
-      return;
-    }
-    if (
-      minPct === null ||
-      maxPct === null ||
-      minPct < 0 ||
-      maxPct > 100 ||
-      minPct > maxPct
-    ) {
-      setErrorMessage("Должно выполняться 0 ≤ min% ≤ max% ≤ 100.");
-      return;
-    }
-
+    setSavingIng(true);
     setErrorMessage(null);
-    setSavingIngIds((prev) => ({ ...prev, [ingredientId]: true }));
     try {
-      const updated = await apiClient.updateIngredient(project.id, ingredientId, {
-        canonical_code: draft.canonical_code.trim(),
-        canonical_name: draft.canonical_name.trim(),
-        category: draft.category.trim().length > 0 ? draft.category.trim() : null,
+      const updated = await apiClient.updateIngredient(project.id, id, {
+        canonical_name: editIngDraft.canonical_name.trim(),
         price_rub_per_kg: price,
-        min_pct: minPct,
-        max_pct: maxPct,
-        is_import_replaced: draft.is_import_replaced,
-        synonyms: parseSynonyms(draft.synonyms_text),
+        min_pct: minP,
+        max_pct: maxP,
+        synonyms: editIngDraft.synonyms
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0),
       });
-      setIngredients((prev) =>
-        prev.map((item) => (item.id === updated.id ? updated : item)),
+      setIngredients((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+      setEditingIngId(null);
+      setEditIngDraft(null);
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось сохранить компонент.",
       );
-      setIngredientDrafts((prev) => ({
-        ...prev,
-        [updated.id]: toIngredientDraft(updated),
-      }));
-      setInfoMessage(`Сырьё ${updated.canonical_code} сохранено.`);
-    } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Ошибка сохранения параметров сырья.");
-      }
     } finally {
-      setSavingIngIds((prev) => ({ ...prev, [ingredientId]: false }));
+      setSavingIng(false);
     }
   }
 
-  async function handleDeleteIngredient(ing: IngredientOut): Promise<void> {
+  async function handleDeleteIngredient(id: string): Promise<void> {
     setErrorMessage(null);
-    setSavingIngIds((prev) => ({ ...prev, [ing.id]: true }));
     try {
-      await apiClient.deleteIngredient(project.id, ing.id);
-      setIngredients((prev) => prev.filter((item) => item.id !== ing.id));
-      setIngredientDrafts((prev) => {
-        const next = { ...prev };
-        delete next[ing.id];
-        return next;
-      });
-      setInfoMessage(`Сырьё ${ing.canonical_code} удалено.`);
+      await apiClient.deleteIngredient(project.id, id);
+      setIngredients((prev) => prev.filter((i) => i.id !== id));
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось удалить позицию сырья.");
-      }
-    } finally {
-      setSavingIngIds((prev) => ({ ...prev, [ing.id]: false }));
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось удалить компонент.",
+      );
     }
   }
 
-  async function handleAddIngredient(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
+  async function handleAddPair(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    if (!pairA || !pairB || pairA === pairB) {
+      setErrorMessage("Выберите два разных компонента для запретной пары.");
+      return;
+    }
+    setSavingPair(true);
     setErrorMessage(null);
-    setInfoMessage(null);
-
-    if (!newCode.trim() || !newName.trim()) {
-      setErrorMessage("Укажите канонический код и наименование сырья.");
-      return;
-    }
-
-    const price = parseRequiredFloat(newPrice);
-    const minPct = parseRequiredFloat(newMinPct);
-    const maxPct = parseRequiredFloat(newMaxPct);
-    if (price === null || price < 0) {
-      setErrorMessage("Цена сырья должна быть неотрицательным числом.");
-      return;
-    }
-    if (
-      minPct === null ||
-      maxPct === null ||
-      minPct < 0 ||
-      maxPct > 100 ||
-      minPct > maxPct
-    ) {
-      setErrorMessage("Должно выполняться 0 ≤ min% ≤ max% ≤ 100.");
-      return;
-    }
-
-    setAddingIngredient(true);
-    try {
-      const created = await apiClient.createIngredient(project.id, {
-        canonical_code: newCode.trim(),
-        canonical_name: newName.trim(),
-        category: newCategory.trim().length > 0 ? newCategory.trim() : null,
-        price_rub_per_kg: price,
-        min_pct: minPct,
-        max_pct: maxPct,
-        is_import_replaced: newImportReplaced,
-        synonyms: parseSynonyms(newSynonyms),
-      });
-      setIngredients((prev) => [...prev, created]);
-      setIngredientDrafts((prev) => ({
-        ...prev,
-        [created.id]: toIngredientDraft(created),
-      }));
-      setNewCode("");
-      setNewName("");
-      setNewCategory("");
-      setNewPrice("0");
-      setNewMinPct("0");
-      setNewMaxPct("100");
-      setNewImportReplaced(false);
-      setNewSynonyms("");
-      setInfoMessage(`Добавлено сырьё ${created.canonical_code}.`);
-    } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось добавить сырьё.");
-      }
-    } finally {
-      setAddingIngredient(false);
-    }
-  }
-
-  async function handleAddForbiddenPair(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    setErrorMessage(null);
-    setInfoMessage(null);
-
-    if (!pairAId || !pairBId) {
-      setErrorMessage("Выберите оба компонента запрещённой пары.");
-      return;
-    }
-    if (pairAId === pairBId) {
-      setErrorMessage("Компоненты пары должны быть разными.");
-      return;
-    }
-
-    setAddingPair(true);
     try {
       const created = await apiClient.createForbiddenPair(project.id, {
-        ingredient_a_id: pairAId,
-        ingredient_b_id: pairBId,
-        reason: pairReason.trim().length > 0 ? pairReason.trim() : null,
+        ingredient_a_id: pairA,
+        ingredient_b_id: pairB,
+        reason: pairReason.trim() || null,
       });
       setForbiddenPairs((prev) => [...prev, created]);
-      setPairAId("");
-      setPairBId("");
+      setPairA("");
+      setPairB("");
       setPairReason("");
-      setInfoMessage(
-        `Добавлена запрещённая пара ${created.ingredient_a_code} × ${created.ingredient_b_code}.`,
-      );
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось создать запрещённую пару.");
-      }
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось добавить пару.",
+      );
     } finally {
-      setAddingPair(false);
+      setSavingPair(false);
     }
   }
 
-  async function handleDeleteForbiddenPair(pairId: string): Promise<void> {
-    setErrorMessage(null);
+  async function handleDeletePair(pairId: string): Promise<void> {
     try {
       await apiClient.deleteForbiddenPair(project.id, pairId);
       setForbiddenPairs((prev) => prev.filter((p) => p.id !== pairId));
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось удалить запрещённую пару.");
-      }
-    }
-  }
-
-  function toggleGroupIngredient(ingredientId: string): void {
-    setGroupSelectedIds((prev) =>
-      prev.includes(ingredientId)
-        ? prev.filter((id) => id !== ingredientId)
-        : [...prev, ingredientId],
-    );
-  }
-
-  async function handleAddGroupConstraint(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    setErrorMessage(null);
-    setInfoMessage(null);
-
-    if (!groupName.trim()) {
-      setErrorMessage("Укажите название группового ограничения.");
-      return;
-    }
-    const trimmedCategory = groupCategory.trim();
-    if (trimmedCategory.length === 0 && groupSelectedIds.length === 0) {
       setErrorMessage(
-        "Укажите категорию сырья или выберите хотя бы один компонент группы.",
+        err instanceof ApiError ? err.detail : "Не удалось удалить ограничение.",
       );
-      return;
     }
-    const minSum = parseRequiredFloat(groupMinSum);
-    const maxSum = parseRequiredFloat(groupMaxSum);
-    if (
-      minSum === null ||
-      maxSum === null ||
-      minSum < 0 ||
-      maxSum > 100 ||
-      minSum > maxSum
-    ) {
-      setErrorMessage("Должно выполняться 0 ≤ min сумма % ≤ max сумма % ≤ 100.");
-      return;
-    }
+  }
 
-    setAddingGroup(true);
+  async function handleAddGroup(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    const minSum = parseOptionalNumber(groupMin);
+    const maxSum = parseOptionalNumber(groupMax);
+    if (!groupName.trim() || groupSelectedIds.length === 0) {
+      setErrorMessage("Укажите название группы и выберите хотя бы один компонент.");
+      return;
+    }
+    if (minSum === null || maxSum === null || minSum > maxSum) {
+      setErrorMessage("Проверьте границы суммы группы.");
+      return;
+    }
+    setSavingGroup(true);
+    setErrorMessage(null);
     try {
       const created = await apiClient.createGroupConstraint(project.id, {
         name: groupName.trim(),
-        category: trimmedCategory.length > 0 ? trimmedCategory : null,
         ingredient_ids: groupSelectedIds,
         min_sum_pct: minSum,
         max_sum_pct: maxSum,
       });
       setGroupConstraints((prev) => [...prev, created]);
       setGroupName("");
-      setGroupCategory("");
+      setGroupMin("0");
+      setGroupMax("100");
       setGroupSelectedIds([]);
-      setGroupMinSum("0");
-      setGroupMaxSum("100");
-      setInfoMessage(`Добавлено групповое ограничение «${created.name}».`);
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось создать групповое ограничение.");
-      }
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось сохранить группу.",
+      );
     } finally {
-      setAddingGroup(false);
+      setSavingGroup(false);
     }
   }
 
-  async function handleDeleteGroupConstraint(groupId: string): Promise<void> {
-    setErrorMessage(null);
+  async function handleDeleteGroup(groupId: string): Promise<void> {
     try {
       await apiClient.deleteGroupConstraint(project.id, groupId);
       setGroupConstraints((prev) => prev.filter((g) => g.id !== groupId));
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось удалить групповое ограничение.");
-      }
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось удалить группу.",
+      );
     }
   }
 
-  function updateTargetDraftField<K extends keyof TargetDraft>(
-    targetId: string,
-    field: K,
-    value: TargetDraft[K],
-  ): void {
-    setTargetDrafts((prev) => {
-      const current = prev[targetId];
-      if (!current) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [targetId]: {
-          ...current,
-          [field]: value,
-          dirty: true,
-        },
-      };
+  async function handleCreateTarget(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    if (!newTarget.property_name.trim()) {
+      setErrorMessage("Укажите название показателя.");
+      return;
+    }
+    setSavingTarget(true);
+    setErrorMessage(null);
+    try {
+      const created = await apiClient.createTarget(project.id, {
+        property_name: newTarget.property_name.trim(),
+        unit: newTarget.unit.trim() || null,
+        direction: newTarget.direction,
+        min_limit: parseOptionalNumber(newTarget.min_limit),
+        max_limit: parseOptionalNumber(newTarget.max_limit),
+      });
+      setTargets((prev) => [...prev, created]);
+      setNewTarget({
+        property_name: "",
+        unit: "",
+        direction: "maximize",
+        min_limit: "",
+        max_limit: "",
+      });
+      setShowAddTarget(false);
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось добавить показатель.",
+      );
+    } finally {
+      setSavingTarget(false);
+    }
+  }
+
+  function startEditTarget(spec: TargetSpecOut): void {
+    setEditingTargetId(spec.id);
+    setEditTargetDraft({
+      property_name: spec.property_name,
+      unit: spec.unit ?? "",
+      direction: spec.direction,
+      min_limit: spec.min_limit !== null ? String(spec.min_limit) : "",
+      max_limit: spec.max_limit !== null ? String(spec.max_limit) : "",
     });
   }
 
-  async function handleAddTarget(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
+  async function handleSaveTarget(id: string): Promise<void> {
+    if (!editTargetDraft) {
+      return;
+    }
+    setSavingTarget(true);
     setErrorMessage(null);
-    setInfoMessage(null);
-
-    if (!newTargetProp.trim()) {
-      setErrorMessage("Укажите наименование целевого свойства ГОСТ/ТУ.");
-      return;
-    }
-
-    const minParsed = parseOptionalFloat(newTargetMin);
-    const maxParsed = parseOptionalFloat(newTargetMax);
-    if (!minParsed.valid || !maxParsed.valid) {
-      setErrorMessage("Границы допуска min/max должны быть корректными числами.");
-      return;
-    }
-    if (
-      minParsed.value !== null &&
-      maxParsed.value !== null &&
-      minParsed.value > maxParsed.value
-    ) {
-      setErrorMessage("Минимальный допуск не может превышать максимальный.");
-      return;
-    }
-
-    setAddingTarget(true);
     try {
-      const created = await apiClient.createTarget(project.id, {
-        property_name: newTargetProp.trim(),
-        unit: newTargetUnit.trim().length > 0 ? newTargetUnit.trim() : null,
-        min_limit: minParsed.value,
-        max_limit: maxParsed.value,
-        direction: newTargetDir,
-        is_cost_target: newTargetCost,
-      });
-      setTargets((prev) => [...prev, created]);
-      setTargetDrafts((prev) => ({
-        ...prev,
-        [created.id]: toTargetDraft(created),
-      }));
-      setNewTargetProp("");
-      setNewTargetUnit("");
-      setNewTargetMin("");
-      setNewTargetMax("");
-      setNewTargetDir("maximize");
-      setNewTargetCost(false);
-      setInfoMessage(`Добавлен целевой допуск «${created.property_name}».`);
-    } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось добавить целевой допуск.");
-      }
-    } finally {
-      setAddingTarget(false);
-    }
-  }
-
-  async function handleSaveTarget(targetId: string): Promise<void> {
-    const draft = targetDrafts[targetId];
-    if (!draft) {
-      return;
-    }
-
-    if (!draft.property_name.trim()) {
-      setErrorMessage("Укажите наименование целевого свойства ГОСТ/ТУ.");
-      return;
-    }
-
-    const minParsed = parseOptionalFloat(draft.min_limit);
-    const maxParsed = parseOptionalFloat(draft.max_limit);
-    if (!minParsed.valid || !maxParsed.valid) {
-      setErrorMessage("Границы допуска min/max должны быть корректными числами.");
-      return;
-    }
-    if (
-      minParsed.value !== null &&
-      maxParsed.value !== null &&
-      minParsed.value > maxParsed.value
-    ) {
-      setErrorMessage("Минимальный допуск не может превышать максимальный.");
-      return;
-    }
-
-    setErrorMessage(null);
-    setSavingTargetIds((prev) => ({ ...prev, [targetId]: true }));
-    try {
-      const updated = await apiClient.updateTarget(project.id, targetId, {
-        property_name: draft.property_name.trim(),
-        unit: draft.unit.trim().length > 0 ? draft.unit.trim() : null,
-        min_limit: minParsed.value,
-        max_limit: maxParsed.value,
-        direction: draft.direction,
-        is_cost_target: draft.is_cost_target,
+      const updated = await apiClient.updateTarget(project.id, id, {
+        unit: editTargetDraft.unit.trim() || null,
+        direction: editTargetDraft.direction,
+        min_limit: parseOptionalNumber(editTargetDraft.min_limit),
+        max_limit: parseOptionalNumber(editTargetDraft.max_limit),
       });
       setTargets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-      setTargetDrafts((prev) => ({
-        ...prev,
-        [updated.id]: toTargetDraft(updated),
-      }));
-      setInfoMessage(`Допуск «${updated.property_name}» обновлён.`);
+      setEditingTargetId(null);
+      setEditTargetDraft(null);
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Ошибка сохранения целевого допуска.");
-      }
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось обновить допуск.",
+      );
     } finally {
-      setSavingTargetIds((prev) => ({ ...prev, [targetId]: false }));
+      setSavingTarget(false);
     }
   }
 
-  async function handleDeleteTarget(targetId: string): Promise<void> {
-    setErrorMessage(null);
+  async function handleDeleteTarget(id: string): Promise<void> {
     try {
-      await apiClient.deleteTarget(project.id, targetId);
-      setTargets((prev) => prev.filter((t) => t.id !== targetId));
-      setTargetDrafts((prev) => {
-        const next = { ...prev };
-        delete next[targetId];
-        return next;
-      });
+      await apiClient.deleteTarget(project.id, id);
+      setTargets((prev) => prev.filter((t) => t.id !== id));
     } catch (err: unknown) {
-      if (err instanceof ApiError) {
-        setErrorMessage(err.detail);
-      } else {
-        setErrorMessage("Не удалось удалить целевой допуск.");
-      }
+      setErrorMessage(
+        err instanceof ApiError ? err.detail : "Не удалось удалить показатель.",
+      );
     }
-  }
-
-  function resolveIngredientCodes(ids: string[]): string {
-    if (ids.length === 0) {
-      return "—";
-    }
-    return ids
-      .map((id) => ingredients.find((i) => i.id === id)?.canonical_code ?? id.slice(0, 6))
-      .join(", ");
   }
 
   return (
-    <>
-      {errorMessage !== null && (
-        <div className="alert alert-err" role="alert">
-          <span>{errorMessage}</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setErrorMessage(null)}
-          >
-            Скрыть
-          </button>
+    <div className="stack">
+      <div className="page-bar">
+        <div className="page-bar-title">
+          <h1>Сырьё и допуски</h1>
+          <span className="count-muted">
+            компонентов {ingredients.length} · допусков {targets.length}
+          </span>
         </div>
-      )}
-
-      {infoMessage !== null && (
-        <div className="alert alert-pass" role="status">
-          <span>{infoMessage}</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setInfoMessage(null)}
-          >
-            Скрыть
-          </button>
-        </div>
-      )}
-
-      <div className="tabs-bar" role="tablist" aria-label="Разделы справочника">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "ingredients"}
-          className={`tab-btn ${activeTab === "ingredients" ? "is-active" : ""}`}
-          onClick={() => setActiveTab("ingredients")}
-        >
-          Сырьё и прайс-лист ({ingredients.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "forbidden"}
-          className={`tab-btn ${activeTab === "forbidden" ? "is-active" : ""}`}
-          onClick={() => setActiveTab("forbidden")}
-        >
-          Запрещённые пары ({forbiddenPairs.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "groups"}
-          className={`tab-btn ${activeTab === "groups" ? "is-active" : ""}`}
-          onClick={() => setActiveTab("groups")}
-        >
-          Групповые ограничения ({groupConstraints.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "targets"}
-          className={`tab-btn ${activeTab === "targets" ? "is-active" : ""}`}
-          onClick={() => setActiveTab("targets")}
-        >
-          Целевые допуски ГОСТ/ТУ ({targets.length})
-        </button>
       </div>
 
-      {loading ? (
-        <div className="panel">
-          <div className="empty-state">Загрузка справочников проекта...</div>
+      {errorMessage !== null && (
+        <div className="banner banner-err" role="alert">
+          <span>{errorMessage}</span>
         </div>
-      ) : activeTab === "ingredients" ? (
-        <>
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2 className="panel-title">Справочник сырья, цен и границ дозировок</h2>
-                <p className="panel-subtitle">
-                  Поддерживается пакетный импорт из CSV (например, raw_prices_limits.csv с синонимами и запрещёнными парами)
-                </p>
-              </div>
-              <div className="inline-actions">
+      )}
+
+      {notice !== null && (
+        <div className="banner banner-ok" role="status">
+          <span>{notice}</span>
+        </div>
+      )}
+
+      <div className="split-60-40">
+        {/* LEFT PANE (60%): Ingredients + Constraints */}
+        <div className="stack">
+          <section className="surface" aria-label="Справочник сырья">
+            <div className="surface-header">
+              <h2>Сырьё и цены ({ingredients.length})</h2>
+              <div className="inline-row">
+                <input
+                  type="search"
+                  className="input input-sm"
+                  style={{ width: 150 }}
+                  placeholder="Поиск сырья…"
+                  value={ingSearch}
+                  onChange={(e) => setIngSearch(e.target.value)}
+                />
                 <input
                   ref={csvInputRef}
                   type="file"
                   accept=".csv"
-                  style={{ display: "none" }}
-                  onChange={(e) => void handleCsvImport(e)}
+                  className="file-input-hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    void handleImportCsv(f);
+                    e.target.value = "";
+                  }}
                 />
                 <button
                   type="button"
-                  className="btn btn-primary"
+                  className="btn-secondary btn-sm"
                   disabled={importingCsv}
-                  aria-busy={importingCsv}
                   onClick={() => csvInputRef.current?.click()}
                 >
-                  {importingCsv ? "Импорт CSV..." : "Импортировать CSV прайс-лист"}
+                  {importingCsv ? "Импорт…" : "Импорт CSV"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => setShowAddIngredient((prev) => !prev)}
+                >
+                  + Компонент
                 </button>
               </div>
             </div>
 
-            <div className="panel-body">
-              <form onSubmit={(e) => void handleAddIngredient(e)} noValidate>
-                <div className="form-grid">
+            {showAddIngredient && (
+              <form
+                className="surface-body"
+                style={{ borderBottom: "1px solid var(--border-hairline)" }}
+                onSubmit={(e) => void handleCreateIngredient(e)}
+              >
+                <div className="form-grid-3">
                   <div className="field">
-                    <label htmlFor="ing-code" className="field-label">
-                      Канонический код
-                    </label>
+                    <label className="field-label">Код</label>
                     <input
-                      id="ing-code"
                       type="text"
                       className="input input-sm mono"
-                      placeholder="PP_01030"
-                      value={newCode}
-                      onChange={(e) => setNewCode(e.target.value)}
+                      placeholder="PP_H030"
+                      value={newIng.canonical_code}
+                      onChange={(e) =>
+                        setNewIng({ ...newIng, canonical_code: e.target.value })
+                      }
+                      required
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="ing-name" className="field-label">
-                      Наименование
-                    </label>
+                    <label className="field-label">Название</label>
                     <input
-                      id="ing-name"
                       type="text"
                       className="input input-sm"
-                      placeholder="Полипропилен ПП 01030"
-                      value={newName}
-                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="Полипропилен H030 GP"
+                      value={newIng.canonical_name}
+                      onChange={(e) =>
+                        setNewIng({ ...newIng, canonical_name: e.target.value })
+                      }
+                      required
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="ing-cat" className="field-label">
-                      Категория
-                    </label>
+                    <label className="field-label">Цена, ₽/кг</label>
                     <input
-                      id="ing-cat"
+                      type="text"
+                      className="input input-sm mono"
+                      value={newIng.price_rub_per_kg}
+                      onChange={(e) =>
+                        setNewIng({ ...newIng, price_rub_per_kg: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Мин, %</label>
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      value={newIng.min_pct}
+                      onChange={(e) =>
+                        setNewIng({ ...newIng, min_pct: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Макс, %</label>
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      value={newIng.max_pct}
+                      onChange={(e) =>
+                        setNewIng({ ...newIng, max_pct: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Синонимы (через запятую)</label>
+                    <input
                       type="text"
                       className="input input-sm"
-                      placeholder="База / Наполнитель"
-                      value={newCategory}
-                      onChange={(e) => setNewCategory(e.target.value)}
+                      placeholder="ПП Н030, PP-030"
+                      value={newIng.synonyms}
+                      onChange={(e) =>
+                        setNewIng({ ...newIng, synonyms: e.target.value })
+                      }
                     />
                   </div>
-                  <div className="field">
-                    <label htmlFor="ing-price" className="field-label">
-                      Цена, ₽/кг
-                    </label>
-                    <input
-                      id="ing-price"
-                      type="number"
-                      step="0.1"
-                      min="0"
-                      className="input input-sm input-num"
-                      value={newPrice}
-                      onChange={(e) => setNewPrice(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ing-min" className="field-label">
-                      Min %
-                    </label>
-                    <input
-                      id="ing-min"
-                      type="number"
-                      step="0.1"
-                      min="0"
-                      max="100"
-                      className="input input-sm input-num"
-                      value={newMinPct}
-                      onChange={(e) => setNewMinPct(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ing-max" className="field-label">
-                      Max %
-                    </label>
-                    <input
-                      id="ing-max"
-                      type="number"
-                      step="0.1"
-                      min="0"
-                      max="100"
-                      className="input input-sm input-num"
-                      value={newMaxPct}
-                      onChange={(e) => setNewMaxPct(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ing-syn" className="field-label">
-                      Синонимы (через ;)
-                    </label>
-                    <input
-                      id="ing-syn"
-                      type="text"
-                      className="input input-sm"
-                      placeholder="ПП 01030; PP-01030"
-                      value={newSynonyms}
-                      onChange={(e) => setNewSynonyms(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label className="checkbox-row" style={{ marginBottom: 4 }}>
-                      <input
-                        type="checkbox"
-                        checked={newImportReplaced}
-                        onChange={(e) => setNewImportReplaced(e.target.checked)}
-                      />
-                      <span>Ушедший импорт</span>
-                    </label>
-                    <button
-                      type="submit"
-                      className="btn btn-sm btn-primary"
-                      disabled={addingIngredient}
-                    >
-                      {addingIngredient ? "Добавление..." : "Добавить сырьё"}
-                    </button>
-                  </div>
+                </div>
+                <div className="inline-row" style={{ marginTop: 10, justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={() => setShowAddIngredient(false)}
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary btn-sm"
+                    disabled={savingIng}
+                  >
+                    Добавить
+                  </button>
                 </div>
               </form>
-            </div>
+            )}
 
-            <div className="table-wrap">
-              {ingredients.length === 0 ? (
-                <div className="empty-state">
-                  Справочник сырья пуст. Импортируйте CSV прайс-лист или добавьте компонент вручную.
+            {loading ? (
+              <div className="empty-block">
+                <p>Загрузка справочника…</p>
+              </div>
+            ) : ingredients.length === 0 ? (
+              <div className="empty-block">
+                <p>
+                  Сырьё не задано. Загрузите прайс-лист CSV или добавьте компоненты вручную.
+                </p>
+                <div className="inline-row">
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    onClick={() => csvInputRef.current?.click()}
+                  >
+                    Импорт CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() => setShowAddIngredient(true)}
+                  >
+                    + Компонент
+                  </button>
                 </div>
-              ) : (
+              </div>
+            ) : (
+              <div className="table-scroll">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>Код</th>
-                      <th>Наименование</th>
-                      <th>Категория</th>
-                      <th className="num">Цена, ₽/кг</th>
-                      <th className="num">Min %</th>
-                      <th className="num">Max %</th>
-                      <th>Импорт</th>
-                      <th>Синонимы (через ;)</th>
-                      <th>Действия</th>
+                      <th>Компонент</th>
+                      <th className="num">₽/кг</th>
+                      <th className="num">Доля, %</th>
+                      <th>Синонимы</th>
+                      <th className="num">Действия</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {ingredients.map((ing) => {
-                      const draft = ingredientDrafts[ing.id] ?? toIngredientDraft(ing);
-                      const isSaving = savingIngIds[ing.id] === true;
-                      return (
-                        <tr
-                          key={ing.id}
-                          className={draft.is_import_replaced ? "row-warning" : ""}
-                        >
-                          <td style={{ minWidth: 115 }}>
-                            <input
-                              type="text"
-                              className="input input-sm mono"
-                              value={draft.canonical_code}
-                              onChange={(e) =>
-                                updateIngredientDraftField(
-                                  ing.id,
-                                  "canonical_code",
-                                  e.target.value,
-                                )
-                              }
-                            />
-                          </td>
-                          <td style={{ minWidth: 190 }}>
-                            <input
-                              type="text"
-                              className="input input-sm"
-                              value={draft.canonical_name}
-                              onChange={(e) =>
-                                updateIngredientDraftField(
-                                  ing.id,
-                                  "canonical_name",
-                                  e.target.value,
-                                )
-                              }
-                            />
-                          </td>
-                          <td style={{ minWidth: 130 }}>
-                            <input
-                              type="text"
-                              className="input input-sm"
-                              value={draft.category}
-                              onChange={(e) =>
-                                updateIngredientDraftField(
-                                  ing.id,
-                                  "category",
-                                  e.target.value,
-                                )
-                              }
-                            />
-                          </td>
-                          <td style={{ width: 100 }}>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min="0"
-                              className="input input-sm input-num"
-                              value={draft.price_rub_per_kg}
-                              onChange={(e) =>
-                                updateIngredientDraftField(
-                                  ing.id,
-                                  "price_rub_per_kg",
-                                  e.target.value,
-                                )
-                              }
-                            />
-                          </td>
-                          <td style={{ width: 82 }}>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min="0"
-                              max="100"
-                              className="input input-sm input-num"
-                              value={draft.min_pct}
-                              onChange={(e) =>
-                                updateIngredientDraftField(ing.id, "min_pct", e.target.value)
-                              }
-                            />
-                          </td>
-                          <td style={{ width: 82 }}>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min="0"
-                              max="100"
-                              className="input input-sm input-num"
-                              value={draft.max_pct}
-                              onChange={(e) =>
-                                updateIngredientDraftField(ing.id, "max_pct", e.target.value)
-                              }
-                            />
-                          </td>
-                          <td>
-                            <label className="checkbox-row">
+                    {filteredIngredients.map((ing) => {
+                      const isEditing = editingIngId === ing.id && editIngDraft !== null;
+                      if (isEditing && editIngDraft !== null) {
+                        return (
+                          <tr key={ing.id}>
+                            <td>
+                              <div className="cell-sub mono">{ing.canonical_code}</div>
                               <input
-                                type="checkbox"
-                                checked={draft.is_import_replaced}
+                                type="text"
+                                className="input input-sm"
+                                value={editIngDraft.canonical_name}
                                 onChange={(e) =>
-                                  updateIngredientDraftField(
-                                    ing.id,
-                                    "is_import_replaced",
-                                    e.target.checked,
-                                  )
+                                  setEditIngDraft({
+                                    ...editIngDraft,
+                                    canonical_name: e.target.value,
+                                  })
                                 }
                               />
-                              <span style={{ fontSize: 12 }}>
-                                {draft.is_import_replaced ? "Замена" : "Доступно"}
-                              </span>
-                            </label>
-                          </td>
-                          <td style={{ minWidth: 210 }}>
-                            <input
-                              type="text"
-                              className="input input-sm"
-                              value={draft.synonyms_text}
-                              onChange={(e) =>
-                                updateIngredientDraftField(
-                                  ing.id,
-                                  "synonyms_text",
-                                  e.target.value,
-                                )
-                              }
-                            />
-                          </td>
+                            </td>
+                            <td className="num">
+                              <input
+                                type="text"
+                                className="input input-sm mono"
+                                style={{ width: 78 }}
+                                value={editIngDraft.price_rub_per_kg}
+                                onChange={(e) =>
+                                  setEditIngDraft({
+                                    ...editIngDraft,
+                                    price_rub_per_kg: e.target.value,
+                                  })
+                                }
+                              />
+                            </td>
+                            <td className="num">
+                              <div className="inline-row" style={{ flexWrap: "nowrap", justifyContent: "flex-end", gap: 4 }}>
+                                <input
+                                  type="text"
+                                  className="input input-sm mono"
+                                  style={{ width: 54 }}
+                                  value={editIngDraft.min_pct}
+                                  onChange={(e) =>
+                                    setEditIngDraft({
+                                      ...editIngDraft,
+                                      min_pct: e.target.value,
+                                    })
+                                  }
+                                />
+                                <span>–</span>
+                                <input
+                                  type="text"
+                                  className="input input-sm mono"
+                                  style={{ width: 54 }}
+                                  value={editIngDraft.max_pct}
+                                  onChange={(e) =>
+                                    setEditIngDraft({
+                                      ...editIngDraft,
+                                      max_pct: e.target.value,
+                                    })
+                                  }
+                                />
+                              </div>
+                            </td>
+                            <td>
+                              <input
+                                type="text"
+                                className="input input-sm"
+                                value={editIngDraft.synonyms}
+                                onChange={(e) =>
+                                  setEditIngDraft({
+                                    ...editIngDraft,
+                                    synonyms: e.target.value,
+                                  })
+                                }
+                              />
+                            </td>
+                            <td className="num">
+                              <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
+                                <button
+                                  type="button"
+                                  className="btn-primary btn-xs"
+                                  disabled={savingIng}
+                                  onClick={() => void handleSaveIngredient(ing.id)}
+                                >
+                                  Сохранить
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-xs"
+                                  onClick={() => {
+                                    setEditingIngId(null);
+                                    setEditIngDraft(null);
+                                  }}
+                                >
+                                  Отмена
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      }
+
+                      return (
+                        <tr key={ing.id}>
                           <td>
-                            <div className="inline-actions">
+                            <div className="cell-primary">{ing.canonical_name}</div>
+                            <div className="cell-sub mono">{ing.canonical_code}</div>
+                          </td>
+                          <td className="num mono">{formatNum(ing.price_rub_per_kg, 1)}</td>
+                          <td className="num mono">
+                            {formatNum(ing.min_pct, 1)}–{formatNum(ing.max_pct, 1)}
+                          </td>
+                          <td className="secondary">
+                            {ing.synonyms.length > 0 ? ing.synonyms.join(", ") : "—"}
+                          </td>
+                          <td className="num">
+                            <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
                               <button
                                 type="button"
-                                className={`btn btn-sm ${draft.dirty ? "btn-primary" : ""}`}
-                                disabled={isSaving || !draft.dirty}
-                                onClick={() => void handleSaveIngredient(ing.id)}
+                                className="btn-ghost btn-xs"
+                                onClick={() => startEditIngredient(ing)}
                               >
-                                Сохранить
+                                Изм.
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-danger"
-                                disabled={isSaving}
-                                onClick={() => void handleDeleteIngredient(ing)}
+                                className="btn-ghost btn-xs"
+                                onClick={() => void handleDeleteIngredient(ing.id)}
                               >
-                                Удалить
+                                Удал.
                               </button>
                             </div>
                           </td>
@@ -1077,503 +791,458 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                     })}
                   </tbody>
                 </table>
-              )}
-            </div>
+              </div>
+            )}
           </section>
-        </>
-      ) : activeTab === "forbidden" ? (
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Запрещённые пары компонентов</h2>
-              <p className="panel-subtitle">
-                Жёсткие технологические ограничения: несовместимое сырьё или взаимоисключающие аналоги
-              </p>
+
+          {/* Forbidden pairs & group constraints compact below */}
+          <section className="surface" aria-label="Запретные пары сырья">
+            <div className="surface-header">
+              <h3>Запретные пары ({forbiddenPairs.length})</h3>
             </div>
-          </div>
-
-          <div className="panel-body">
-            <form onSubmit={(e) => void handleAddForbiddenPair(e)} noValidate>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="pair-a" className="field-label">
-                    Компонент A
-                  </label>
+            <div className="surface-body stack-sm">
+              {ingredients.length >= 2 && (
+                <form className="inline-row" onSubmit={(e) => void handleAddPair(e)}>
                   <select
-                    id="pair-a"
+                    aria-label="Компонент A"
                     className="select select-sm"
-                    value={pairAId}
-                    onChange={(e) => setPairAId(e.target.value)}
+                    style={{ width: 150 }}
+                    value={pairA}
+                    onChange={(e) => setPairA(e.target.value)}
                   >
-                    <option value="">Выберите компонент...</option>
-                    {ingredients.map((ing) => (
-                      <option key={ing.id} value={ing.id}>
-                        {ing.canonical_code} · {ing.canonical_name}
+                    <option value="">Компонент A…</option>
+                    {ingredients.map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.canonical_code}
                       </option>
                     ))}
                   </select>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="pair-b" className="field-label">
-                    Компонент B
-                  </label>
+                  <span className="muted">×</span>
                   <select
-                    id="pair-b"
+                    aria-label="Компонент B"
                     className="select select-sm"
-                    value={pairBId}
-                    onChange={(e) => setPairBId(e.target.value)}
+                    style={{ width: 150 }}
+                    value={pairB}
+                    onChange={(e) => setPairB(e.target.value)}
                   >
-                    <option value="">Выберите компонент...</option>
-                    {ingredients.map((ing) => (
-                      <option key={ing.id} value={ing.id}>
-                        {ing.canonical_code} · {ing.canonical_name}
+                    <option value="">Компонент B…</option>
+                    {ingredients.map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.canonical_code}
                       </option>
                     ))}
                   </select>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="pair-reason" className="field-label">
-                    Причина / комментарий
-                  </label>
                   <input
-                    id="pair-reason"
                     type="text"
                     className="input input-sm"
-                    placeholder="Взаимоисключающие марки эластомера"
+                    style={{ flex: 1, minWidth: 140 }}
+                    placeholder="Причина несовместимости"
                     value={pairReason}
                     onChange={(e) => setPairReason(e.target.value)}
                   />
-                </div>
-
-                <div className="field">
                   <button
                     type="submit"
-                    className="btn btn-sm btn-primary"
-                    disabled={addingPair || ingredients.length < 2}
+                    className="btn-secondary btn-sm"
+                    disabled={savingPair}
                   >
-                    {addingPair ? "Сохранение..." : "Добавить запрещённую пару"}
+                    Добавить
                   </button>
-                </div>
-              </div>
-            </form>
-          </div>
+                </form>
+              )}
 
-          <div className="table-wrap">
-            {forbiddenPairs.length === 0 ? (
-              <div className="empty-state">Запрещённых пар пока не задано.</div>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Компонент A</th>
-                    <th>Компонент B</th>
-                    <th>Причина ограничения</th>
-                    <th>Действие</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {forbiddenPairs.map((pair) => (
-                    <tr key={pair.id}>
-                      <td className="mono" style={{ fontWeight: 600 }}>
-                        {pair.ingredient_a_code}
-                      </td>
-                      <td className="mono" style={{ fontWeight: 600 }}>
-                        {pair.ingredient_b_code}
-                      </td>
-                      <td>{pair.reason ?? "—"}</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => void handleDeleteForbiddenPair(pair.id)}
-                        >
-                          Удалить
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </section>
-      ) : activeTab === "groups" ? (
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Групповые ограничения по сумме долей</h2>
-              <p className="panel-subtitle">
-                Например: суммарная доля модификаторов удара в диапазоне [5%; 20%]
-              </p>
-            </div>
-          </div>
-
-          <div className="panel-body">
-            <form onSubmit={(e) => void handleAddGroupConstraint(e)} noValidate>
-              <div className="form-grid" style={{ marginBottom: 12 }}>
-                <div className="field">
-                  <label htmlFor="grp-name" className="field-label">
-                    Название ограничения
-                  </label>
-                  <input
-                    id="grp-name"
-                    type="text"
-                    className="input input-sm"
-                    placeholder="Сумма эластомеров POE"
-                    value={groupName}
-                    onChange={(e) => setGroupName(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="grp-cat" className="field-label">
-                    Категория (опционально)
-                  </label>
-                  <input
-                    id="grp-cat"
-                    type="text"
-                    className="input input-sm"
-                    placeholder="Модификатор_удара"
-                    value={groupCategory}
-                    onChange={(e) => setGroupCategory(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="grp-min" className="field-label">
-                    Min сумма %
-                  </label>
-                  <input
-                    id="grp-min"
-                    type="number"
-                    step="0.1"
-                    min="0"
-                    max="100"
-                    className="input input-sm input-num"
-                    value={groupMinSum}
-                    onChange={(e) => setGroupMinSum(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="grp-max" className="field-label">
-                    Max сумма %
-                  </label>
-                  <input
-                    id="grp-max"
-                    type="number"
-                    step="0.1"
-                    min="0"
-                    max="100"
-                    className="input input-sm input-num"
-                    value={groupMaxSum}
-                    onChange={(e) => setGroupMaxSum(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="field" style={{ marginBottom: 12 }}>
-                <span className="field-label">
-                  Компоненты группы (выбрано: {groupSelectedIds.length})
-                </span>
-                {ingredients.length === 0 ? (
-                  <span className="field-hint">
-                    Сначала добавьте сырьё во вкладке «Сырьё и прайс-лист».
-                  </span>
-                ) : (
-                  <div className="multi-select-grid">
-                    {ingredients.map((ing) => (
-                      <label key={ing.id} className="checkbox-row" style={{ fontSize: 12.5 }}>
-                        <input
-                          type="checkbox"
-                          checked={groupSelectedIds.includes(ing.id)}
-                          onChange={() => toggleGroupIngredient(ing.id)}
-                        />
-                        <span className="mono">{ing.canonical_code}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                className="btn btn-sm btn-primary"
-                disabled={addingGroup}
-              >
-                {addingGroup ? "Добавление..." : "Добавить групповое ограничение"}
-              </button>
-            </form>
-          </div>
-
-          <div className="table-wrap">
-            {groupConstraints.length === 0 ? (
-              <div className="empty-state">Групповых ограничений пока не задано.</div>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Название</th>
-                    <th>Категория</th>
-                    <th>Компоненты</th>
-                    <th className="num">Min сумма %</th>
-                    <th className="num">Max сумма %</th>
-                    <th>Действие</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {groupConstraints.map((grp) => (
-                    <tr key={grp.id}>
-                      <td style={{ fontWeight: 600 }}>{grp.name}</td>
-                      <td>{grp.category ?? "—"}</td>
-                      <td className="mono" style={{ fontSize: 12 }}>
-                        {resolveIngredientCodes(grp.ingredient_ids)}
-                      </td>
-                      <td className="num mono">{grp.min_sum_pct.toFixed(2)}%</td>
-                      <td className="num mono">{grp.max_sum_pct.toFixed(2)}%</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => void handleDeleteGroupConstraint(grp.id)}
-                        >
-                          Удалить
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </section>
-      ) : (
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <h2 className="panel-title">Целевые допуски ГОСТ / ТУ</h2>
-              <p className="panel-subtitle">
-                Физико-химические свойства, границы допуска и направление оптимизации Парето-фронта
-              </p>
-            </div>
-          </div>
-
-          <div className="panel-body">
-            <form onSubmit={(e) => void handleAddTarget(e)} noValidate>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="tgt-name" className="field-label">
-                    Целевое свойство
-                  </label>
-                  <input
-                    id="tgt-name"
-                    type="text"
-                    className="input input-sm"
-                    placeholder="Ударная вязкость по Шарпи (-20°C)"
-                    value={newTargetProp}
-                    onChange={(e) => setNewTargetProp(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="tgt-unit" className="field-label">
-                    Ед. измерения
-                  </label>
-                  <input
-                    id="tgt-unit"
-                    type="text"
-                    className="input input-sm"
-                    placeholder="кДж/м²"
-                    value={newTargetUnit}
-                    onChange={(e) => setNewTargetUnit(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="tgt-min" className="field-label">
-                    Мин. допуск
-                  </label>
-                  <input
-                    id="tgt-min"
-                    type="number"
-                    step="any"
-                    className="input input-sm input-num"
-                    placeholder="—"
-                    value={newTargetMin}
-                    onChange={(e) => setNewTargetMin(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="tgt-max" className="field-label">
-                    Макс. допуск
-                  </label>
-                  <input
-                    id="tgt-max"
-                    type="number"
-                    step="any"
-                    className="input input-sm input-num"
-                    placeholder="—"
-                    value={newTargetMax}
-                    onChange={(e) => setNewTargetMax(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="tgt-dir" className="field-label">
-                    Направление оптимизации
-                  </label>
-                  <select
-                    id="tgt-dir"
-                    className="select select-sm"
-                    value={newTargetDir}
-                    onChange={(e) => setNewTargetDir(e.target.value as TargetDirection)}
-                  >
-                    {DIRECTION_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label className="checkbox-row" style={{ marginBottom: 4 }}>
-                    <input
-                      type="checkbox"
-                      checked={newTargetCost}
-                      onChange={(e) => setNewTargetCost(e.target.checked)}
-                    />
-                    <span>Цель себестоимости</span>
-                  </label>
-                  <button
-                    type="submit"
-                    className="btn btn-sm btn-primary"
-                    disabled={addingTarget}
-                  >
-                    {addingTarget ? "Добавление..." : "Добавить допуск"}
-                  </button>
-                </div>
-              </div>
-            </form>
-          </div>
-
-          <div className="table-wrap">
-            {targets.length === 0 ? (
-              <div className="empty-state">
-                Целевых допусков ГОСТ/ТУ пока нет. Добавьте их вручную или импортируйте из шапки Excel.
-              </div>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Свойство</th>
-                    <th>Ед. изм.</th>
-                    <th className="num">Min</th>
-                    <th className="num">Max</th>
-                    <th>Направление</th>
-                    <th>Цена</th>
-                    <th>Действия</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {targets.map((target) => {
-                    const draft = targetDrafts[target.id] ?? toTargetDraft(target);
-                    const isSaving = savingTargetIds[target.id] === true;
-                    return (
-                      <tr key={target.id}>
-                        <td style={{ minWidth: 200 }}>
-                          <input
-                            type="text"
-                            className="input input-sm"
-                            value={draft.property_name}
-                            onChange={(e) =>
-                              updateTargetDraftField(
-                                target.id,
-                                "property_name",
-                                e.target.value,
-                              )
-                            }
-                          />
+              {forbiddenPairs.length === 0 ? (
+                <div className="muted">Запретных сочетаний не задано.</div>
+              ) : (
+                <table className="data-table">
+                  <tbody>
+                    {forbiddenPairs.map((pair) => (
+                      <tr key={pair.id}>
+                        <td className="mono cell-primary">
+                          {pair.ingredient_a_code} × {pair.ingredient_b_code}
                         </td>
-                        <td style={{ width: 100 }}>
-                          <input
-                            type="text"
-                            className="input input-sm"
-                            value={draft.unit}
-                            onChange={(e) =>
-                              updateTargetDraftField(target.id, "unit", e.target.value)
-                            }
-                          />
-                        </td>
-                        <td style={{ width: 95 }}>
-                          <input
-                            type="number"
-                            step="any"
-                            className="input input-sm input-num"
-                            value={draft.min_limit}
-                            onChange={(e) =>
-                              updateTargetDraftField(target.id, "min_limit", e.target.value)
-                            }
-                          />
-                        </td>
-                        <td style={{ width: 95 }}>
-                          <input
-                            type="number"
-                            step="any"
-                            className="input input-sm input-num"
-                            value={draft.max_limit}
-                            onChange={(e) =>
-                              updateTargetDraftField(target.id, "max_limit", e.target.value)
-                            }
-                          />
-                        </td>
-                        <td style={{ minWidth: 190 }}>
-                          <select
-                            className="select select-sm"
-                            value={draft.direction}
-                            onChange={(e) =>
-                              updateTargetDraftField(
-                                target.id,
-                                "direction",
-                                e.target.value as TargetDirection,
-                              )
-                            }
+                        <td className="secondary">{pair.reason ?? "—"}</td>
+                        <td className="num">
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => void handleDeletePair(pair.id)}
                           >
-                            {DIRECTION_OPTIONS.map((opt) => (
-                              <option key={opt.value} value={opt.value}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
+                            Удал.
+                          </button>
                         </td>
-                        <td>
-                          <label className="checkbox-row">
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </section>
+
+          <details className="surface">
+            <summary className="disclosure-summary">
+              <span>Групповые ограничения суммы ({groupConstraints.length})</span>
+              <span className="muted">Настроить</span>
+            </summary>
+            <div className="surface-body stack-sm">
+              {ingredients.length > 0 && (
+                <form className="stack-sm" onSubmit={(e) => void handleAddGroup(e)}>
+                  <div className="form-grid-3">
+                    <input
+                      type="text"
+                      className="input input-sm"
+                      placeholder="Название группы (например, Эластомеры)"
+                      value={groupName}
+                      onChange={(e) => setGroupName(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      placeholder="Мин сумма, %"
+                      value={groupMin}
+                      onChange={(e) => setGroupMin(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      placeholder="Макс сумма, %"
+                      value={groupMax}
+                      onChange={(e) => setGroupMax(e.target.value)}
+                    />
+                  </div>
+                  <div className="inline-row">
+                    {ingredients.map((ing) => {
+                      const checked = groupSelectedIds.includes(ing.id);
+                      return (
+                        <label key={ing.id} className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setGroupSelectedIds((prev) => [...prev, ing.id]);
+                              } else {
+                                setGroupSelectedIds((prev) =>
+                                  prev.filter((id) => id !== ing.id),
+                                );
+                              }
+                            }}
+                          />
+                          <span className="mono">{ing.canonical_code}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div>
+                    <button
+                      type="submit"
+                      className="btn-secondary btn-sm"
+                      disabled={savingGroup}
+                    >
+                      Добавить группу
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {groupConstraints.length > 0 && (
+                <table className="data-table">
+                  <tbody>
+                    {groupConstraints.map((g) => (
+                      <tr key={g.id}>
+                        <td className="cell-primary">{g.name}</td>
+                        <td className="mono secondary">
+                          {g.ingredient_ids
+                            .map((id) => ingredientCodeMap.get(id) ?? id.slice(0, 6))
+                            .join(", ")}
+                        </td>
+                        <td className="num mono">
+                          {formatNum(g.min_sum_pct, 1)}–{formatNum(g.max_sum_pct, 1)}%
+                        </td>
+                        <td className="num">
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => void handleDeleteGroup(g.id)}
+                          >
+                            Удал.
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </details>
+        </div>
+
+        {/* RIGHT PANE (40%): GOST / TU Target Specs */}
+        <section className="surface" aria-label="Целевые показатели ГОСТ и ТУ">
+          <div className="surface-header">
+            <h2>Допуски ГОСТ/ТУ ({targets.length})</h2>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => setShowAddTarget((prev) => !prev)}
+            >
+              + Показатель
+            </button>
+          </div>
+
+          {showAddTarget && (
+            <form
+              className="surface-body"
+              style={{ borderBottom: "1px solid var(--border-hairline)" }}
+              onSubmit={(e) => void handleCreateTarget(e)}
+            >
+              <div className="stack-sm">
+                <div className="form-grid-2">
+                  <div className="field">
+                    <label className="field-label">Показатель</label>
+                    <input
+                      type="text"
+                      className="input input-sm"
+                      placeholder="Прочность при изгибе"
+                      value={newTarget.property_name}
+                      onChange={(e) =>
+                        setNewTarget({ ...newTarget, property_name: e.target.value })
+                      }
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Ед. изм.</label>
+                    <input
+                      type="text"
+                      className="input input-sm"
+                      placeholder="МПа"
+                      value={newTarget.unit}
+                      onChange={(e) =>
+                        setNewTarget({ ...newTarget, unit: e.target.value })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="form-grid-3">
+                  <div className="field">
+                    <label className="field-label">Направление</label>
+                    <select
+                      className="select select-sm"
+                      value={newTarget.direction}
+                      onChange={(e) =>
+                        setNewTarget({
+                          ...newTarget,
+                          direction: e.target.value as TargetDirection,
+                        })
+                      }
+                    >
+                      <option value="maximize">Максимум</option>
+                      <option value="minimize">Минимум</option>
+                      <option value="target_range">Диапазон</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Мин</label>
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      value={newTarget.min_limit}
+                      onChange={(e) =>
+                        setNewTarget({ ...newTarget, min_limit: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Макс</label>
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      value={newTarget.max_limit}
+                      onChange={(e) =>
+                        setNewTarget({ ...newTarget, max_limit: e.target.value })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="inline-row" style={{ justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={() => setShowAddTarget(false)}
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary btn-sm"
+                    disabled={savingTarget}
+                  >
+                    Добавить
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          {loading ? (
+            <div className="empty-block">
+              <p>Загрузка допусков…</p>
+            </div>
+          ) : targets.length === 0 ? (
+            <div className="empty-block">
+              <p>
+                Целевые требования ГОСТ/ТУ не заданы. Добавьте показатели, по которым
+                будет оцениваться качество рецептур.
+              </p>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setShowAddTarget(true)}
+              >
+                + Показатель
+              </button>
+            </div>
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Показатель</th>
+                    <th>Режим</th>
+                    <th className="num">Допуск</th>
+                    <th className="num">Действия</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {targets.map((spec) => {
+                    const isEditing =
+                      editingTargetId === spec.id && editTargetDraft !== null;
+                    if (isEditing && editTargetDraft !== null) {
+                      return (
+                        <tr key={spec.id}>
+                          <td>
+                            <div className="cell-primary">{spec.property_name}</div>
                             <input
-                              type="checkbox"
-                              checked={draft.is_cost_target}
+                              type="text"
+                              className="input input-sm"
+                              style={{ marginTop: 4 }}
+                              placeholder="Ед. изм."
+                              value={editTargetDraft.unit}
                               onChange={(e) =>
-                                updateTargetDraftField(
-                                  target.id,
-                                  "is_cost_target",
-                                  e.target.checked,
-                                )
+                                setEditTargetDraft({
+                                  ...editTargetDraft,
+                                  unit: e.target.value,
+                                })
                               }
                             />
-                            <span style={{ fontSize: 12 }}>₽/т</span>
-                          </label>
-                        </td>
+                          </td>
+                          <td>
+                            <select
+                              className="select select-sm"
+                              value={editTargetDraft.direction}
+                              onChange={(e) =>
+                                setEditTargetDraft({
+                                  ...editTargetDraft,
+                                  direction: e.target.value as TargetDirection,
+                                })
+                              }
+                            >
+                              <option value="maximize">Максимум</option>
+                              <option value="minimize">Минимум</option>
+                              <option value="target_range">Диапазон</option>
+                            </select>
+                          </td>
+                          <td className="num">
+                            <div className="inline-row" style={{ flexWrap: "nowrap", justifyContent: "flex-end", gap: 4 }}>
+                              <input
+                                type="text"
+                                className="input input-sm mono"
+                                style={{ width: 58 }}
+                                placeholder="мин"
+                                value={editTargetDraft.min_limit}
+                                onChange={(e) =>
+                                  setEditTargetDraft({
+                                    ...editTargetDraft,
+                                    min_limit: e.target.value,
+                                  })
+                                }
+                              />
+                              <span>–</span>
+                              <input
+                                type="text"
+                                className="input input-sm mono"
+                                style={{ width: 58 }}
+                                placeholder="макс"
+                                value={editTargetDraft.max_limit}
+                                onChange={(e) =>
+                                  setEditTargetDraft({
+                                    ...editTargetDraft,
+                                    max_limit: e.target.value,
+                                  })
+                                }
+                              />
+                            </div>
+                          </td>
+                          <td className="num">
+                            <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
+                              <button
+                                type="button"
+                                className="btn-primary btn-xs"
+                                disabled={savingTarget}
+                                onClick={() => void handleSaveTarget(spec.id)}
+                              >
+                                ОK
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                onClick={() => {
+                                  setEditingTargetId(null);
+                                  setEditTargetDraft(null);
+                                }}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    const limitStr =
+                      spec.min_limit !== null && spec.max_limit !== null
+                        ? `${formatNum(spec.min_limit, 2)}–${formatNum(spec.max_limit, 2)}`
+                        : spec.min_limit !== null
+                          ? `≥ ${formatNum(spec.min_limit, 2)}`
+                          : spec.max_limit !== null
+                            ? `≤ ${formatNum(spec.max_limit, 2)}`
+                            : "—";
+
+                    return (
+                      <tr key={spec.id}>
                         <td>
-                          <div className="inline-actions">
+                          <div className="cell-primary">{spec.property_name}</div>
+                          {spec.unit && <div className="cell-sub">{spec.unit}</div>}
+                        </td>
+                        <td className="secondary">
+                          {formatTargetDirection(spec.direction)}
+                        </td>
+                        <td className="num mono">{limitStr}</td>
+                        <td className="num">
+                          <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
                             <button
                               type="button"
-                              className={`btn btn-sm ${draft.dirty ? "btn-primary" : ""}`}
-                              disabled={isSaving || !draft.dirty}
-                              onClick={() => void handleSaveTarget(target.id)}
+                              className="btn-ghost btn-xs"
+                              onClick={() => startEditTarget(spec)}
                             >
-                              Сохранить
+                              Изм.
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-danger"
-                              disabled={isSaving}
-                              onClick={() => void handleDeleteTarget(target.id)}
+                              className="btn-ghost btn-xs"
+                              onClick={() => void handleDeleteTarget(spec.id)}
                             >
-                              Удалить
+                              Удал.
                             </button>
                           </div>
                         </td>
@@ -1582,10 +1251,10 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                   })}
                 </tbody>
               </table>
-            )}
-          </div>
+            </div>
+          )}
         </section>
-      )}
-    </>
+      </div>
+    </div>
   );
 }

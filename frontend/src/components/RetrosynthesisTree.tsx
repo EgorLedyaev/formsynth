@@ -149,16 +149,16 @@ function RetrosynthesisNodeItem({
               )}
 
               <span
-                className="chip chip-mono retro-depth-chip"
-                title={`Глубина в дереве ретросинтеза: ${node.depth}`}
+                className="inline-badge mono"
+                title={`Глубина разложения: ${node.depth}`}
               >
-                {node.depth === 0 ? "Цель · d0" : `d${node.depth}`}
+                {node.depth === 0 ? "Цель" : `Стадия ${node.depth}`}
               </span>
 
               {node.in_stock ? (
-                <span className="chip chip-pass">В каталоге</span>
+                <span className="inline-badge is-ok">В каталоге</span>
               ) : (
-                <span className="chip chip-warn">Синтез</span>
+                <span className="inline-badge is-accent">Синтез</span>
               )}
 
               {node.building_block_name !== null &&
@@ -171,25 +171,10 @@ function RetrosynthesisNodeItem({
 
             {node.reaction_name !== null && node.reaction_name.trim().length > 0 && (
               <span
-                className="chip chip-accent retro-rxn-badge"
-                title={`Реакция расщепления: ${node.reaction_name}`}
+                className="inline-badge"
+                title={`Реакция: ${node.reaction_name}`}
               >
-                <svg
-                  width="12"
-                  height="10"
-                  viewBox="0 0 12 10"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M 1 3.2 H 8.5 M 1 6.8 H 8.5 M 7 1.2 L 10.5 5 L 7 8.8"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.25"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span>{node.reaction_name}</span>
+                {node.reaction_name}
               </span>
             )}
           </div>
@@ -294,26 +279,26 @@ export function RetrosynthesisTree({
         </div>
 
         {hasBranches && (
-          <div className="inline-actions" style={{ gap: 6 }}>
+          <div className="inline-row">
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn-ghost btn-xs"
               onClick={() => {
                 setForcedExpanded(true);
                 setExpansionEpoch((prev) => prev + 1);
               }}
             >
-              Развернуть всё
+              Развернуть
             </button>
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn-ghost btn-xs"
               onClick={() => {
                 setForcedExpanded(false);
                 setExpansionEpoch((prev) => prev + 1);
               }}
             >
-              Свернуть ветви
+              Свернуть
             </button>
           </div>
         )}

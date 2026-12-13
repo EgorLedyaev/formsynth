@@ -14,13 +14,12 @@ import type {
 } from "./api/types";
 import { AppShell } from "./components/AppShell";
 import type { AppRoute } from "./components/AppShell";
-import { EtlMappingPage } from "./pages/EtlMappingPage";
+import { BatchLogPage } from "./pages/BatchLogPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MaterialsEditorPage } from "./pages/MaterialsEditorPage";
+import { ModelAndDesignPage } from "./pages/ModelAndDesignPage";
 import { MolecularDesignPage } from "./pages/MolecularDesignPage";
-import { OptimizationPage } from "./pages/OptimizationPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
-import { RetrotestPage } from "./pages/RetrotestPage";
 
 const ACTIVE_PROJECT_STORAGE_KEY = "formsynth_active_project_id";
 
@@ -63,7 +62,7 @@ export function App() {
       const list = await apiClient.listJobs();
       setJobs(list);
     } catch {
-      // Ignore transient errors
+      // Ignore transient polling failures
     }
   }, []);
 
@@ -89,7 +88,7 @@ export function App() {
       if (err instanceof ApiError) {
         setProjectsError(err.detail);
       } else {
-        setProjectsError("Не удалось загрузить список проектов предприятия.");
+        setProjectsError("Не удалось загрузить список проектов.");
       }
     } finally {
       setLoadingProjects(false);
@@ -111,12 +110,8 @@ export function App() {
           setSessionWarning(null);
         } else {
           const detail =
-            err instanceof ApiError
-              ? err.detail
-              : "Временная ошибка связи с сервером.";
-          setSessionWarning(
-            `Не удалось проверить сохранённую сессию (${detail}). Токен сохранён — повторите подключение, когда API восстановится.`,
-          );
+            err instanceof ApiError ? err.detail : "нет ответа от сервера";
+          setSessionWarning(`Не удалось проверить сессию (${detail}).`);
         }
       }
     }
@@ -154,10 +149,8 @@ export function App() {
 
   if (initializing) {
     return (
-      <div className="login-page">
-        <div className="panel" style={{ padding: "20px 28px" }}>
-          <span className="mono">Инициализация ФормСинтез...</span>
-        </div>
+      <div className="login-viewport">
+        <div className="muted">Загрузка…</div>
       </div>
     );
   }
@@ -193,11 +186,11 @@ export function App() {
       onLogout={handleLogout}
     >
       {projectsError !== null && route !== "projects" && (
-        <div className="alert alert-err" role="alert">
-          <span>Ошибка загрузки проектов: {projectsError}</span>
+        <div className="banner banner-err" role="alert">
+          <span>{projectsError}</span>
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn-secondary btn-xs"
             onClick={() => void loadProjects()}
           >
             Повторить
@@ -219,13 +212,20 @@ export function App() {
         />
       )}
 
-      {route === "etl" &&
+      {route === "batches" &&
         (activeProject !== null ? (
-          <EtlMappingPage project={activeProject} onJobsUpdated={refreshJobs} />
+          <BatchLogPage project={activeProject} onJobsUpdated={refreshJobs} />
         ) : (
-          <div className="panel">
-            <div className="empty-state">
-              Выберите или создайте проект в разделе «Проекты», чтобы загрузить журнал испытаний.
+          <div className="surface">
+            <div className="empty-block">
+              <p>Выберите проект, чтобы открыть журнал замесов.</p>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setRoute("projects")}
+              >
+                К списку проектов
+              </button>
             </div>
           </div>
         ))}
@@ -234,31 +234,38 @@ export function App() {
         (activeProject !== null ? (
           <MaterialsEditorPage project={activeProject} />
         ) : (
-          <div className="panel">
-            <div className="empty-state">
-              Выберите или создайте проект в разделе «Проекты», чтобы настроить сырьё и допуски ГОСТ/ТУ.
+          <div className="surface">
+            <div className="empty-block">
+              <p>Выберите проект, чтобы настроить сырьё и допуски ГОСТ/ТУ.</p>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setRoute("projects")}
+              >
+                К списку проектов
+              </button>
             </div>
           </div>
         ))}
 
-      {route === "retrotest" &&
+      {route === "model" &&
         (activeProject !== null ? (
-          <RetrotestPage project={activeProject} onJobsUpdated={refreshJobs} />
+          <ModelAndDesignPage
+            project={activeProject}
+            onJobsUpdated={refreshJobs}
+            onNavigate={setRoute}
+          />
         ) : (
-          <div className="panel">
-            <div className="empty-state">
-              Выберите или создайте проект в разделе «Проекты», чтобы запустить слепой ретро-тест и валидацию модели.
-            </div>
-          </div>
-        ))}
-
-      {route === "optimization" &&
-        (activeProject !== null ? (
-          <OptimizationPage project={activeProject} onJobsUpdated={refreshJobs} />
-        ) : (
-          <div className="panel">
-            <div className="empty-state">
-              Выберите или создайте проект в разделе «Проекты», чтобы запустить байесовскую оптимизацию и получить Паспорт кандидатов.
+          <div className="surface">
+            <div className="empty-block">
+              <p>Выберите проект, чтобы проверить модель и подобрать рецептуры.</p>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setRoute("projects")}
+              >
+                К списку проектов
+              </button>
             </div>
           </div>
         ))}
@@ -267,9 +274,16 @@ export function App() {
         (activeProject !== null ? (
           <MolecularDesignPage project={activeProject} onJobsUpdated={refreshJobs} />
         ) : (
-          <div className="panel">
-            <div className="empty-state">
-              Выберите или создайте проект в разделе «Проекты», чтобы запустить молекулярный дизайн и ретросинтез (Ядро 2).
+          <div className="surface">
+            <div className="empty-block">
+              <p>Выберите проект, чтобы перейти к подбору молекулярных аналогов.</p>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setRoute("projects")}
+              >
+                К списку проектов
+              </button>
             </div>
           </div>
         ))}

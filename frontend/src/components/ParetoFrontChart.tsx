@@ -364,44 +364,26 @@ export function ParetoFrontChart({
     ? `${effectivePropertyName} (${primaryUnit})`
     : effectivePropertyName;
 
-  const directionHint =
-    primaryDirection === "minimize"
-      ? "Оптимум: меньше себестоимость, меньше свойство (влево-вниз)"
-      : "Оптимум: меньше себестоимость, выше свойство (влево-вверх)";
-
   const activePred =
     activeEnriched?.candidate?.predictions[effectivePropertyName] ?? null;
   const activeCompliance =
     activeEnriched?.candidate?.compliance[effectivePropertyName] ?? null;
 
   return (
-    <div className="pareto-chart-wrap">
-      <div className="parity-chart-head">
-        <div>
-          <h3 className="parity-chart-title">
-            Парето-фронт: Ключевое свойство против Себестоимости сырья (₽/т)
-          </h3>
-          <p className="panel-subtitle">
-            Ось Y: {yAxisTitle} · {directionHint}
-          </p>
+    <div className="chart-wrap">
+      <div className="chart-head">
+        <div className="chart-title">
+          Парето-фронт · {yAxisTitle} / себестоимость
         </div>
-
-        <div className="chip-group">
-          <span className="chip chip-mono">
-            Кандидатов: {orderedCandidatePoints.length}
-          </span>
-          <span className="chip chip-mono chip-accent">
-            На Парето-фронте: {frontierSorted.length}
-          </span>
-          {baselinePoints.length > 0 && (
-            <span className="chip chip-mono">
-              База: {formatRubPerTon(baselinePoints[0].point.cost_per_ton_rub)}
-            </span>
-          )}
+        <div className="chart-meta">
+          Кандидатов: {orderedCandidatePoints.length} · На фронте: {frontierSorted.length}
+          {baselinePoints.length > 0
+            ? ` · База: ${formatRubPerTon(baselinePoints[0].point.cost_per_ton_rub)}`
+            : ""}
         </div>
       </div>
 
-      <div className="pareto-chart-stage">
+      <div className="chart-stage">
         <svg
           className="pareto-chart-svg"
           viewBox={`0 0 ${VIEWBOX_WIDTH} ${VIEWBOX_HEIGHT}`}
@@ -804,10 +786,10 @@ export function ParetoFrontChart({
                 {activeEnriched.point.candidate_id}
               </span>
               {activeEnriched.point.is_baseline ? (
-                <span className="chip">Базовая рецептура</span>
+                <span className="inline-badge">База</span>
               ) : (
-                <span className="chip chip-mono chip-accent">
-                  {activeEnriched.rank !== null ? `Ранг #${activeEnriched.rank}` : "Кандидат"}
+                <span className="inline-badge is-accent mono">
+                  {activeEnriched.rank !== null ? `№${activeEnriched.rank}` : "Кандидат"}
                 </span>
               )}
             </div>
@@ -823,14 +805,12 @@ export function ParetoFrontChart({
                   <>
                     <dt>Экономия</dt>
                     <dd
-                      className="mono"
-                      style={{
-                        color:
-                          activeEnriched.candidate.savings_rub_per_ton >= 0
-                            ? "var(--pass-text)"
-                            : "var(--err-text)",
-                        fontWeight: 600,
-                      }}
+                      className={`mono ${
+                        activeEnriched.candidate.savings_rub_per_ton >= 0
+                          ? "delta-pos"
+                          : "delta-neg"
+                      }`}
+                      style={{ fontWeight: 600 }}
                     >
                       {activeEnriched.candidate.savings_rub_per_ton >= 0 ? "−" : "+"}
                       {formatRubPerTon(
@@ -856,24 +836,16 @@ export function ParetoFrontChart({
 
               {activeCompliance !== null && (
                 <>
-                  <dt>Допуск ГОСТ/ТУ</dt>
+                  <dt>ГОСТ/ТУ</dt>
                   <dd>
-                    <GoalComplianceBadge status={activeCompliance} />
+                    <GoalComplianceBadge status={activeCompliance} compact />
                   </dd>
                 </>
               )}
 
-              <dt>OOD статус</dt>
-              <dd className="parity-tooltip-ood">
+              <dt>OOD</dt>
+              <dd>
                 <OodStatusBadge status={activeEnriched.point.ood_status} />
-                {activeEnriched.candidate !== null && (
-                  <span
-                    className="mono"
-                    style={{ fontSize: 11, color: "var(--ink-muted)" }}
-                  >
-                    d = {formatNum(activeEnriched.candidate.ood_distance, 2)}
-                  </span>
-                )}
               </dd>
             </dl>
           </div>
@@ -928,7 +900,7 @@ export function ParetoFrontChart({
               strokeWidth="1.3"
             />
           </svg>
-          <span>IN_DOMAIN</span>
+          <span>В области</span>
         </div>
 
         <div className="parity-legend-item">
@@ -941,7 +913,7 @@ export function ParetoFrontChart({
             />
             <circle cx="8" cy="8" r="1.6" fill="#fffbeb" />
           </svg>
-          <span>BORDERLINE</span>
+          <span>На границе</span>
         </div>
 
         <div className="parity-legend-item">
@@ -973,7 +945,7 @@ export function ParetoFrontChart({
               strokeWidth="1.3"
             />
           </svg>
-          <span>OOD_HIGH_RISK</span>
+          <span>Вне области OOD</span>
         </div>
       </div>
     </div>

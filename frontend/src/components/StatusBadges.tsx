@@ -1,141 +1,156 @@
 import type {
-  CensoredFlag,
   ComputeBackendMode,
   GoalComplianceStatus,
   JobStatus,
-  MatchMethod,
   OodStatus,
+  TargetDirection,
 } from "../api/types";
 
-export function ComputeBackendBadge({ mode }: { mode: ComputeBackendMode | null }) {
-  if (mode === null) {
-    return <span className="chip chip-mono">Compute: н/д</span>;
+export function formatComputeBackend(
+  backend: ComputeBackendMode | null | undefined,
+): string {
+  switch (backend) {
+    case "local_cpu":
+      return "Локальный CPU";
+    case "colab_api":
+      return "GPU Colab API";
+    case "colab_remote":
+      return "GPU Colab";
+    case "gpu_worker":
+      return "Выделенный GPU";
+    default:
+      return "Локальный CPU";
   }
-  const labels: Record<ComputeBackendMode, { text: string; tone: string }> = {
-    local_cpu: { text: "local_cpu", tone: "chip-accent" },
-    colab_remote: { text: "colab_remote (GPU)", tone: "chip-warn" },
-    colab_api: { text: "colab_api (GPU)", tone: "chip-warn" },
-    gpu_worker: { text: "gpu_worker (On-Prem)", tone: "chip-pass" },
-  };
-  const cfg = labels[mode] ?? { text: String(mode), tone: "" };
-  return <span className={`chip chip-mono ${cfg.tone}`}>{cfg.text}</span>;
+}
+
+export function formatActualEngine(
+  actualEngine: string | null | undefined,
+  fallbackBackend?: ComputeBackendMode | null,
+): string {
+  if (!actualEngine || actualEngine.trim().length === 0) {
+    return formatComputeBackend(fallbackBackend);
+  }
+  const normalized = actualEngine.toLowerCase();
+  if (normalized.includes("tabpfn")) {
+    return "TabPFN v2 (GPU)";
+  }
+  if (normalized.includes("botorch") || normalized.includes("baybe")) {
+    return "BoTorch / BayBE (GPU)";
+  }
+  if (normalized.includes("chemprop")) {
+    return "Chemprop v2 (GPU)";
+  }
+  if (normalized.includes("reinvent")) {
+    return "REINVENT 4 (GPU)";
+  }
+  if (normalized.includes("catboost") || normalized.includes("local_cpu")) {
+    return "Ансамбль CPU (CatBoost + MAPIE)";
+  }
+  if (normalized.includes("rdkit") || normalized.includes("brics")) {
+    return "RDKit + CatBoost (CPU)";
+  }
+  return actualEngine;
+}
+
+export function formatTargetDirection(direction: TargetDirection): string {
+  switch (direction) {
+    case "maximize":
+      return "Максимум";
+    case "minimize":
+      return "Минимум";
+    case "target_range":
+      return "Диапазон";
+  }
+}
+
+export function formatOodLabel(status: OodStatus): string {
+  switch (status) {
+    case "IN_DOMAIN":
+      return "В области";
+    case "BORDERLINE":
+      return "На границе";
+    case "OOD_HIGH_RISK":
+      return "Вне области OOD";
+  }
 }
 
 export function JobStatusBadge({ status }: { status: JobStatus }) {
-  const map: Record<JobStatus, { label: string; cls: string }> = {
-    PENDING: { label: "В очереди", cls: "" },
-    RUNNING: { label: "Выполняется", cls: "chip-warn" },
-    SUCCEEDED: { label: "Завершено", cls: "chip-pass" },
-    FAILED: { label: "Ошибка", cls: "chip-err" },
-  };
-  const cfg = map[status];
-  return <span className={`chip ${cfg.cls}`}>{cfg.label}</span>;
-}
-
-export function MassBalanceBadge({
-  sumPct,
-  hasError,
-  normalized,
-}: {
-  sumPct: number | null;
-  hasError: boolean;
-  normalized: boolean;
-}) {
-  const formatted = sumPct !== null ? `${sumPct.toFixed(2)}%` : "н/д";
-  if (hasError) {
+  if (status === "SUCCEEDED") {
     return (
-      <span className="chip chip-mono chip-err" title="Сумма долей вне допуска баланса масс">
-        Σ {formatted} · Баланс!
+      <span className="status-tag is-ok">
+        <span className="status-dot" aria-hidden="true" />
+        Готово
       </span>
     );
   }
-  if (normalized) {
+  if (status === "FAILED") {
     return (
-      <span className="chip chip-mono chip-accent" title="Нормализовано технологом до 100%">
-        Σ {formatted} · Норм.
+      <span className="status-tag is-err">
+        <span className="status-dot" aria-hidden="true" />
+        Ошибка
       </span>
     );
   }
-  return <span className="chip chip-mono chip-pass">Σ {formatted}</span>;
-}
-
-export function SpecStatusBadge({ passedSpec }: { passedSpec: boolean | null }) {
-  if (passedSpec === null) {
-    return <span className="chip">Нет допусков</span>;
-  }
-  if (passedSpec) {
-    return <span className="chip chip-pass">ГОСТ/ТУ: PASS</span>;
+  if (status === "RUNNING") {
+    return (
+      <span className="status-tag is-accent">
+        <span className="status-dot" aria-hidden="true" />
+        Выполняется
+      </span>
+    );
   }
   return (
-    <span
-      className="chip chip-warn"
-      title="Брак сохраняется в выборке как критический негативный пример"
-    >
-      Брак (в обучении)
+    <span className="status-tag is-neutral">
+      <span className="status-dot" aria-hidden="true" />
+      В очереди
     </span>
   );
-}
-
-export function OutlierBadge({ count }: { count: number }) {
-  return (
-    <span className="chip chip-warn" title="Подозрение на опечатку или выброс (Modified Z-score)">
-      Выброс ({count})
-    </span>
-  );
-}
-
-export function CensoredBadge({
-  flag,
-  limit,
-}: {
-  flag: CensoredFlag;
-  limit: number | null;
-}) {
-  const symbol = flag === "lt" ? "<" : ">";
-  const text = limit !== null ? `${symbol}${limit}` : symbol;
-  return (
-    <span className="chip chip-mono chip-warn" title="Цензурированное значение ниже/выше предела прибора">
-      Ценз. {text}
-    </span>
-  );
-}
-
-export function MatchMethodBadge({
-  method,
-  confidence,
-}: {
-  method: MatchMethod | string | null;
-  confidence: number | null;
-}) {
-  if (!method) {
-    return <span className="chip">Не сопоставлено</span>;
-  }
-  const pct = confidence !== null ? ` ${Math.round(confidence * 100)}%` : "";
-  if (method === "exact") {
-    return <span className="chip chip-pass chip-mono">Точное{pct}</span>;
-  }
-  if (method === "normalized") {
-    return <span className="chip chip-pass chip-mono">Синоним{pct}</span>;
-  }
-  if (method === "token_fuzzy") {
-    return <span className="chip chip-warn chip-mono">Нечёткое{pct}</span>;
-  }
-  return <span className="chip chip-accent chip-mono">Вручную</span>;
 }
 
 export function OodStatusBadge({ status }: { status: OodStatus }) {
   if (status === "IN_DOMAIN") {
-    return <span className="chip chip-mono chip-pass">IN_DOMAIN</span>;
+    return (
+      <span className="status-tag is-ok">
+        <span className="status-dot" aria-hidden="true" />
+        В области
+      </span>
+    );
   }
   if (status === "BORDERLINE") {
-    return <span className="chip chip-mono chip-warn">BORDERLINE</span>;
+    return (
+      <span className="status-tag is-warn">
+        <span className="status-dot" aria-hidden="true" />
+        На границе
+      </span>
+    );
   }
-  return <span className="chip chip-mono chip-err">OOD_HIGH_RISK</span>;
+  return (
+    <span className="status-tag is-err">
+      <span className="status-dot" aria-hidden="true" />
+      Вне области OOD
+    </span>
+  );
 }
 
-export function GoalComplianceBadge({ status }: { status: GoalComplianceStatus }) {
+export function GoalComplianceBadge({
+  status,
+  compact = false,
+}: {
+  status: GoalComplianceStatus;
+  compact?: boolean;
+}) {
   if (status === "PASS") {
-    return <span className="chip chip-mono chip-pass">PASS</span>;
+    return (
+      <span className="status-tag is-ok">
+        <span className="status-dot" aria-hidden="true" />
+        {compact ? "В допуске" : "В допуске"}
+      </span>
+    );
   }
-  return <span className="chip chip-mono chip-warn">RISK</span>;
+  return (
+    <span className="status-tag is-warn">
+      <span className="status-dot" aria-hidden="true" />
+      {compact ? "Риск" : "Риск отклонения"}
+    </span>
+  );
 }

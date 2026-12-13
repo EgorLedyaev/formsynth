@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import type {
   BackgroundJobOut,
@@ -6,14 +6,17 @@ import type {
   ProjectOut,
   UserOut,
 } from "../api/types";
-import { ComputeBackendBadge, JobStatusBadge } from "./StatusBadges";
+import {
+  formatComputeBackend,
+  JobStatusBadge,
+} from "./StatusBadges";
+import { useEscapeKey } from "./useEscapeKey";
 
 export type AppRoute =
   | "projects"
-  | "etl"
+  | "batches"
   | "materials"
-  | "retrotest"
-  | "optimization"
+  | "model"
   | "molecules";
 
 interface AppShellProps {
@@ -30,22 +33,30 @@ interface AppShellProps {
   children: ReactNode;
 }
 
-const ROUTE_TITLES: Record<AppRoute, string> = {
-  projects: "Проекты и вертикали",
-  etl: "Загрузка журналов и ETL-диагностика",
-  materials: "Справочник сырья, ограничения и допуски ГОСТ/ТУ",
-  retrotest: "Слепой ретро-тест и валидация доверия",
-  optimization: "Байесовская оптимизация и Паспорт кандидатов",
-  molecules: "Молекулярный дизайн и ретросинтез (Ядро 2)",
-};
-
 const ROLE_LABELS: Record<UserOut["role"], string> = {
   admin: "Администратор",
   technologist: "Технолог",
   viewer: "Наблюдатель",
 };
 
-function formatDateTime(iso: string): string {
+const WORKSPACE_TABS: readonly {
+  id: Exclude<AppRoute, "projects">;
+  label: string;
+}[] = [
+  { id: "batches", label: "Журнал замесов" },
+  { id: "materials", label: "Сырьё и допуски" },
+  { id: "model", label: "Модель и подбор" },
+  { id: "molecules", label: "Молекулы" },
+];
+
+const JOB_TYPE_LABELS: Record<string, string> = {
+  etl_commit: "Импорт журнала",
+  retrotest: "Проверка модели",
+  optimization: "Подбор рецептур",
+  molecular_design: "Подбор молекул",
+};
+
+function formatShortTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
     return iso;
@@ -55,8 +66,40 @@ function formatDateTime(iso: string): string {
     month: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
   });
+}
+
+function TabIcon({ id }: { id: Exclude<AppRoute, "projects"> }) {
+  switch (id) {
+    case "batches":
+      return (
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
+          <path d="M2 6H14M6 6V13.5" stroke="currentColor" strokeWidth="1.3" />
+        </svg>
+      );
+    case "materials":
+      return (
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H9.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+          <circle cx="11.8" cy="11.5" r="1.6" stroke="currentColor" strokeWidth="1.3" />
+        </svg>
+      );
+    case "model":
+      return (
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 13.5V2.5M2.5 13.5H13.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+          <path d="M4.5 10.5L7.5 6.8L10.3 8.2L13 4" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "molecules":
+      return (
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <polygon points="8,2.2 12.6,4.9 12.6,10.2 8,12.9 3.4,10.2 3.4,4.9" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+          <circle cx="8" cy="7.5" r="1.8" stroke="currentColor" strokeWidth="1.2" />
+        </svg>
+      );
+  }
 }
 
 export function AppShell({
@@ -72,28 +115,36 @@ export function AppShell({
   onLogout,
   children,
 }: AppShellProps) {
-  const [jobsDrawerOpen, setJobsDrawerOpen] = useState<boolean>(false);
+  const [jobsOpen, setJobsOpen] = useState<boolean>(false);
   const [refreshingJobs, setRefreshingJobs] = useState<boolean>(false);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
+  const isWorkspaceRoute = route !== "projects";
+
   const activeJobsCount = jobs.filter(
     (j) => j.status === "PENDING" || j.status === "RUNNING",
   ).length;
 
+  const closeJobs = useCallback((): void => {
+    setJobsOpen(false);
+  }, []);
+
+  useEscapeKey(jobsOpen, closeJobs);
+
   useEffect(() => {
-    if (!jobsDrawerOpen && activeJobsCount === 0) {
+    if (!jobsOpen && activeJobsCount === 0) {
       return;
     }
-    const intervalMs = activeJobsCount > 0 ? 2500 : 8000;
+    const intervalMs = activeJobsCount > 0 ? 2500 : 10000;
     const timerId = window.setInterval(() => {
       void onRefreshJobs();
     }, intervalMs);
     return () => {
       window.clearInterval(timerId);
     };
-  }, [jobsDrawerOpen, activeJobsCount, onRefreshJobs]);
+  }, [jobsOpen, activeJobsCount, onRefreshJobs]);
 
-  async function handleManualRefreshJobs(): Promise<void> {
+  async function handleRefreshJobs(): Promise<void> {
     setRefreshingJobs(true);
     try {
       await onRefreshJobs();
@@ -103,264 +154,270 @@ export function AppShell({
   }
 
   return (
-    <div className="app-shell">
-      <aside className="app-rail" aria-label="Навигация ФормСинтез">
-        <div className="rail-brand">
-          <span className="rail-brand-mark" aria-hidden="true">
-            FS
-          </span>
-          <div>
-            <div className="rail-brand-title">ФормСинтез</div>
-            <div className="rail-brand-sub">FormSynth R&amp;D Core</div>
-          </div>
-        </div>
-
-        <div className="rail-project-box">
-          <label htmlFor="active-project-select" className="rail-label">
-            Активный проект
-          </label>
-          <select
-            id="active-project-select"
-            className="rail-select"
-            value={activeProjectId ?? ""}
-            onChange={(e) => onSelectProject(e.target.value)}
-            disabled={projects.length === 0}
-          >
-            {projects.length === 0 ? (
-              <option value="">Нет проектов</option>
-            ) : (
-              projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.name}
-                </option>
-              ))
-            )}
-          </select>
-        </div>
-
-        <nav className="rail-nav" aria-label="Разделы кабинета">
-          <button
-            type="button"
-            className={`rail-nav-btn ${route === "projects" ? "is-active" : ""}`}
-            onClick={() => onNavigate("projects")}
-          >
-            <span>Проекты</span>
-            <span className="mono" style={{ fontSize: 11, opacity: 0.75 }}>
-              {projects.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className={`rail-nav-btn ${route === "etl" ? "is-active" : ""}`}
-            onClick={() => onNavigate("etl")}
-            disabled={activeProject === null}
-          >
-            <span>Загрузка и ETL</span>
-          </button>
-
-          <button
-            type="button"
-            className={`rail-nav-btn ${route === "materials" ? "is-active" : ""}`}
-            onClick={() => onNavigate("materials")}
-            disabled={activeProject === null}
-          >
-            <span>Сырьё и допуски</span>
-          </button>
-
-          <button
-            type="button"
-            className={`rail-nav-btn ${route === "retrotest" ? "is-active" : ""}`}
-            onClick={() => onNavigate("retrotest")}
-            disabled={activeProject === null}
-          >
-            <span>Слепой ретро-тест</span>
-          </button>
-
-          <button
-            type="button"
-            className={`rail-nav-btn ${route === "optimization" ? "is-active" : ""}`}
-            onClick={() => onNavigate("optimization")}
-            disabled={activeProject === null}
-          >
-            <span>Оптимизация и Паспорт</span>
-          </button>
-
-          <button
-            type="button"
-            className={`rail-nav-btn ${route === "molecules" ? "is-active" : ""}`}
-            onClick={() => onNavigate("molecules")}
-            disabled={activeProject === null}
-          >
-            <span>Молекулы (Ядро 2)</span>
-          </button>
-        </nav>
-
-        <div className="rail-footer">
-          <div className="rail-user-name">{user.full_name}</div>
-          <div className="rail-user-meta">
-            {ROLE_LABELS[user.role]} · {user.tenant_slug}
-          </div>
-          <button
-            type="button"
-            className="rail-logout-btn"
-            onClick={onLogout}
-          >
-            Выйти из контура
-          </button>
-        </div>
-      </aside>
-
-      <div className="app-main-wrap">
-        <header className="app-topbar">
-          <div className="topbar-title-group">
-            <h1 className="topbar-title">{ROUTE_TITLES[route]}</h1>
-            {activeProject !== null && (
-              <span className="topbar-context">
-                Проект: {activeProject.name} (ε = ±{activeProject.mass_balance_epsilon}%)
-              </span>
-            )}
-          </div>
-
-          <div className="topbar-actions">
-            {health !== null && (
-              <span
-                className={`chip chip-mono ${
-                  health.status === "ok" ? "chip-pass" : "chip-err"
-                }`}
-                title={`БД: ${health.db}, Redis: ${health.redis}`}
-              >
-                API: {health.status}
-              </span>
-            )}
-            <ComputeBackendBadge mode={health?.compute_backend ?? null} />
+    <div className={`shell ${isWorkspaceRoute ? "has-sidebar" : "is-registry"}`}>
+      {isWorkspaceRoute && (
+        <aside className="sidebar" aria-label="Разделы проекта">
+          <div className="sidebar-brand">
             <button
               type="button"
-              className="btn btn-sm"
+              className="brand-link"
+              onClick={() => onNavigate("projects")}
+              title="К списку проектов"
+            >
+              <span className="brand-mark" aria-hidden="true">
+                ФС
+              </span>
+              <span className="brand-name">ФормСинтез</span>
+            </button>
+          </div>
+
+          <div className="sidebar-project">
+            <button
+              type="button"
+              className="back-projects-btn"
+              onClick={() => onNavigate("projects")}
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              Все проекты
+            </button>
+
+            {projects.length > 0 && (
+              <select
+                aria-label="Активный проект"
+                className="sidebar-project-select"
+                value={activeProjectId ?? ""}
+                onChange={(e) => {
+                  if (e.target.value) {
+                    onSelectProject(e.target.value);
+                  }
+                }}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <nav className="sidebar-nav" aria-label="Рабочие вкладки проекта">
+            {WORKSPACE_TABS.map((tab) => {
+              const isActive = route === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`sidebar-nav-item ${isActive ? "is-active" : ""}`}
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={() => onNavigate(tab.id)}
+                >
+                  <TabIcon id={tab.id} />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="sidebar-footer">
+            <div className="sidebar-meta-line">
+              <span
+                className={`status-dot-inline ${
+                  health?.status === "ok" ? "is-ok" : "is-warn"
+                }`}
+                aria-hidden="true"
+              />
+              <span>{formatComputeBackend(health?.compute_backend)}</span>
+            </div>
+            <div className="sidebar-user">
+              <div className="sidebar-user-info">
+                <div className="sidebar-user-name">{user.full_name}</div>
+                <div className="sidebar-user-role">{ROLE_LABELS[user.role]}</div>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={onLogout}
+              >
+                Выйти
+              </button>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      <div className="shell-main">
+        <header className="topbar">
+          <div className="topbar-left">
+            {!isWorkspaceRoute ? (
+              <div className="topbar-brand">
+                <span className="brand-mark" aria-hidden="true">
+                  ФС
+                </span>
+                <span className="brand-name">ФормСинтез</span>
+              </div>
+            ) : (
+              <div className="topbar-breadcrumb">
+                <button
+                  type="button"
+                  className="breadcrumb-link"
+                  onClick={() => onNavigate("projects")}
+                >
+                  Проекты
+                </button>
+                <span className="breadcrumb-sep" aria-hidden="true">
+                  /
+                </span>
+                <span className="breadcrumb-current">
+                  {activeProject ? activeProject.name : "Проект не выбран"}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="topbar-right">
+            {!isWorkspaceRoute && (
+              <span className="topbar-compute">
+                <span
+                  className={`status-dot-inline ${
+                    health?.status === "ok" ? "is-ok" : "is-warn"
+                  }`}
+                  aria-hidden="true"
+                />
+                {formatComputeBackend(health?.compute_backend)}
+              </span>
+            )}
+
+            <button
+              type="button"
+              className={`btn-secondary btn-sm jobs-trigger ${
+                activeJobsCount > 0 ? "has-active" : ""
+              }`}
               onClick={() => {
-                setJobsDrawerOpen(true);
+                setJobsOpen(true);
                 void onRefreshJobs();
               }}
             >
-              <span>Фоновые задачи</span>
-              {activeJobsCount > 0 ? (
-                <span className="chip chip-warn chip-mono">{activeJobsCount}</span>
-              ) : (
-                <span className="chip chip-mono">{jobs.length}</span>
+              {activeJobsCount > 0 && (
+                <span className="status-dot-inline is-accent" aria-hidden="true" />
               )}
+              <span>
+                Задачи{activeJobsCount > 0 ? ` (${activeJobsCount})` : ""}
+              </span>
             </button>
+
+            {!isWorkspaceRoute && (
+              <div className="topbar-user">
+                <span className="topbar-user-name">{user.full_name}</span>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={onLogout}
+                >
+                  Выйти
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
-        <main className="app-content">{children}</main>
+        {isWorkspaceRoute && (
+          <nav className="mobile-workspace-nav" aria-label="Разделы проекта">
+            {WORKSPACE_TABS.map((tab) => {
+              const isActive = route === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`mobile-nav-tab ${isActive ? "is-active" : ""}`}
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={() => onNavigate(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </nav>
+        )}
+
+        <main className="workspace-content">{children}</main>
       </div>
 
-      {jobsDrawerOpen && (
+      {jobsOpen && (
         <div
-          className="drawer-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Трекер фоновых задач"
-          onClick={() => setJobsDrawerOpen(false)}
+          className="overlay-backdrop"
+          role="presentation"
+          onClick={closeJobs}
         >
-          <div
-            className="drawer-panel"
+          <aside
+            className="slide-over slide-over-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Фоновые расчёты"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="drawer-header">
-              <div>
-                <h2 className="panel-title">Трекер фоновых задач</h2>
-                <p className="panel-subtitle">
-                  Очереди Celery: cpu_etl и gpu_compute
-                </p>
-              </div>
-              <div className="inline-actions">
+            <div className="slide-over-header">
+              <h2>Фоновые расчёты</h2>
+              <div className="inline-row">
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleManualRefreshJobs()}
+                  className="btn-ghost btn-sm"
                   disabled={refreshingJobs}
+                  onClick={() => void handleRefreshJobs()}
                 >
-                  {refreshingJobs ? "Обновление..." : "Обновить"}
+                  {refreshingJobs ? "Обновление…" : "Обновить"}
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => setJobsDrawerOpen(false)}
+                  className="icon-close-btn"
                   aria-label="Закрыть панель задач"
+                  onClick={closeJobs}
                 >
-                  Закрыть
+                  ×
                 </button>
               </div>
             </div>
 
-            <div className="drawer-body">
+            <div className="slide-over-body">
               {jobs.length === 0 ? (
-                <div className="empty-state">
-                  Фоновых задач пока нет. После запуска ETL или обучения модели статус появится здесь.
+                <div className="empty-inline">
+                  Запусков пока нет.
                 </div>
               ) : (
-                jobs.map((job) => (
-                  <div key={job.id} className="job-card">
-                    <div className="job-card-head">
-                      <span className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>
-                        {job.job_type}
-                      </span>
-                      <div className="chip-group">
-                        <span className="chip chip-mono">{job.queue_name}</span>
-                        <JobStatusBadge status={job.status} />
-                      </div>
-                    </div>
-
-                    <div className="progress-track" aria-label={`Прогресс ${job.progress_pct}%`}>
-                      <div
-                        className="progress-fill"
-                        style={{
-                          width: `${Math.min(100, Math.max(0, job.progress_pct))}%`,
-                        }}
-                      />
-                    </div>
-
-                    <div
-                      className="split-row"
-                      style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
-                    >
-                      <span className="mono">ID: {job.id.slice(0, 8)}</span>
-                      <span className="mono">
-                        {job.progress_pct}% · {formatDateTime(job.updated_at)}
-                      </span>
-                    </div>
-
-                    {job.error_message && (
-                      <div
-                        className="alert alert-err"
-                        style={{ marginTop: 8, padding: "7px 10px", fontSize: 12 }}
-                      >
-                        {job.error_message}
-                      </div>
-                    )}
-
-                    {job.result_json && Object.keys(job.result_json).length > 0 && (
-                      <pre
-                        className="mono"
-                        style={{
-                          margin: "8px 0 0",
-                          padding: "7px 9px",
-                          background: "#ffffff",
-                          border: "1px solid var(--border-subtle)",
-                          borderRadius: 4,
-                          fontSize: 11,
-                          overflowX: "auto",
-                        }}
-                      >
-                        {JSON.stringify(job.result_json, null, 2)}
-                      </pre>
-                    )}
-                  </div>
-                ))
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Операция</th>
+                      <th>Статус</th>
+                      <th className="num">Время</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {jobs.slice(0, 30).map((job) => (
+                      <tr key={job.id}>
+                        <td>
+                          <div className="cell-primary">
+                            {JOB_TYPE_LABELS[job.job_type] ?? job.job_type}
+                          </div>
+                          {job.error_message && (
+                            <div className="cell-err">{job.error_message}</div>
+                          )}
+                        </td>
+                        <td>
+                          <JobStatusBadge status={job.status} />
+                        </td>
+                        <td className="num muted">
+                          {formatShortTime(job.created_at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               )}
             </div>
-          </div>
+          </aside>
         </div>
       )}
     </div>
