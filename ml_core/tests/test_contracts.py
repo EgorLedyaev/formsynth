@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
+import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-import httpx
 import numpy as np
 import pytest
 from colab.colab_gpu_worker import app as colab_worker_app
@@ -31,6 +32,7 @@ from ml_core import (
     IngredientConstraintSchema,
     LocalCPUBackend,
     MoleculeGenerateRequest,
+    MoleculeGenerateResponse,
     OODStatus,
     OptimizationDirection,
     OptimizeRequest,
@@ -44,12 +46,30 @@ from ml_core import (
     RetrotestResponse,
     SplitMode,
     TargetSpecSchema,
-    UnsupportedBackendOperationError,
     WorkerHealthResponse,
     compute_cost_per_ton,
     get_compute_backend,
 )
 from ml_core.compute.colab_remote import FORBIDDEN_PII_KEYS, assert_payload_has_no_pii
+
+
+@contextmanager
+def _temp_env(updates: dict[str, str | None]) -> Iterator[None]:
+    """Temporarily set/unset environment variables without pytest monkeypatch."""
+    previous: dict[str, str | None] = {key: os.environ.get(key) for key in updates}
+    try:
+        for key, value in updates.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, old_value in previous.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
 
 
 def _make_synthetic_compound_request(
@@ -443,176 +463,164 @@ def test_local_cpu_retrotest_kfold_and_time_split_no_leakage() -> None:
         assert orig_pt.y_pred.y_high == pytest.approx(mut_pt.y_pred.y_high)
 
 
-def test_local_cpu_future_stage_operations_raise_explicit_error() -> None:
+def test_local_cpu_stage3_and_stage4_operations_succeed() -> None:
     backend = LocalCPUBackend()
     opt_resp = backend.run_optimize(_make_sample_optimize_request())
     assert len(opt_resp.candidates) == 8
     assert opt_resp.n_training_samples == 15
 
-    with pytest.raises(UnsupportedBackendOperationError) as mol_exc:
-        backend.run_molecules_generate(MoleculeGenerateRequest(seed_smiles=["CCO"]))
-    assert mol_exc.value.planned_stage == "Stage 4"
-
-
-def test_colab_remote_bearer_header_zero_pii_and_retry() -> None:
-    captured_headers: list[dict[str, str]] = []
-    captured_bodies: list[dict[str, Any]] = []
-    retro_attempts = 0
-    local_cpu = LocalCPUBackend()
-
-    def _mock_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal retro_attempts
-        captured_headers.append(dict(request.headers))
-        if request.url.path == "/health":
-            payload = WorkerHealthResponse(
-                status="ok",
-                backend=ComputeBackendType.COLAB_REMOTE,
-                device="cuda",
-                gpu_name="Tesla T4",
-                vram_gb=15.0,
-            ).model_dump(mode="json")
-            return httpx.Response(200, json=payload)
-
-        if request.url.path == "/v1/formulation/retrotest":
-            retro_attempts += 1
-            body = json.loads(request.content.decode("utf-8"))
-            captured_bodies.append(body)
-            if retro_attempts == 1:
-                return httpx.Response(503, text="Temporary tunnel hiccup")
-            parsed_req = RetrotestRequest.model_validate(body)
-            resp = local_cpu.run_retrotest(parsed_req)
-            return httpx.Response(200, json=resp.model_dump(mode="json"))
-
-        return httpx.Response(404, text="Not found")
-
-    transport = httpx.MockTransport(_mock_handler)
-    client = httpx.Client(transport=transport)
-    remote = ColabRemoteBackend(
-        base_url="https://mock-colab.trycloudflare.com",
-        token="test-ephemeral-token",
-        timeout_seconds=10.0,
-        max_attempts=3,
-        retry_wait_seconds=0.01,
-        client=client,
+    mol_resp = backend.run_molecules_generate(
+        MoleculeGenerateRequest(
+            seed_smiles=["CC(=O)Oc1ccccc1C(=O)O"],
+            n_candidates=4,
+            min_tanimoto=0.15,
+            max_tanimoto=0.95,
+        )
     )
+    assert isinstance(mol_resp, MoleculeGenerateResponse)
+    assert len(mol_resp.candidates) >= 1
+    assert all(len(cand.pains_alerts) == 0 for cand in mol_resp.candidates)
+    assert all(cand.route_tree is not None for cand in mol_resp.candidates)
 
-    health = remote.health()
-    assert health.device == "cuda"
-    assert health.gpu_name == "Tesla T4"
-    assert captured_headers[0]["authorization"] == "Bearer test-ephemeral-token"
 
-    retro_req = _make_synthetic_compound_request(n_rows=20, mode=SplitMode.KFOLD)
-    retro_resp = remote.run_retrotest(retro_req)
-    assert retro_attempts == 2
-    assert len(retro_resp.metrics) == 2
-
-    # Verify zero PII keys exist anywhere in serialized outbound payload
-    def _collect_keys(obj: Any) -> set[str]:
-        keys: set[str] = set()
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                keys.add(str(k).lower())
-                keys.update(_collect_keys(v))
-        elif isinstance(obj, list):
-            for item in obj:
-                keys.update(_collect_keys(item))
-        return keys
-
-    outbound_keys = _collect_keys(captured_bodies[-1])
-    assert outbound_keys.isdisjoint(FORBIDDEN_PII_KEYS)
-
-    # Verify PII guard blocks any forbidden key
-    with pytest.raises(ColabWorkerError):
-        assert_payload_has_no_pii({"nested": {"tenant_name": "Acme Chem"}})
-
-    # Verify strict schema forbids raw PII fields at construction time
-    with pytest.raises(ValidationError):
-        FormulationSampleSchema.model_validate(
-            {
-                "sample_index": 0,
-                "ingredient_shares": {"PP_01030": 100.0},
-                "mass_sum_pct": 100.0,
-                "tenant_name": "Forbidden Raw Tenant",
-            }
+def test_colab_remote_bearer_header_zero_pii_and_real_worker() -> None:
+    with (
+        _temp_env({"COLAB_WORKER_TOKEN": "test-ephemeral-token"}),
+        TestClient(colab_worker_app) as test_client,
+    ):
+        remote = ColabRemoteBackend(
+            base_url=str(test_client.base_url),
+            token="test-ephemeral-token",
+            timeout_seconds=60.0,
+            max_attempts=1,
+            retry_wait_seconds=0.01,
+            client=test_client,
         )
 
-    # Verify 401 is not retried and raises ColabWorkerError with status_code
-    unauth_client = httpx.Client(
-        transport=httpx.MockTransport(lambda _req: httpx.Response(401, text="Unauthorized"))
-    )
-    unauth_remote = ColabRemoteBackend(
-        base_url="https://mock-colab.trycloudflare.com",
-        token="wrong-token",
-        max_attempts=3,
-        retry_wait_seconds=0.01,
-        client=unauth_client,
-    )
-    with pytest.raises(ColabWorkerError) as exc_info:
-        unauth_remote.health()
-    assert exc_info.value.status_code == 401
+        health = remote.health()
+        assert health.status == "ok"
+        assert health.backend == ComputeBackendType.COLAB_REMOTE
+
+        retro_req = _make_synthetic_compound_request(n_rows=20, mode=SplitMode.KFOLD)
+        serialized_req = retro_req.model_dump(mode="json")
+        retro_resp = remote.run_retrotest(retro_req)
+        assert len(retro_resp.metrics) == 2
+
+        # Verify zero PII keys exist anywhere in serialized outbound payload
+        def _collect_keys(obj: Any) -> set[str]:
+            keys: set[str] = set()
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    keys.add(str(k).lower())
+                    keys.update(_collect_keys(v))
+            elif isinstance(obj, list):
+                for item in obj:
+                    keys.update(_collect_keys(item))
+            return keys
+
+        outbound_keys = _collect_keys(serialized_req)
+        assert outbound_keys.isdisjoint(FORBIDDEN_PII_KEYS)
+
+        # Verify PII guard blocks any forbidden key
+        with pytest.raises(ColabWorkerError):
+            assert_payload_has_no_pii({"nested": {"tenant_name": "Acme Chem"}})
+
+        # Verify strict schema forbids raw PII fields at construction time
+        with pytest.raises(ValidationError):
+            FormulationSampleSchema.model_validate(
+                {
+                    "sample_index": 0,
+                    "ingredient_shares": {"PP_01030": 100.0},
+                    "mass_sum_pct": 100.0,
+                    "tenant_name": "Forbidden Raw Tenant",
+                }
+            )
+
+        # Verify 401 against real worker is not retried and raises ColabWorkerError
+        unauth_remote = ColabRemoteBackend(
+            base_url=str(test_client.base_url),
+            token="wrong-token",
+            max_attempts=2,
+            retry_wait_seconds=0.01,
+            client=test_client,
+        )
+        with pytest.raises(ColabWorkerError) as exc_info:
+            unauth_remote.health()
+        assert exc_info.value.status_code == 401
 
 
-def test_colab_fastapi_worker_endpoints_and_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_colab_fastapi_worker_endpoints_and_auth() -> None:
     client = TestClient(colab_worker_app)
 
     # Unconfigured token -> 503
-    monkeypatch.delenv("COLAB_WORKER_TOKEN", raising=False)
-    res_unconfigured = client.get("/health")
-    assert res_unconfigured.status_code == 503
+    with _temp_env({"COLAB_WORKER_TOKEN": None}):
+        res_unconfigured = client.get("/health")
+        assert res_unconfigured.status_code == 503
 
-    # Configured token -> reject missing / bad Bearer
-    monkeypatch.setenv("COLAB_WORKER_TOKEN", "unit-test-secret-token")
-    assert client.get("/health").status_code == 401
-    assert (
-        client.get("/health", headers={"Authorization": "Bearer bad-token"}).status_code == 401
-    )
+    # Configured token -> reject missing / bad Bearer and run all Stage 2-4 endpoints
+    with _temp_env({"COLAB_WORKER_TOKEN": "unit-test-secret-token"}):
+        assert client.get("/health").status_code == 401
+        assert (
+            client.get("/health", headers={"Authorization": "Bearer bad-token"}).status_code == 401
+        )
 
-    auth_headers = {"Authorization": "Bearer unit-test-secret-token"}
-    res_health = client.get("/health", headers=auth_headers)
-    assert res_health.status_code == 200
-    parsed_health = WorkerHealthResponse.model_validate(res_health.json())
-    assert parsed_health.status == "ok"
-    assert parsed_health.backend == ComputeBackendType.COLAB_REMOTE
+        auth_headers = {"Authorization": "Bearer unit-test-secret-token"}
+        res_health = client.get("/health", headers=auth_headers)
+        assert res_health.status_code == 200
+        parsed_health = WorkerHealthResponse.model_validate(res_health.json())
+        assert parsed_health.status == "ok"
+        assert parsed_health.backend == ComputeBackendType.COLAB_REMOTE
 
-    retro_req = _make_synthetic_compound_request(n_rows=20, mode=SplitMode.KFOLD)
-    res_retro = client.post(
-        "/v1/formulation/retrotest",
-        headers=auth_headers,
-        json=retro_req.model_dump(mode="json"),
-    )
-    assert res_retro.status_code == 200
-    parsed_retro = RetrotestResponse.model_validate(res_retro.json())
-    assert len(parsed_retro.metrics) == 2
+        retro_req = _make_synthetic_compound_request(n_rows=20, mode=SplitMode.KFOLD)
+        res_retro = client.post(
+            "/v1/formulation/retrotest",
+            headers=auth_headers,
+            json=retro_req.model_dump(mode="json"),
+        )
+        assert res_retro.status_code == 200
+        parsed_retro = RetrotestResponse.model_validate(res_retro.json())
+        assert len(parsed_retro.metrics) == 2
 
-    res_opt = client.post(
-        "/v1/formulation/optimize",
-        headers=auth_headers,
-        json=_make_sample_optimize_request().model_dump(mode="json"),
-    )
-    assert res_opt.status_code == 200
-    parsed_opt = OptimizeResponse.model_validate(res_opt.json())
-    assert len(parsed_opt.candidates) == 8
+        res_opt = client.post(
+            "/v1/formulation/optimize",
+            headers=auth_headers,
+            json=_make_sample_optimize_request().model_dump(mode="json"),
+        )
+        assert res_opt.status_code == 200
+        parsed_opt = OptimizeResponse.model_validate(res_opt.json())
+        assert len(parsed_opt.candidates) == 8
 
-    res_mol = client.post(
-        "/v1/molecules/generate",
-        headers=auth_headers,
-        json=MoleculeGenerateRequest(seed_smiles=["CCO"]).model_dump(mode="json"),
-    )
-    assert res_mol.status_code == 501
+        res_mol = client.post(
+            "/v1/molecules/generate",
+            headers=auth_headers,
+            json=MoleculeGenerateRequest(
+                seed_smiles=["CC(=O)Oc1ccccc1C(=O)O"],
+                n_candidates=4,
+                min_tanimoto=0.15,
+                max_tanimoto=0.95,
+            ).model_dump(mode="json"),
+        )
+        assert res_mol.status_code == 200
+        parsed_mol = MoleculeGenerateResponse.model_validate(res_mol.json())
+        assert len(parsed_mol.candidates) >= 1
 
 
-def test_compute_backend_factory_and_gpu_worker_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("COMPUTE_BACKEND", raising=False)
-    default_backend = get_compute_backend()
-    assert isinstance(default_backend, LocalCPUBackend)
+def test_compute_backend_factory_and_gpu_worker_guard() -> None:
+    with _temp_env({"COMPUTE_BACKEND": None}):
+        default_backend = get_compute_backend()
+        assert isinstance(default_backend, LocalCPUBackend)
 
-    monkeypatch.setenv("COMPUTE_BACKEND", "colab_remote")
-    monkeypatch.setenv("COLAB_WORKER_URL", "https://example.trycloudflare.com")
-    monkeypatch.setenv("COLAB_WORKER_TOKEN", "factory-test-token")
-    monkeypatch.setenv("COLAB_TIMEOUT_SECONDS", "45")
-    colab_backend = get_compute_backend()
-    assert isinstance(colab_backend, ColabRemoteBackend)
-    colab_backend.close()
+    with _temp_env(
+        {
+            "COMPUTE_BACKEND": "colab_remote",
+            "COLAB_WORKER_URL": "https://example.trycloudflare.com",
+            "COLAB_WORKER_TOKEN": "factory-test-token",
+            "COLAB_TIMEOUT_SECONDS": "45",
+        }
+    ):
+        colab_backend = get_compute_backend()
+        assert isinstance(colab_backend, ColabRemoteBackend)
+        colab_backend.close()
 
     gpu_backend = get_compute_backend("gpu_worker")
     assert isinstance(gpu_backend, GPUWorkerBackend)

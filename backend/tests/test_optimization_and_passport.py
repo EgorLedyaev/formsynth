@@ -13,7 +13,7 @@ from httpx import AsyncClient
 from ml_core.schemas.passport import PASSPORT_XLSX_SHEETS
 
 from alembic import command
-from tests.conftest import SeededTestEnv, login_headers
+from tests.conftest import SeededTestEnv, login_headers, temporary_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -426,21 +426,23 @@ async def test_e2e_stage3_optimization_passport_and_active_learning_loop(
 
 
 def test_alembic_0003_optimization_and_active_learning_offline_rls_sql(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify Alembic offline PostgreSQL 16 SQL for 0003 enforces RLS, formsynth_app, and FK."""
-    monkeypatch.setenv(
-        "MIGRATION_DATABASE_URL",
-        "postgresql+asyncpg://formsynth_migrator:pass@localhost:5432/formsynth",
-    )
-    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
-    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
-    command.upgrade(
-        cfg,
-        "0002_retrotest_runs:0003_optimization_and_active_learning",
-        sql=True,
-    )
+    with temporary_env(
+        {
+            "MIGRATION_DATABASE_URL": (
+                "postgresql+asyncpg://formsynth_migrator:pass@localhost:5432/formsynth"
+            )
+        }
+    ):
+        cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+        command.upgrade(
+            cfg,
+            "0002_retrotest_runs:0003_optimization_and_active_learning",
+            sql=True,
+        )
     emitted_sql = capsys.readouterr().out
 
     assert "CREATE TABLE optimization_runs" in emitted_sql

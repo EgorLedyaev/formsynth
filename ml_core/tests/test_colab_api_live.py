@@ -26,7 +26,10 @@ _SKIP_REASON = (
 
 
 def test_colab_api_live_runtime_lifecycle() -> None:
-    token = load_stored_token()
+    try:
+        token = load_stored_token()
+    except PermissionError:
+        pytest.skip("Colab OAuth token path is inaccessible in the current environment")
     if token is None:
         pytest.skip(_SKIP_REASON)
     if token.is_expired() and not token.refresh_token:

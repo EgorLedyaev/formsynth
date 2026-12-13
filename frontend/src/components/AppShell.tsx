@@ -13,7 +13,8 @@ export type AppRoute =
   | "etl"
   | "materials"
   | "retrotest"
-  | "optimization";
+  | "optimization"
+  | "molecules";
 
 interface AppShellProps {
   user: UserOut;
@@ -35,6 +36,7 @@ const ROUTE_TITLES: Record<AppRoute, string> = {
   materials: "Справочник сырья, ограничения и допуски ГОСТ/ТУ",
   retrotest: "Слепой ретро-тест и валидация доверия",
   optimization: "Байесовская оптимизация и Паспорт кандидатов",
+  molecules: "Молекулярный дизайн и ретросинтез (Ядро 2)",
 };
 
 const ROLE_LABELS: Record<UserOut["role"], string> = {
@@ -182,6 +184,15 @@ export function AppShell({
             disabled={activeProject === null}
           >
             <span>Оптимизация и Паспорт</span>
+          </button>
+
+          <button
+            type="button"
+            className={`rail-nav-btn ${route === "molecules" ? "is-active" : ""}`}
+            onClick={() => onNavigate("molecules")}
+            disabled={activeProject === null}
+          >
+            <span>Молекулы (Ядро 2)</span>
           </button>
         </nav>
 

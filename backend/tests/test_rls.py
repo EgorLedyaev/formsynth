@@ -20,6 +20,8 @@ from app.db.models import (
     EtlUpload,
     ExperimentBatch,
     Ingredient,
+    MolecularCandidate,
+    MolecularRun,
     OptimizationCandidate,
     OptimizationRun,
     Project,
@@ -30,6 +32,7 @@ from app.db.models import (
 from app.db.rls import set_tenant_context
 from app.db.session import create_engine_and_sessionmaker, dispose_db, init_db
 from app.main import create_app
+from tests.conftest import temporary_env
 
 
 def _run_alembic_upgrade(migration_db_url: str) -> None:
@@ -49,7 +52,6 @@ def _run_alembic_upgrade(migration_db_url: str) -> None:
 
 @pytest.mark.asyncio
 async def test_postgresql16_rls_physical_tenant_isolation(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """Verify PG16 RLS physically returns 0 Tenant B rows when querying as Tenant A or unset."""
@@ -97,6 +99,10 @@ async def test_postgresql16_rls_physical_tenant_isolation(
     opt_run_b_id = uuid4()
     cand_a_id = uuid4()
     cand_b_id = uuid4()
+    mol_run_a_id = uuid4()
+    mol_run_b_id = uuid4()
+    mol_cand_a_id = uuid4()
+    mol_cand_b_id = uuid4()
 
     password = f"RlsTest-{secrets.token_hex(6)}!"
     pw_hash = hash_password(password)
@@ -109,7 +115,22 @@ async def test_postgresql16_rls_physical_tenant_isolation(
     seed_engine, seed_session_factory = create_engine_and_sessionmaker(seed_url)
 
     try:
-        for tid, slug, name, email, pid, iid, uid, bid, rid, orid, cid, code in (
+        for (
+            tid,
+            slug,
+            name,
+            email,
+            pid,
+            iid,
+            uid,
+            bid,
+            rid,
+            orid,
+            cid,
+            mrid,
+            mcid,
+            code,
+        ) in (
             (
                 tenant_a_id,
                 slug_a,
@@ -122,6 +143,8 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                 run_a_id,
                 opt_run_a_id,
                 cand_a_id,
+                mol_run_a_id,
+                mol_cand_a_id,
                 "A-001",
             ),
             (
@@ -136,6 +159,8 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                 run_b_id,
                 opt_run_b_id,
                 cand_b_id,
+                mol_run_b_id,
+                mol_cand_b_id,
                 "B-001",
             ),
         ):
@@ -248,6 +273,51 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                         ood_distance=0.5,
                     )
                 )
+                s.add(
+                    MolecularRun(
+                        id=mrid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        created_by=user.id,
+                        seed_smiles_json=["CC(C)Cc1ccc(C(C)C(=O)O)cc1"],
+                        excluded_smiles_json=[],
+                        n_candidates=5,
+                        apply_pains_filter=True,
+                        apply_brenk_filter=False,
+                        min_tanimoto=0.20,
+                        max_tanimoto=0.90,
+                        novelty_tanimoto_threshold=0.85,
+                        max_sa_score=6.0,
+                        alpha=0.10,
+                        target_constraints_json={},
+                        compute_backend="local_cpu",
+                        status="SUCCEEDED",
+                    )
+                )
+                await s.flush()
+                s.add(
+                    MolecularCandidate(
+                        id=mcid,
+                        tenant_id=tid,
+                        project_id=pid,
+                        run_id=mrid,
+                        rank=1,
+                        candidate_code=f"MOL-{code}",
+                        canonical_smiles="CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+                        inchikey="HEFNNWSXXWATRW-UHFFFAOYSA-N",
+                        svg_markup="<svg></svg>",
+                        descriptors_json=None,
+                        predicted_properties_json={},
+                        pains_alerts_json=[],
+                        brenk_alerts_json=[],
+                        novelty_passed=True,
+                        is_solved=True,
+                        synthesis_steps=1,
+                        precursors_json=["CCO"],
+                        route_tree_json=None,
+                        composite_score=0.85,
+                    )
+                )
                 await s.commit()
 
         # 3. Unset app.current_tenant_id MUST physically return 0 rows on every business table
@@ -260,6 +330,8 @@ async def test_postgresql16_rls_physical_tenant_isolation(
                 RetrotestRun,
                 OptimizationRun,
                 OptimizationCandidate,
+                MolecularRun,
+                MolecularCandidate,
             ):
                 rows = list((await unset_sess.execute(select(model_cls))).scalars())
                 assert len(rows) == 0, f"Unset tenant context leaked rows from {model_cls.__name__}"
@@ -276,6 +348,10 @@ async def test_postgresql16_rls_physical_tenant_isolation(
             cand_ids = {
                 c.id for c in (await sess_a.execute(select(OptimizationCandidate))).scalars()
             }
+            mol_run_ids = {m.id for m in (await sess_a.execute(select(MolecularRun))).scalars()}
+            mol_cand_ids = {
+                mc.id for mc in (await sess_a.execute(select(MolecularCandidate))).scalars()
+            }
 
             assert proj_a_id in proj_ids and proj_b_id not in proj_ids
             assert ing_a_id in ing_ids and ing_b_id not in ing_ids
@@ -284,51 +360,66 @@ async def test_postgresql16_rls_physical_tenant_isolation(
             assert run_a_id in run_ids and run_b_id not in run_ids
             assert opt_run_a_id in opt_run_ids and opt_run_b_id not in opt_run_ids
             assert cand_a_id in cand_ids and cand_b_id not in cand_ids
+            assert mol_run_a_id in mol_run_ids and mol_run_b_id not in mol_run_ids
+            assert mol_cand_a_id in mol_cand_ids and mol_cand_b_id not in mol_cand_ids
 
         # 5. FastAPI HTTP requests with Tenant A JWT via PG16 auth_lookup_user()
-        monkeypatch.setenv("DATABASE_URL", test_db_url)
-        monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "uploads"))
-        monkeypatch.setenv("JWT_SECRET_KEY", secrets.token_urlsafe(48))
-        monkeypatch.setenv("CELERY_TASK_ALWAYS_EAGER", "true")
-        get_settings.cache_clear()
-        await dispose_db()
-        init_db(test_db_url)
+        with temporary_env(
+            {
+                "DATABASE_URL": test_db_url,
+                "STORAGE_DIR": str(tmp_path / "uploads"),
+                "JWT_SECRET_KEY": secrets.token_urlsafe(48),
+                "CELERY_TASK_ALWAYS_EAGER": "true",
+            }
+        ):
+            get_settings.cache_clear()
+            await dispose_db()
+            init_db(test_db_url)
 
-        app = create_app()
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            login_resp = await client.post(
-                "/api/v1/auth/login",
-                json={"email": email_a, "password": password, "tenant_slug": slug_a},
-            )
-            assert login_resp.status_code == 200, login_resp.text
-            headers_a = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
+            app = create_app()
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                login_resp = await client.post(
+                    "/api/v1/auth/login",
+                    json={"email": email_a, "password": password, "tenant_slug": slug_a},
+                )
+                assert login_resp.status_code == 200, login_resp.text
+                headers_a = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
 
-            proj_list_resp = await client.get("/api/v1/projects", headers=headers_a)
-            assert proj_list_resp.status_code == 200
-            returned_ids = {item["id"] for item in proj_list_resp.json()}
-            assert str(proj_a_id) in returned_ids
-            assert str(proj_b_id) not in returned_ids
+                proj_list_resp = await client.get("/api/v1/projects", headers=headers_a)
+                assert proj_list_resp.status_code == 200
+                returned_ids = {item["id"] for item in proj_list_resp.json()}
+                assert str(proj_a_id) in returned_ids
+                assert str(proj_b_id) not in returned_ids
 
-            cross_resp = await client.get(f"/api/v1/projects/{proj_b_id}", headers=headers_a)
-            assert cross_resp.status_code == 404
+                cross_resp = await client.get(f"/api/v1/projects/{proj_b_id}", headers=headers_a)
+                assert cross_resp.status_code == 404
 
-            cross_batches = await client.get(
-                f"/api/v1/projects/{proj_b_id}/batches",
-                headers=headers_a,
-            )
-            assert cross_batches.status_code == 404
+                cross_batches = await client.get(
+                    f"/api/v1/projects/{proj_b_id}/batches",
+                    headers=headers_a,
+                )
+                assert cross_batches.status_code == 404
 
-            cross_retro = await client.get(
-                f"/api/v1/projects/{proj_b_id}/retrotest/{run_b_id}",
-                headers=headers_a,
-            )
-            assert cross_retro.status_code == 404
+                cross_retro = await client.get(
+                    f"/api/v1/projects/{proj_b_id}/retrotest/{run_b_id}",
+                    headers=headers_a,
+                )
+                assert cross_retro.status_code == 404
 
-            cross_opt = await client.get(
-                f"/api/v1/projects/{proj_b_id}/optimizations/{opt_run_b_id}",
-                headers=headers_a,
-            )
-            assert cross_opt.status_code == 404
+                cross_opt = await client.get(
+                    f"/api/v1/projects/{proj_b_id}/optimizations/{opt_run_b_id}",
+                    headers=headers_a,
+                )
+                assert cross_opt.status_code == 404
+
+                cross_mol = await client.get(
+                    f"/api/v1/projects/{proj_b_id}/molecules/design/{mol_run_b_id}",
+                    headers=headers_a,
+                )
+                assert cross_mol.status_code == 404
     finally:
         # Clean up seeded test tenants
         for tid in (tenant_a_id, tenant_b_id):

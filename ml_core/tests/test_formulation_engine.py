@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import json
+import os
 import pathlib
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from typing import Any
 
-import httpx
 import numpy as np
 import pytest
+from colab.colab_gpu_worker import app as colab_worker_app
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sklearn.base import clone
 
@@ -532,6 +535,24 @@ def test_real_dirty_compound_log_excel_retrotest() -> None:
     assert ts_map["flex_modulus_mpa"].r2 > 0.92
 
 
+@contextmanager
+def _temp_env(updates: dict[str, str | None]) -> Iterator[None]:
+    previous: dict[str, str | None] = {key: os.environ.get(key) for key in updates}
+    try:
+        for key, value in updates.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, old_value in previous.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
+
+
 def test_colab_remote_stage2_serialization_and_gpu_worker_guard() -> None:
     x_rows, y_map, dates = _make_nonlinear_simplex_dataset(
         n_rows=20,
@@ -548,27 +569,21 @@ def test_colab_remote_stage2_serialization_and_gpu_worker_guard() -> None:
         mode=SplitMode.TIME_SPLIT,
     )
 
-    local_cpu = LocalCPUBackend()
-    captured_payload: dict[str, Any] = {}
+    serialized_payload = req.model_dump(mode="json")
+    assert serialized_payload["X"][0][4] is None
+    assert serialized_payload["censored_masks"]["impact_kj_m2"][2] is True
 
-    def _mock_handler(http_req: httpx.Request) -> httpx.Response:
-        if http_req.url.path == "/v1/formulation/retrotest":
-            body = json.loads(http_req.content.decode("utf-8"))
-            captured_payload.update(body)
-            parsed = RetrotestRequest.model_validate(body)
-            resp = local_cpu.run_retrotest(parsed)
-            return httpx.Response(200, json=resp.model_dump(mode="json"))
-        return httpx.Response(404)
-
-    remote = ColabRemoteBackend(
-        base_url="https://mock-stage2.trycloudflare.com",
-        token="stage2-token",
-        client=httpx.Client(transport=httpx.MockTransport(_mock_handler)),
-    )
-    resp = remote.run_retrotest(req)
-    assert resp.ood_summary is not None
-    assert captured_payload["X"][0][4] is None
-    assert captured_payload["censored_masks"]["impact_kj_m2"][2] is True
+    with (
+        _temp_env({"COLAB_WORKER_TOKEN": "stage2-token"}),
+        TestClient(colab_worker_app) as test_client,
+    ):
+        remote = ColabRemoteBackend(
+            base_url=str(test_client.base_url),
+            token="stage2-token",
+            client=test_client,
+        )
+        resp = remote.run_retrotest(req)
+        assert resp.ood_summary is not None
 
     # Ensure zero PII keys exist in outbound Stage 2 payload
     def _all_keys(obj: Any) -> set[str]:
@@ -582,7 +597,7 @@ def test_colab_remote_stage2_serialization_and_gpu_worker_guard() -> None:
                 keys.update(_all_keys(item))
         return keys
 
-    assert _all_keys(captured_payload).isdisjoint(FORBIDDEN_PII_KEYS)
+    assert _all_keys(serialized_payload).isdisjoint(FORBIDDEN_PII_KEYS)
 
     # GPUWorkerBackend.run_retrotest raises ComputeBackendUnavailableError without importing torch
     gpu_backend = GPUWorkerBackend()

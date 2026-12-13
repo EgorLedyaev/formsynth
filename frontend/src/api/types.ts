@@ -1,5 +1,7 @@
 export type ComputeBackendMode = "local_cpu" | "colab_remote" | "gpu_worker";
 
+export type ComputeBackendType = ComputeBackendMode;
+
 export type UserRole = "admin" | "technologist" | "viewer";
 
 export type TargetDirection = "maximize" | "minimize" | "target_range";
@@ -586,3 +588,129 @@ export const INDUSTRIAL_VERTICALS: readonly VerticalOption[] = [
     subtitle: "Эксципиенты, буферные системы, готовые лекарственные формы",
   },
 ] as const;
+
+// --- Stage 4: Molecular Design Engine (Core 2) ---
+
+export interface ConformalInterval {
+  y_hat: number;
+  y_low: number;
+  y_high: number;
+  alpha: number;
+}
+
+export interface MoleculeDescriptors {
+  mw: number;
+  logp: number;
+  tpsa: number;
+  hbd: number;
+  hba: number;
+  rotatable_bonds: number;
+  qed: number;
+  sa_score: number;
+}
+
+export interface RetrosynthesisNode {
+  smiles: string;
+  inchikey: string;
+  in_stock: boolean;
+  building_block_name: string | null;
+  reaction_name: string | null;
+  depth: number;
+  children: RetrosynthesisNode[];
+}
+
+export interface MoleculeValidateRequest {
+  smiles: string;
+  reference_smiles?: string | null;
+  excluded_smiles?: string[];
+  predict_properties?: boolean;
+  alpha?: number;
+}
+
+export interface MoleculeValidateResponse {
+  valid: boolean;
+  error_message: string | null;
+  raw_smiles: string;
+  canonical_smiles: string | null;
+  inchikey: string | null;
+  svg_markup: string | null;
+  descriptors: MoleculeDescriptors | null;
+  pains_alerts: string[];
+  brenk_alerts: string[];
+  tanimoto_to_reference: number | null;
+  max_tanimoto_excluded: number | null;
+  predicted_properties: Record<string, ConformalInterval>;
+}
+
+export interface MolecularDesignRunCreateRequest {
+  seed_smiles: string[];
+  n_candidates: number;
+  target_constraints: Record<string, [number | null, number | null]>;
+  excluded_smiles: string[];
+  apply_pains_filter: boolean;
+  apply_brenk_filter: boolean;
+  min_tanimoto: number;
+  max_tanimoto: number;
+  novelty_tanimoto_threshold: number;
+  max_sa_score: number;
+  alpha: number;
+}
+
+export interface MolecularDesignRunSummaryOut {
+  id: string;
+  project_id: string;
+  job_id: string | null;
+  status: JobStatus;
+  compute_backend: ComputeBackendType;
+  model_version: string | null;
+  seed_smiles: string[];
+  n_candidates: number;
+  candidate_count: number;
+  solved_count: number;
+  apply_pains_filter: boolean;
+  apply_brenk_filter: boolean;
+  min_tanimoto: number;
+  max_tanimoto: number;
+  novelty_tanimoto_threshold: number;
+  max_sa_score: number;
+  esol_cv_r2: number | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MolecularCandidateOut {
+  id: string;
+  run_id: string;
+  rank: number;
+  candidate_code: string;
+  canonical_smiles: string;
+  inchikey: string;
+  svg_markup: string;
+  descriptors: MoleculeDescriptors | null;
+  predicted_properties: Record<string, ConformalInterval>;
+  pains_alerts: string[];
+  brenk_alerts: string[];
+  tanimoto_to_seed: number | null;
+  max_tanimoto_excluded: number | null;
+  novelty_passed: boolean;
+  is_solved: boolean;
+  synthesis_steps: number | null;
+  precursors: string[];
+  route_tree: RetrosynthesisNode | null;
+  composite_score: number;
+  created_at: string;
+}
+
+export interface MolecularDesignRunDetailOut extends MolecularDesignRunSummaryOut {
+  excluded_smiles: string[];
+  target_constraints: Record<string, [number | null, number | null]>;
+  warnings: string[];
+  candidates: MolecularCandidateOut[];
+}
+
+export interface MolecularDesignStartResponse {
+  run: MolecularDesignRunSummaryOut;
+  job_id: string;
+  status: JobStatus;
+}

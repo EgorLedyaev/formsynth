@@ -21,6 +21,12 @@ import type {
   IngredientUpdate,
   LoginRequest,
   LoginResponse,
+  MolecularDesignRunCreateRequest,
+  MolecularDesignRunDetailOut,
+  MolecularDesignRunSummaryOut,
+  MolecularDesignStartResponse,
+  MoleculeValidateRequest,
+  MoleculeValidateResponse,
   OptimizationRunAcceptedOut,
   OptimizationRunCreate,
   OptimizationRunDetailOut,
@@ -629,6 +635,51 @@ export const apiClient = {
         method: "POST",
         formData,
       },
+    );
+  },
+
+  validateMolecule(payload: MoleculeValidateRequest): Promise<MoleculeValidateResponse> {
+    return request<MoleculeValidateResponse>("/api/v1/molecules/validate", {
+      method: "POST",
+      body: payload,
+    });
+  },
+
+  startMolecularDesign(
+    projectId: string,
+    payload: MolecularDesignRunCreateRequest,
+  ): Promise<MolecularDesignStartResponse> {
+    return request<MolecularDesignStartResponse>(
+      `/api/v1/projects/${projectId}/molecules/design`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  listMolecularDesignRuns(projectId: string): Promise<MolecularDesignRunSummaryOut[]> {
+    return request<MolecularDesignRunSummaryOut[]>(
+      `/api/v1/projects/${projectId}/molecules/design`,
+    );
+  },
+
+  getMolecularDesignRun(
+    projectId: string,
+    runId: string,
+  ): Promise<MolecularDesignRunDetailOut> {
+    return request<MolecularDesignRunDetailOut>(
+      `/api/v1/projects/${projectId}/molecules/design/${runId}`,
+    );
+  },
+
+  downloadMolecularExport(
+    projectId: string,
+    runId: string,
+    format: "pdf" | "xlsx",
+  ): Promise<Blob> {
+    return requestBlob(
+      `/api/v1/projects/${projectId}/molecules/design/${runId}/export?format=${format}`,
     );
   },
 };

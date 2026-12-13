@@ -15,19 +15,23 @@ from __future__ import annotations
 import importlib.util
 import os
 import secrets
+from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from ml_core.compute.local_cpu import LocalCPUBackend
 from ml_core.contracts.errors import (
     ComputeBackendError,
     ComputeBackendUnavailableError,
-    UnsupportedBackendOperationError,
 )
 from ml_core.formulation.optimizer import run_multi_objective_optimization
 from ml_core.formulation.retrotest import run_blind_retrotest
+from ml_core.molecules.generator import (
+    DEFAULT_CPU_MOLECULE_MODEL_VERSION,
+    DEFAULT_GPU_MOLECULE_MODEL_VERSION,
+    generate_molecular_candidates,
+)
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
     OptimizeRequest,
@@ -44,7 +48,6 @@ COLAB_OPT_BOTORCH_CATBOOST_MODEL_VERSION = "colab-botorch-qnehvi-catboost-mapie-
 COLAB_OPT_CPU_MODEL_VERSION = "colab-cpu-pareto-catboost-mapie-v1"
 
 _bearer_scheme = HTTPBearer(auto_error=False)
-_cpu_fallback = LocalCPUBackend()
 
 
 def verify_bearer_token(
@@ -128,13 +131,54 @@ def _resolve_optimize_runtime() -> tuple[bool, bool, str, str]:
     return False, has_cuda and has_tabpfn, device, COLAB_OPT_CPU_MODEL_VERSION
 
 
+def _detect_molecular_packages() -> dict[str, bool]:
+    """Detect installed Stage 4 molecular packages lazily without importing them."""
+    return {
+        "rdkit": importlib.util.find_spec("rdkit") is not None,
+        "chemprop": importlib.util.find_spec("chemprop") is not None,
+        "reinvent": importlib.util.find_spec("reinvent") is not None,
+        "aizynthfinder": importlib.util.find_spec("aizynthfinder") is not None,
+    }
+
+
+def _optional_env_path(env_var: str) -> Path | None:
+    """Resolve an optional local checkpoint/config file path from an environment variable."""
+    raw = os.getenv(env_var, "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    return candidate if candidate.is_file() else None
+
+
+def _resolve_molecules_runtime() -> tuple[bool, str, str]:
+    """Resolve Stage 4 molecular design runtime lazily without top-level GPU/ML imports.
+
+    Returns ``(has_cuda, device, model_version)``:
+    - Uses ``DEFAULT_GPU_MOLECULE_MODEL_VERSION`` when CUDA and at least one optional GPU
+      molecular package (``chemprop``, ``reinvent``, or ``aizynthfinder``) are installed.
+    - Uses ``DEFAULT_CPU_MOLECULE_MODEL_VERSION`` otherwise, while passing
+      ``use_gpu_models=has_cuda`` into ``generate_molecular_candidates`` so both GPU
+      (Colab T4/L4) and CPU (local TestClient) run the real RDKit + ESOL + retrosynthesis stack.
+    """
+    device, _, _ = _detect_runtime_device()
+    has_cuda = device == "cuda"
+    mol_packages = _detect_molecular_packages()
+    has_gpu_mol_pkg = (
+        mol_packages["chemprop"] or mol_packages["reinvent"] or mol_packages["aizynthfinder"]
+    )
+    if has_cuda and has_gpu_mol_pkg:
+        return True, "cuda", DEFAULT_GPU_MOLECULE_MODEL_VERSION
+    return has_cuda, device, DEFAULT_CPU_MOLECULE_MODEL_VERSION
+
+
 app = FastAPI(
     title="FormSynth Colab GPU Worker",
-    version="0.3.0",
+    version="0.4.0",
     description=(
-        "Thin authenticated GPU compute worker for FormSynth Stage 2–3 Formulation Engine "
-        "(TabPFN v2 + CatBoost + MAPIE v1 + LedoitWolfKnnOODDetector + "
-        "BoTorch qNEHVI Pareto Simplex Optimizer)."
+        "Thin authenticated GPU compute worker for FormSynth Stage 2–4 Formulation & Molecular "
+        "Design Engine (TabPFN v2 + CatBoost + MAPIE v1 + LedoitWolfKnnOODDetector + "
+        "BoTorch qNEHVI Pareto Simplex Optimizer + RDKit / Chemprop v2 / REINVENT 4 / "
+        "AiZynthFinder Molecular Design Engine)."
     ),
 )
 
@@ -144,9 +188,13 @@ app = FastAPI(
     response_model=WorkerHealthResponse,
     dependencies=[Depends(verify_bearer_token)],
 )
-def health() -> WorkerHealthResponse:
-    """Report worker readiness and attached GPU/CPU device metadata."""
+def health(response: Response) -> WorkerHealthResponse:
+    """Report worker readiness, attached GPU/CPU device, and molecular engine availability."""
     device, gpu_name, vram_gb = _detect_runtime_device()
+    mol_packages = _detect_molecular_packages()
+    response.headers["X-FormSynth-Molecular-Engines"] = ",".join(
+        f"{name}={'1' if installed else '0'}" for name, installed in mol_packages.items()
+    )
     return WorkerHealthResponse(
         status="ok",
         backend=ComputeBackendType.COLAB_REMOTE,
@@ -219,11 +267,24 @@ def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
 )
 def run_molecules_generate(request: MoleculeGenerateRequest) -> MoleculeGenerateResponse:
     """Execute molecular analog / de novo generation with retrosynthesis checks (Stage 4)."""
+    has_cuda, _device, model_version = _resolve_molecules_runtime()
     try:
-        return _cpu_fallback.run_molecules_generate(request)
-    except UnsupportedBackendOperationError as exc:
+        return generate_molecular_candidates(
+            request,
+            use_gpu_models=has_cuda,
+            model_version=model_version,
+            reinvent_prior_path=_optional_env_path("FORMSYNTH_REINVENT_PRIOR_PATH"),
+            chemprop_checkpoint_path=_optional_env_path("FORMSYNTH_CHEMPROP_CHECKPOINT_PATH"),
+            aizynth_config_path=_optional_env_path("FORMSYNTH_AIZYNTH_CONFIG_PATH"),
+        )
+    except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except ComputeBackendUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
     except ComputeBackendError as exc:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from ml_core.contracts.compute_backend import ComputeBackend
-from ml_core.contracts.errors import UnsupportedBackendOperationError
 from ml_core.formulation.optimizer import (
     DEFAULT_CPU_OPT_MODEL_VERSION,
     run_multi_objective_optimization,
 )
 from ml_core.formulation.retrotest import DEFAULT_CPU_MODEL_VERSION, run_blind_retrotest
+from ml_core.molecules.generator import (
+    DEFAULT_CPU_MOLECULE_MODEL_VERSION,
+    generate_molecular_candidates,
+)
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
     OptimizeRequest,
@@ -59,10 +62,8 @@ class LocalCPUBackend(ComputeBackend):
         self,
         request: MoleculeGenerateRequest,
     ) -> MoleculeGenerateResponse:
-        raise UnsupportedBackendOperationError(
-            "Molecular design generation (REINVENT 4 + Chemprop v2 + AiZynthFinder) "
-            "is scheduled for Stage 4 and is not yet implemented in LocalCPUBackend.",
-            operation="run_molecules_generate",
-            backend=self.backend_type.value,
-            planned_stage="Stage 4",
+        return generate_molecular_candidates(
+            request,
+            use_gpu_models=False,
+            model_version=DEFAULT_CPU_MOLECULE_MODEL_VERSION,
         )

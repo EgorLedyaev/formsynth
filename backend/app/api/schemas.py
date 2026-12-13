@@ -6,6 +6,21 @@ from datetime import date, datetime
 from typing import Any, Literal
 from uuid import UUID
 
+from ml_core.schemas.molecules import (
+    ConformalInterval as ConformalInterval,
+)
+from ml_core.schemas.molecules import (
+    MoleculeDescriptors as MoleculeDescriptors,
+)
+from ml_core.schemas.molecules import (
+    MoleculeValidateRequest as MoleculeValidateRequest,
+)
+from ml_core.schemas.molecules import (
+    MoleculeValidateResponse as MoleculeValidateResponse,
+)
+from ml_core.schemas.molecules import (
+    RetrosynthesisNode as RetrosynthesisNode,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ComputeBackendMode = Literal["local_cpu", "colab_remote", "gpu_worker"]
@@ -639,3 +654,119 @@ class CreateDemoProjectResponse(BaseModel):
     imported_targets: int
     retrotest_run: RetrotestRunAcceptedOut | None = None
     optimization_run: OptimizationRunAcceptedOut | None = None
+
+
+# --- Molecular Design Engine (Stage 4 / Core 2) ---
+
+
+class MolecularDesignRunCreateRequest(BaseModel):
+    seed_smiles: list[str] = Field(min_length=1)
+    n_candidates: int = Field(default=8, ge=1, le=50)
+    target_constraints: dict[str, tuple[float | None, float | None]] = Field(default_factory=dict)
+    excluded_smiles: list[str] = Field(default_factory=list)
+    apply_pains_filter: bool = True
+    apply_brenk_filter: bool = False
+    min_tanimoto: float = Field(default=0.20, ge=0.0, le=1.0)
+    max_tanimoto: float = Field(default=0.90, ge=0.0, le=1.0)
+    novelty_tanimoto_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    max_sa_score: float = Field(default=6.0, ge=1.0, le=10.0)
+    alpha: float = Field(default=0.10, gt=0.0, lt=0.5)
+
+    @field_validator("seed_smiles")
+    @classmethod
+    def _clean_seed_smiles(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("seed_smiles must not contain empty strings.")
+            cleaned.append(stripped)
+        return cleaned
+
+    @field_validator("excluded_smiles")
+    @classmethod
+    def _clean_excluded_smiles(cls, value: list[str]) -> list[str]:
+        return [item.strip() for item in value if item.strip()]
+
+    @field_validator("target_constraints")
+    @classmethod
+    def _validate_target_constraints(
+        cls,
+        value: dict[str, tuple[float | None, float | None]],
+    ) -> dict[str, tuple[float | None, float | None]]:
+        for prop_name, (low, high) in value.items():
+            if not prop_name.strip():
+                raise ValueError("target_constraints property names must not be empty.")
+            if low is not None and high is not None and low > high:
+                raise ValueError(
+                    f"target_constraints['{prop_name}'] lower bound ({low}) "
+                    f"must be <= upper bound ({high})."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_tanimoto_window(self) -> MolecularDesignRunCreateRequest:
+        if self.min_tanimoto > self.max_tanimoto:
+            raise ValueError(
+                f"min_tanimoto ({self.min_tanimoto}) must be <= max_tanimoto ({self.max_tanimoto})."
+            )
+        return self
+
+
+class MolecularDesignRunSummaryOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    job_id: UUID | None
+    status: JobStatus
+    compute_backend: ComputeBackendMode
+    model_version: str | None
+    seed_smiles: list[str]
+    n_candidates: int
+    candidate_count: int
+    solved_count: int
+    apply_pains_filter: bool
+    apply_brenk_filter: bool
+    min_tanimoto: float
+    max_tanimoto: float
+    novelty_tanimoto_threshold: float
+    max_sa_score: float
+    esol_cv_r2: float | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class MolecularCandidateOut(BaseModel):
+    id: UUID
+    run_id: UUID
+    rank: int
+    candidate_code: str
+    canonical_smiles: str
+    inchikey: str
+    svg_markup: str
+    descriptors: MoleculeDescriptors | None
+    predicted_properties: dict[str, ConformalInterval]
+    pains_alerts: list[str]
+    brenk_alerts: list[str]
+    tanimoto_to_seed: float | None
+    max_tanimoto_excluded: float | None
+    novelty_passed: bool
+    is_solved: bool
+    synthesis_steps: int | None
+    precursors: list[str]
+    route_tree: RetrosynthesisNode | None
+    composite_score: float
+    created_at: datetime
+
+
+class MolecularDesignRunDetailOut(MolecularDesignRunSummaryOut):
+    excluded_smiles: list[str]
+    target_constraints: dict[str, tuple[float | None, float | None]]
+    warnings: list[str]
+    candidates: list[MolecularCandidateOut]
+
+
+class MolecularDesignStartResponse(BaseModel):
+    run: MolecularDesignRunSummaryOut
+    job_id: UUID
+    status: JobStatus

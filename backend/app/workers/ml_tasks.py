@@ -11,10 +11,18 @@ from uuid import UUID
 from ml_core.compute.factory import get_compute_backend
 from ml_core.formulation.optimizer import build_pareto_points
 from ml_core.schemas.formulation import OptimizeRequest, RetrotestRequest
+from ml_core.schemas.molecules import MoleculeGenerateRequest
 from sqlalchemy import delete, select
 
 from app.core.config import get_settings
-from app.db.models import BackgroundJob, OptimizationCandidate, OptimizationRun, RetrotestRun
+from app.db.models import (
+    BackgroundJob,
+    MolecularCandidate,
+    MolecularRun,
+    OptimizationCandidate,
+    OptimizationRun,
+    RetrotestRun,
+)
 from app.db.session import create_engine_and_sessionmaker, get_database_url, get_tenant_session
 from app.workers.celery_app import celery_app
 
@@ -377,5 +385,191 @@ def run_optimization_task(
             optimize_payload=optimize_payload,
             primary_property_name=primary_property_name,
             baseline_property_value=baseline_property_value,
+        )
+    )
+
+
+async def _execute_molecular_design(
+    *,
+    tenant_id: UUID,
+    project_id: UUID,
+    job_id: UUID,
+    run_id: UUID,
+    molecule_payload: dict[str, Any],
+) -> dict[str, Any]:
+    settings = get_settings()
+    db_url = settings.database_url.strip() or get_database_url()
+    engine, session_factory = create_engine_and_sessionmaker(db_url)
+    try:
+        async with get_tenant_session(tenant_id, session_factory=session_factory) as session:
+            job = (
+                await session.execute(
+                    select(BackgroundJob).where(
+                        BackgroundJob.id == job_id,
+                        BackgroundJob.tenant_id == tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if job is not None:
+                job.status = "RUNNING"
+                job.progress_pct = 15
+
+            run = (
+                await session.execute(
+                    select(MolecularRun).where(
+                        MolecularRun.id == run_id,
+                        MolecularRun.project_id == project_id,
+                        MolecularRun.tenant_id == tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if run is not None:
+                run.status = "RUNNING"
+                run.error_message = None
+
+        try:
+            # Strict Pydantic validation with extra="forbid" guarantees zero PII leaves boundary
+            request = MoleculeGenerateRequest.model_validate(molecule_payload)
+            backend = get_compute_backend(
+                settings.compute_backend,
+                colab_worker_url=settings.colab_worker_url or None,
+                colab_worker_token=settings.colab_worker_token or None,
+                colab_timeout_seconds=settings.colab_timeout_seconds,
+            )
+            response = backend.run_molecules_generate(request)
+            result_dict: dict[str, Any] = response.model_dump(mode="json")
+
+            async with get_tenant_session(tenant_id, session_factory=session_factory) as session:
+                await session.execute(
+                    delete(MolecularCandidate).where(
+                        MolecularCandidate.run_id == run_id,
+                        MolecularCandidate.tenant_id == tenant_id,
+                    )
+                )
+
+                for cand in response.candidates:
+                    session.add(
+                        MolecularCandidate(
+                            tenant_id=tenant_id,
+                            project_id=project_id,
+                            run_id=run_id,
+                            rank=cand.rank,
+                            candidate_code=cand.candidate_code,
+                            canonical_smiles=cand.canonical_smiles,
+                            inchikey=cand.inchikey,
+                            svg_markup=cand.svg_markup,
+                            descriptors_json=(
+                                cand.descriptors.model_dump(mode="json")
+                                if cand.descriptors is not None
+                                else None
+                            ),
+                            predicted_properties_json={
+                                prop: interval.model_dump(mode="json")
+                                for prop, interval in cand.predicted_intervals.items()
+                            },
+                            pains_alerts_json=list(cand.pains_alerts),
+                            brenk_alerts_json=list(cand.brenk_alerts),
+                            tanimoto_to_seed=cand.tanimoto_similarity,
+                            max_tanimoto_excluded=cand.max_tanimoto_excluded,
+                            novelty_passed=bool(cand.novelty_passed),
+                            is_solved=bool(cand.is_solved),
+                            synthesis_steps=cand.synthesis_steps,
+                            precursors_json=list(cand.precursors),
+                            route_tree_json=(
+                                cand.route_tree.model_dump(mode="json")
+                                if cand.route_tree is not None
+                                else None
+                            ),
+                            composite_score=float(cand.composite_score),
+                        )
+                    )
+
+                run = (
+                    await session.execute(
+                        select(MolecularRun).where(
+                            MolecularRun.id == run_id,
+                            MolecularRun.project_id == project_id,
+                            MolecularRun.tenant_id == tenant_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if run is not None:
+                    run.status = "SUCCEEDED"
+                    run.model_version = response.model_version
+                    run.esol_cv_r2 = response.esol_cv_r2
+                    run.warnings_json = list(response.warnings)
+                    run.error_message = None
+
+                solved_count = sum(1 for c in response.candidates if c.is_solved)
+                job = (
+                    await session.execute(
+                        select(BackgroundJob).where(
+                            BackgroundJob.id == job_id,
+                            BackgroundJob.tenant_id == tenant_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if job is not None:
+                    job.status = "SUCCEEDED"
+                    job.progress_pct = 100
+                    job.result_json = {
+                        "run_id": str(run_id),
+                        "model_version": response.model_version,
+                        "candidate_count": len(response.candidates),
+                        "solved_count": solved_count,
+                        "esol_cv_r2": response.esol_cv_r2,
+                        "warnings": list(response.warnings),
+                    }
+                    job.error_message = None
+
+            return result_dict
+        except Exception as exc:
+            async with get_tenant_session(tenant_id, session_factory=session_factory) as err_sess:
+                job = (
+                    await err_sess.execute(
+                        select(BackgroundJob).where(
+                            BackgroundJob.id == job_id,
+                            BackgroundJob.tenant_id == tenant_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if job is not None:
+                    job.status = "FAILED"
+                    job.error_message = str(exc)
+
+                run = (
+                    await err_sess.execute(
+                        select(MolecularRun).where(
+                            MolecularRun.id == run_id,
+                            MolecularRun.project_id == project_id,
+                            MolecularRun.tenant_id == tenant_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if run is not None:
+                    run.status = "FAILED"
+                    run.error_message = str(exc)
+            raise
+    finally:
+        await engine.dispose()
+
+
+@celery_app.task(name="app.workers.ml_tasks.run_molecular_design_task")
+def run_molecular_design_task(
+    *,
+    tenant_id: str,
+    project_id: str,
+    job_id: str,
+    run_id: str,
+    molecule_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Run de novo / analog molecular design & retrosynthesis through ComputeBackend."""
+    return _run_async_in_clean_loop(
+        _execute_molecular_design(
+            tenant_id=UUID(tenant_id),
+            project_id=UUID(project_id),
+            job_id=UUID(job_id),
+            run_id=UUID(run_id),
+            molecule_payload=molecule_payload,
         )
     )

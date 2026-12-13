@@ -28,6 +28,7 @@ celery_app.conf.update(
     task_default_queue="cpu_etl",
     task_routes={
         "app.workers.etl_tasks.*": {"queue": "cpu_etl"},
+        "app.workers.ml_tasks.run_molecular_design_task": {"queue": "gpu_compute"},
         "app.workers.ml_tasks.*": {"queue": "gpu_compute"},
     },
     timezone="UTC",

@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for FormSynth (20 multi-tenant tables)."""
+"""SQLAlchemy 2.0 ORM models for FormSynth (22 multi-tenant tables)."""
 
 from __future__ import annotations
 
@@ -1109,3 +1109,216 @@ class OptimizationCandidate(Base):
     )
 
     run: Mapped[OptimizationRun] = relationship(back_populates="candidates")
+
+
+class MolecularRun(Base):
+    """Molecular design & retrosynthesis generation run (Stage 4 Core 2)."""
+
+    __tablename__ = "molecular_runs"
+    __table_args__ = (
+        CheckConstraint("n_candidates >= 1 AND n_candidates <= 50", name="n_cand"),
+        CheckConstraint("alpha > 0 AND alpha < 1", name="alpha"),
+        CheckConstraint(
+            "min_tanimoto >= 0 AND max_tanimoto <= 1 AND min_tanimoto <= max_tanimoto",
+            name="tanimoto",
+        ),
+        CheckConstraint(
+            "novelty_tanimoto_threshold >= 0 AND novelty_tanimoto_threshold <= 1",
+            name="novelty",
+        ),
+        CheckConstraint("max_sa_score >= 1 AND max_sa_score <= 10", name="sa"),
+        CheckConstraint(
+            "compute_backend IN ('local_cpu', 'colab_remote', 'gpu_worker')",
+            name="backend",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED')",
+            name="status",
+        ),
+        Index("ix_molecular_runs_tenant_project", "tenant_id", "project_id"),
+        Index("ix_molecular_runs_project_id", "project_id"),
+        Index("ix_molecular_runs_job_id", "job_id"),
+        Index("ix_molecular_runs_created_by", "created_by"),
+        Index("ix_molecular_runs_project_created_at", "project_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE", name="fk_molecular_runs_tenant_id_tenants"),
+        nullable=False,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE", name="fk_molecular_runs_project_id_projects"),
+        nullable=False,
+    )
+    job_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "background_jobs.id",
+            ondelete="SET NULL",
+            name="fk_molecular_runs_job_id_background_jobs",
+        ),
+        nullable=True,
+    )
+    created_by: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL", name="fk_molecular_runs_created_by_users"),
+        nullable=True,
+    )
+    seed_smiles_json: Mapped[list[str]] = mapped_column(JSONBType, nullable=False)
+    excluded_smiles_json: Mapped[list[str]] = mapped_column(JSONBType, nullable=False)
+    n_candidates: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=8,
+        server_default=text("8"),
+    )
+    apply_pains_filter: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    apply_brenk_filter: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    min_tanimoto: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.20,
+        server_default=text("0.20"),
+    )
+    max_tanimoto: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.90,
+        server_default=text("0.90"),
+    )
+    novelty_tanimoto_threshold: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.85,
+        server_default=text("0.85"),
+    )
+    max_sa_score: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=6.0,
+        server_default=text("6.0"),
+    )
+    alpha: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.10,
+        server_default=text("0.10"),
+    )
+    target_constraints_json: Mapped[dict[str, list[float | None]]] = mapped_column(
+        JSONBType, nullable=False
+    )
+    compute_backend: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="PENDING",
+        server_default=text("'PENDING'"),
+    )
+    esol_cv_r2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    warnings_json: Mapped[list[str] | None] = mapped_column(JSONBType, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+    candidates: Mapped[list[MolecularCandidate]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="MolecularCandidate.rank.asc()",
+    )
+
+
+class MolecularCandidate(Base):
+    """Ranked molecular candidate with RDKit descriptors, MAPIE logS, and retrosynthesis."""
+
+    __tablename__ = "molecular_candidates"
+    __table_args__ = (
+        UniqueConstraint("run_id", "rank", name="uq_mol_candidates_run_rank"),
+        UniqueConstraint("run_id", "candidate_code", name="uq_mol_candidates_run_code"),
+        CheckConstraint("rank >= 1", name="rank"),
+        CheckConstraint("synthesis_steps IS NULL OR synthesis_steps >= 0", name="steps"),
+        Index("ix_mol_candidates_tenant_project", "tenant_id", "project_id"),
+        Index("ix_mol_candidates_run_id", "run_id"),
+        Index("ix_mol_candidates_inchikey", "inchikey"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE", name="fk_mol_candidates_tenant_id"),
+        nullable=False,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE", name="fk_mol_candidates_project_id"),
+        nullable=False,
+    )
+    run_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("molecular_runs.id", ondelete="CASCADE", name="fk_mol_candidates_run_id"),
+        nullable=False,
+    )
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_smiles: Mapped[str] = mapped_column(Text, nullable=False)
+    inchikey: Mapped[str] = mapped_column(String(64), nullable=False)
+    svg_markup: Mapped[str] = mapped_column(Text, nullable=False)
+    descriptors_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    predicted_properties_json: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    pains_alerts_json: Mapped[list[str]] = mapped_column(JSONBType, nullable=False)
+    brenk_alerts_json: Mapped[list[str]] = mapped_column(JSONBType, nullable=False)
+    tanimoto_to_seed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_tanimoto_excluded: Mapped[float | None] = mapped_column(Float, nullable=True)
+    novelty_passed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    is_solved: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    synthesis_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    precursors_json: Mapped[list[str]] = mapped_column(JSONBType, nullable=False)
+    route_tree_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    composite_score: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=0.0,
+        server_default=text("0.0"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+
+    run: Mapped[MolecularRun] = relationship(back_populates="candidates")

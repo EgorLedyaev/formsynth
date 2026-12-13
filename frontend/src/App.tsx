@@ -16,6 +16,7 @@ import type { AppRoute } from "./components/AppShell";
 import { EtlMappingPage } from "./pages/EtlMappingPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MaterialsEditorPage } from "./pages/MaterialsEditorPage";
+import { MolecularDesignPage } from "./pages/MolecularDesignPage";
 import { OptimizationPage } from "./pages/OptimizationPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { RetrotestPage } from "./pages/RetrotestPage";
@@ -214,6 +215,17 @@ export function App() {
           <div className="panel">
             <div className="empty-state">
               Выберите или создайте проект в разделе «Проекты», чтобы запустить байесовскую оптимизацию и получить Паспорт кандидатов.
+            </div>
+          </div>
+        ))}
+
+      {route === "molecules" &&
+        (activeProject !== null ? (
+          <MolecularDesignPage project={activeProject} onJobsUpdated={refreshJobs} />
+        ) : (
+          <div className="panel">
+            <div className="empty-state">
+              Выберите или создайте проект в разделе «Проекты», чтобы запустить молекулярный дизайн и ретросинтез (Ядро 2).
             </div>
           </div>
         ))}

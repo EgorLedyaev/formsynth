@@ -132,7 +132,7 @@
 
 - **Cell 1:** проверьте требования к GPU-рантайму и политику Zero PII.
 - **Cell 2:** проверяет `nvidia-smi` и клонирует/обновляет репозиторий в `/content/formsynth`.
-- **Cell 3:** устанавливает `tabpfn>=2.0`, `botorch>=0.12`, `gpytorch>=1.13`, `catboost>=1.2`, `xgboost>=2.0`, `mapie>=1.0`, `scikit-learn>=1.5`, `fastapi`, `uvicorn[standard]`, `httpx`, `tenacity`.
+- **Cell 3:** устанавливает `tabpfn>=2.0`, `botorch>=0.12`, `gpytorch>=1.13`, `catboost>=1.2`, `xgboost>=2.0`, `mapie>=1.0`, `scikit-learn>=1.5`, `rdkit`, `fastapi`, `uvicorn[standard]`, `httpx`, `tenacity` и опциональные пакеты `baybe`, `chemprop`, `aizynthfinder`, `reinvent` (с корректным предупреждением при несовместимости wheel в Colab).
 - **Cell 4:** генерирует одноразовый Bearer-токен в `os.environ["COLAB_WORKER_TOKEN"]` и скачивает `/usr/local/bin/cloudflared`.
 - **Cell 5:** запускает `uvicorn colab.colab_gpu_worker:app` + Cloudflare Quick Tunnel и печатает блок переменных для `.env`.
 

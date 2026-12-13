@@ -1,0 +1,16 @@
+{
+  "dataset_id": "esol_solubility",
+  "title": "MoleculeNet ESOL Aqueous Solubility Benchmark (Delaney 2004)",
+  "data_provenance": "open_real_lab",
+  "source_name": "Delaney (2004) ESOL via DeepChem / MoleculeNet",
+  "citation": "Delaney, J. S. (2004). ESOL: Estimating Aqueous Solubility Directly from Molecular Structure. Journal of Chemical Information and Computer Sciences, 44(3), 1000-1005.",
+  "source_url": "https://raw.githubusercontent.com/deepchem/deepchem/master/datasets/delaney-processed.csv",
+  "license": "MIT",
+  "n_molecules": 1128,
+  "smiles_column": "smiles",
+  "compound_id_column": "Compound ID",
+  "target": "measured log solubility in mols per litre",
+  "target_key": "logS",
+  "target_unit": "log10(mol/L)",
+  "file": "data/benchmarks/esol_solubility/delaney-processed.csv"
+}

@@ -49,7 +49,6 @@ from ml_core.contracts.compute_backend import ComputeBackend
 from ml_core.contracts.errors import (
     ColabWorkerError,
     ComputeBackendUnavailableError,
-    UnsupportedBackendOperationError,
 )
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
@@ -72,6 +71,7 @@ DEFAULT_COLAB_TOKEN_PATH: Path = Path.home() / ".config" / "formsynth-colab" / "
 
 COLAB_API_RETROTEST_MODEL_VERSION = "colab-api-tabpfn-catboost-mapie-v1"
 COLAB_API_OPT_MODEL_VERSION = "colab-api-botorch-qnehvi-tabpfn-mapie-v1"
+COLAB_API_MOLECULES_MODEL_VERSION = "colab-api-chemprop-reinvent-aizynth-rdkit-v1"
 
 _JSON_RESULT_BEGIN = "__FORMSYNTH_COLAB_JSON_BEGIN__"
 _JSON_RESULT_END = "__FORMSYNTH_COLAB_JSON_END__"
@@ -1146,10 +1146,16 @@ class ColabApiClient:
 
 
 def _archive_ml_core_b64(repo_root: Path = _DEFAULT_REPO_ROOT) -> str:
-    """Pack local ``ml_core/`` (excluding tests and caches) as base64 tar.gz for Colab execution."""
+    """Pack local ``ml_core/`` and molecular benchmark assets as base64 tar.gz for Colab."""
     ml_core_dir = repo_root / "ml_core"
     if not ml_core_dir.is_dir():
         raise FileNotFoundError(f"ml_core directory not found at '{ml_core_dir}'.")
+
+    benchmark_assets = (
+        repo_root / "data" / "benchmarks" / "esol_solubility" / "delaney-processed.csv",
+        repo_root / "data" / "benchmarks" / "esol_solubility" / "manifest.json",
+        repo_root / "data" / "benchmarks" / "building_blocks_stock.csv",
+    )
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -1158,6 +1164,10 @@ def _archive_ml_core_b64(repo_root: Path = _DEFAULT_REPO_ROOT) -> str:
             if "tests" in rel.parts or "__pycache__" in rel.parts:
                 continue
             tar.add(file_path, arcname=rel.as_posix())
+        for asset_path in benchmark_assets:
+            if asset_path.is_file():
+                rel = asset_path.relative_to(repo_root)
+                tar.add(asset_path, arcname=rel.as_posix())
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -1275,6 +1285,7 @@ required = [
     ("botorch", "botorch>=0.12"),
     ("gpytorch", "gpytorch>=1.13"),
     ("pydantic", "pydantic>=2.7"),
+    ("rdkit", "rdkit>=2024.3"),
 ]
 missing = [pkg_spec for mod, pkg_spec in required if importlib.util.find_spec(mod) is None]
 if missing:
@@ -1436,9 +1447,42 @@ print({_JSON_RESULT_END!r})
         self,
         request: MoleculeGenerateRequest,
     ) -> MoleculeGenerateResponse:
-        raise UnsupportedBackendOperationError(
-            "Molecular design generation on ColabApiComputeBackend is scheduled for Stage 4.",
-            operation="run_molecules_generate",
-            backend="colab_api",
-            planned_stage="Stage 4",
+        """Execute Molecular Design Engine generation on the remote Colab GPU runtime."""
+        serialized = request.model_dump(mode="json")
+        violations = validate_no_pii_in_payload(serialized)
+        if violations:
+            raise ColabWorkerError(
+                "Blocked outbound colab_api molecules payload due to PII/secret violation(s): "
+                + "; ".join(violations)
+            )
+
+        handle = self.ensure_runtime()
+        payload_b64 = base64.b64encode(json.dumps(serialized).encode("utf-8")).decode("ascii")
+        code = f"""
+import base64, json, sys
+if "/tmp/formsynth_colab_api" not in sys.path:
+    sys.path.insert(0, "/tmp/formsynth_colab_api")
+import torch
+from ml_core.molecules.generator import generate_molecular_candidates
+from ml_core.schemas.molecules import MoleculeGenerateRequest
+
+req_dict = json.loads(base64.b64decode({payload_b64!r}).decode("utf-8"))
+req = MoleculeGenerateRequest.model_validate(req_dict)
+has_cuda = bool(torch.cuda.is_available())
+resp = generate_molecular_candidates(
+    req,
+    use_gpu_models=has_cuda,
+    model_version={COLAB_API_MOLECULES_MODEL_VERSION!r},
+)
+print({_JSON_RESULT_BEGIN!r})
+print(json.dumps(resp.model_dump(mode="json"), separators=(",", ":")))
+print({_JSON_RESULT_END!r})
+"""
+        stdout, stderr = self._client.execute_python_on_runtime(
+            handle,
+            code,
+            timeout_s=self._exec_timeout_s,
+            session_name=self._session_name,
         )
+        data = _extract_marked_json(stdout, stderr)
+        return MoleculeGenerateResponse.model_validate(data)

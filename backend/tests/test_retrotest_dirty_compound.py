@@ -18,7 +18,7 @@ from ml_core.schemas.common import OODStatus, SplitMode
 from ml_core.schemas.formulation import RetrotestRequest
 
 from alembic import command
-from tests.conftest import SeededTestEnv, login_headers
+from tests.conftest import SeededTestEnv, login_headers, temporary_env
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -347,17 +347,19 @@ async def test_e2e_retrotest_dirty_compound_kfold_timesplit_and_exports(
 
 
 def test_alembic_0002_retrotest_runs_offline_rls_sql(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify Alembic offline SQL for 0002_retrotest_runs enforces PG16 RLS & formsynth_app."""
-    monkeypatch.setenv(
-        "MIGRATION_DATABASE_URL",
-        "postgresql+asyncpg://formsynth_migrator:pass@localhost:5432/formsynth",
-    )
-    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
-    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
-    command.upgrade(cfg, "0001_initial_schema_and_rls:0002_retrotest_runs", sql=True)
+    with temporary_env(
+        {
+            "MIGRATION_DATABASE_URL": (
+                "postgresql+asyncpg://formsynth_migrator:pass@localhost:5432/formsynth"
+            )
+        }
+    ):
+        cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+        command.upgrade(cfg, "0001_initial_schema_and_rls:0002_retrotest_runs", sql=True)
     emitted_sql = capsys.readouterr().out
 
     assert "CREATE TABLE retrotest_runs" in emitted_sql

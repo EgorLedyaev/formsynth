@@ -9,10 +9,7 @@ from __future__ import annotations
 import importlib.util
 
 from ml_core.contracts.compute_backend import ComputeBackend
-from ml_core.contracts.errors import (
-    ComputeBackendUnavailableError,
-    UnsupportedBackendOperationError,
-)
+from ml_core.contracts.errors import ComputeBackendUnavailableError
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
 from ml_core.schemas.formulation import (
     OptimizeRequest,
@@ -24,6 +21,7 @@ from ml_core.schemas.molecules import MoleculeGenerateRequest, MoleculeGenerateR
 
 GPU_WORKER_MODEL_VERSION = "gpu-tabpfn-catboost-mapie-v1"
 GPU_WORKER_OPT_MODEL_VERSION = "gpu-tabpfn-botorch-qnehvi-mapie-v1"
+GPU_WORKER_MOLECULES_MODEL_VERSION = "gpu-chemprop-reinvent-aizynth-rdkit-v1"
 
 
 def _has_torch_package() -> bool:
@@ -110,10 +108,11 @@ class GPUWorkerBackend(ComputeBackend):
         request: MoleculeGenerateRequest,
     ) -> MoleculeGenerateResponse:
         self._require_gpu_runtime()
-        raise UnsupportedBackendOperationError(
-            "GPU-accelerated REINVENT 4 + Chemprop v2 + AiZynthFinder generation on gpu_worker "
-            "is scheduled for Stage 4.",
-            operation="run_molecules_generate",
-            backend=self.backend_type.value,
-            planned_stage="Stage 4",
+        # Lazy import inside GPU runtime execution path to preserve zero-torch import invariant.
+        from ml_core.molecules.generator import generate_molecular_candidates  # noqa: PLC0415
+
+        return generate_molecular_candidates(
+            request,
+            use_gpu_models=True,
+            model_version=GPU_WORKER_MOLECULES_MODEL_VERSION,
         )

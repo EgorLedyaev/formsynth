@@ -1,0 +1,453 @@
+"""Molecular Design Engine (Stage 4 / Core 2) validation, generation, and export routes."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal, cast
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Query, Response, status
+from ml_core.molecules.cheminformatics import parse_and_canonicalize, validate_molecule
+from ml_core.molecules.solubility_model import get_esol_predictor
+from ml_core.schemas.molecules import MoleculeGenerateRequest
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import CurrentUserDep, TenantSessionDep, WriteUserDep
+from app.api.schemas import (
+    ComputeBackendMode,
+    ConformalInterval,
+    JobStatus,
+    MolecularCandidateOut,
+    MolecularDesignRunCreateRequest,
+    MolecularDesignRunDetailOut,
+    MolecularDesignRunSummaryOut,
+    MolecularDesignStartResponse,
+    MoleculeDescriptors,
+    MoleculeValidateRequest,
+    MoleculeValidateResponse,
+    RetrosynthesisNode,
+)
+from app.api.v1.molecular_export import (
+    build_molecular_report_pdf,
+    build_molecular_report_xlsx,
+)
+from app.core.config import get_settings
+from app.db.models import BackgroundJob, MolecularCandidate, MolecularRun, Project
+from app.db.rls import set_tenant_context
+from app.workers.ml_tasks import run_molecular_design_task
+
+router = APIRouter(tags=["molecules"])
+
+
+async def _ensure_project(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    project_id: UUID,
+) -> Project:
+    project = (
+        await session.execute(
+            select(Project).where(Project.id == project_id, Project.tenant_id == tenant_id)
+        )
+    ).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+    return project
+
+
+async def _get_molecular_run_or_404(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    project_id: UUID,
+    run_id: UUID,
+) -> MolecularRun:
+    run = (
+        await session.execute(
+            select(MolecularRun)
+            .options(selectinload(MolecularRun.candidates))
+            .where(
+                MolecularRun.id == run_id,
+                MolecularRun.project_id == project_id,
+                MolecularRun.tenant_id == tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Molecular design run not found.",
+        )
+    return run
+
+
+def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
+    descriptors = (
+        MoleculeDescriptors.model_validate(cand.descriptors_json)
+        if isinstance(cand.descriptors_json, dict)
+        else None
+    )
+
+    predicted_properties: dict[str, ConformalInterval] = {}
+    raw_preds = (
+        cand.predicted_properties_json if isinstance(cand.predicted_properties_json, dict) else {}
+    )
+    for prop_name, iv_raw in raw_preds.items():
+        if isinstance(iv_raw, dict):
+            predicted_properties[str(prop_name)] = ConformalInterval.model_validate(iv_raw)
+
+    route_tree = (
+        RetrosynthesisNode.model_validate(cand.route_tree_json)
+        if isinstance(cand.route_tree_json, dict)
+        else None
+    )
+
+    return MolecularCandidateOut(
+        id=cand.id,
+        run_id=cand.run_id,
+        rank=int(cand.rank),
+        candidate_code=cand.candidate_code,
+        canonical_smiles=cand.canonical_smiles,
+        inchikey=cand.inchikey,
+        svg_markup=cand.svg_markup,
+        descriptors=descriptors,
+        predicted_properties=predicted_properties,
+        pains_alerts=[str(a) for a in (cand.pains_alerts_json or [])],
+        brenk_alerts=[str(a) for a in (cand.brenk_alerts_json or [])],
+        tanimoto_to_seed=(
+            float(cand.tanimoto_to_seed) if cand.tanimoto_to_seed is not None else None
+        ),
+        max_tanimoto_excluded=(
+            float(cand.max_tanimoto_excluded) if cand.max_tanimoto_excluded is not None else None
+        ),
+        novelty_passed=bool(cand.novelty_passed),
+        is_solved=bool(cand.is_solved),
+        synthesis_steps=int(cand.synthesis_steps) if cand.synthesis_steps is not None else None,
+        precursors=[str(p) for p in (cand.precursors_json or [])],
+        route_tree=route_tree,
+        composite_score=float(cand.composite_score),
+        created_at=cand.created_at,
+    )
+
+
+def _serialize_summary(run: MolecularRun) -> MolecularDesignRunSummaryOut:
+    candidates = list(run.candidates)
+    solved_count = sum(1 for c in candidates if c.is_solved)
+    return MolecularDesignRunSummaryOut(
+        id=run.id,
+        project_id=run.project_id,
+        job_id=run.job_id,
+        status=cast(JobStatus, run.status),
+        compute_backend=cast(ComputeBackendMode, run.compute_backend),
+        model_version=run.model_version,
+        seed_smiles=[str(s) for s in (run.seed_smiles_json or [])],
+        n_candidates=int(run.n_candidates),
+        candidate_count=len(candidates),
+        solved_count=solved_count,
+        apply_pains_filter=bool(run.apply_pains_filter),
+        apply_brenk_filter=bool(run.apply_brenk_filter),
+        min_tanimoto=float(run.min_tanimoto),
+        max_tanimoto=float(run.max_tanimoto),
+        novelty_tanimoto_threshold=float(run.novelty_tanimoto_threshold),
+        max_sa_score=float(run.max_sa_score),
+        esol_cv_r2=float(run.esol_cv_r2) if run.esol_cv_r2 is not None else None,
+        error_message=run.error_message,
+        created_at=run.created_at,
+        updated_at=run.updated_at,
+    )
+
+
+def _serialize_detail(run: MolecularRun) -> MolecularDesignRunDetailOut:
+    summary = _serialize_summary(run)
+    sorted_candidates = sorted(run.candidates, key=lambda c: c.rank)
+
+    constraints: dict[str, tuple[float | None, float | None]] = {}
+    raw_constraints = (
+        run.target_constraints_json if isinstance(run.target_constraints_json, dict) else {}
+    )
+    for prop_name, bounds in raw_constraints.items():
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+            lo = float(bounds[0]) if bounds[0] is not None else None
+            hi = float(bounds[1]) if bounds[1] is not None else None
+            constraints[str(prop_name)] = (lo, hi)
+
+    return MolecularDesignRunDetailOut(
+        **summary.model_dump(),
+        excluded_smiles=[str(s) for s in (run.excluded_smiles_json or [])],
+        target_constraints=constraints,
+        warnings=[str(w) for w in (run.warnings_json or [])],
+        candidates=[_serialize_candidate(c) for c in sorted_candidates],
+    )
+
+
+@router.post("/molecules/validate", response_model=MoleculeValidateResponse)
+async def validate_single_molecule(
+    payload: MoleculeValidateRequest,
+    current_user: CurrentUserDep,
+) -> MoleculeValidateResponse:
+    """Validate SMILES via RDKit, screen PAINS/Brenk, render air-gapped SVG, and predict logS."""
+    _ = current_user
+    predictor = get_esol_predictor(alpha=payload.alpha) if payload.predict_properties else None
+    try:
+        return validate_molecule(payload, predictor=predictor)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid reference SMILES: {exc}",
+        ) from exc
+
+
+@router.post(
+    "/projects/{project_id}/molecules/design",
+    response_model=MolecularDesignStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_molecular_design_run(
+    project_id: UUID,
+    payload: MolecularDesignRunCreateRequest,
+    current_user: WriteUserDep,
+    session: TenantSessionDep,
+) -> MolecularDesignStartResponse:
+    """Launch a Molecular Design Engine run on the gpu_compute queue."""
+    project = await _ensure_project(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+
+    canonical_seeds: list[str] = []
+    for idx, smi in enumerate(payload.seed_smiles):
+        try:
+            _, canon, _ = parse_and_canonicalize(smi)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Некорректный исходный SMILES #{idx + 1} ('{smi}'): {exc}",
+            ) from exc
+        canonical_seeds.append(canon)
+
+    try:
+        generate_req = MoleculeGenerateRequest(
+            seed_smiles=canonical_seeds,
+            n_candidates=payload.n_candidates,
+            target_constraints=payload.target_constraints,
+            excluded_smiles=payload.excluded_smiles,
+            apply_pains_filter=payload.apply_pains_filter,
+            apply_brenk_filter=payload.apply_brenk_filter,
+            min_tanimoto=payload.min_tanimoto,
+            max_tanimoto=payload.max_tanimoto,
+            novelty_tanimoto_threshold=payload.novelty_tanimoto_threshold,
+            max_sa_score=payload.max_sa_score,
+            alpha=payload.alpha,
+        )
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Ошибка валидации параметров молекулярного дизайна: {exc}",
+        ) from exc
+
+    settings = get_settings()
+
+    job = BackgroundJob(
+        tenant_id=current_user.tenant_id,
+        project_id=project.id,
+        queue_name="gpu_compute",
+        job_type="molecular_design",
+        status="PENDING",
+        progress_pct=0,
+        created_by=current_user.id,
+    )
+    session.add(job)
+    await session.flush()
+
+    run = MolecularRun(
+        tenant_id=current_user.tenant_id,
+        project_id=project.id,
+        job_id=job.id,
+        created_by=current_user.id,
+        seed_smiles_json=canonical_seeds,
+        excluded_smiles_json=list(payload.excluded_smiles),
+        n_candidates=payload.n_candidates,
+        apply_pains_filter=payload.apply_pains_filter,
+        apply_brenk_filter=payload.apply_brenk_filter,
+        min_tanimoto=payload.min_tanimoto,
+        max_tanimoto=payload.max_tanimoto,
+        novelty_tanimoto_threshold=payload.novelty_tanimoto_threshold,
+        max_sa_score=payload.max_sa_score,
+        alpha=payload.alpha,
+        target_constraints_json={
+            k: [lo, hi] for k, (lo, hi) in payload.target_constraints.items()
+        },
+        compute_backend=settings.compute_backend,
+        status="PENDING",
+    )
+    session.add(run)
+    await session.flush()
+    job_id = job.id
+    run_id = run.id
+    await session.commit()
+
+    async_result = run_molecular_design_task.apply_async(
+        kwargs={
+            "tenant_id": str(current_user.tenant_id),
+            "project_id": str(project.id),
+            "job_id": str(job_id),
+            "run_id": str(run_id),
+            "molecule_payload": generate_req.model_dump(mode="json"),
+        },
+        queue="gpu_compute",
+    )
+    task_id = str(async_result.id) if async_result.id is not None else None
+
+    # Re-bind PG RLS context and expire identity map after commit / eager execution
+    session.expire_all()
+    await set_tenant_context(session, current_user.tenant_id)
+
+    refreshed_job = (
+        await session.execute(
+            select(BackgroundJob).where(
+                BackgroundJob.id == job_id,
+                BackgroundJob.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalar_one()
+    refreshed_job.celery_task_id = task_id
+
+    refreshed_run = (
+        await session.execute(
+            select(MolecularRun)
+            .options(selectinload(MolecularRun.candidates))
+            .where(
+                MolecularRun.id == run_id,
+                MolecularRun.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalar_one()
+    await session.flush()
+
+    summary = _serialize_summary(refreshed_run)
+    return MolecularDesignStartResponse(
+        run=summary,
+        job_id=refreshed_job.id,
+        status=summary.status,
+    )
+
+
+@router.get(
+    "/projects/{project_id}/molecules/design",
+    response_model=list[MolecularDesignRunSummaryOut],
+)
+async def list_molecular_design_runs(
+    project_id: UUID,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+) -> list[MolecularDesignRunSummaryOut]:
+    """List project Molecular Design Engine runs ordered newest-first."""
+    await _ensure_project(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+    runs = list(
+        (
+            await session.execute(
+                select(MolecularRun)
+                .options(selectinload(MolecularRun.candidates))
+                .where(
+                    MolecularRun.project_id == project_id,
+                    MolecularRun.tenant_id == current_user.tenant_id,
+                )
+                .order_by(MolecularRun.created_at.desc())
+            )
+        ).scalars()
+    )
+    return [_serialize_summary(r) for r in runs]
+
+
+@router.get(
+    "/projects/{project_id}/molecules/design/{run_id}",
+    response_model=MolecularDesignRunDetailOut,
+)
+async def get_molecular_design_run(
+    project_id: UUID,
+    run_id: UUID,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+) -> MolecularDesignRunDetailOut:
+    """Fetch Molecular Design Engine run detail with ranked candidates and retrosynthesis trees."""
+    await _ensure_project(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+    run = await _get_molecular_run_or_404(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+        run_id=run_id,
+    )
+    return _serialize_detail(run)
+
+
+@router.get("/projects/{project_id}/molecules/design/{run_id}/export")
+async def export_molecular_design_report(
+    project_id: UUID,
+    run_id: UUID,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+    export_format: Annotated[Literal["pdf", "xlsx"], Query(alias="format")] = "pdf",
+) -> Response:
+    """Export air-gapped Molecular Design report as Cyrillic PDF or 2-sheet XLSX."""
+    project = await _ensure_project(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+    run = await _get_molecular_run_or_404(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+        run_id=run_id,
+    )
+    if run.status != "SUCCEEDED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Экспорт отчёта молекулярного дизайна доступен только для завершённых запусков "
+                f"(текущий статус: {run.status})."
+            ),
+        )
+
+    detail = _serialize_detail(run)
+    short_id = str(run.id)[:8]
+
+    if export_format == "xlsx":
+        content = build_molecular_report_xlsx(
+            project_name=project.name,
+            vertical=project.vertical,
+            detail=detail,
+        )
+        return Response(
+            content=content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="molecular_design_{short_id}.xlsx"'
+                )
+            },
+        )
+
+    content = build_molecular_report_pdf(
+        project_name=project.name,
+        vertical=project.vertical,
+        detail=detail,
+    )
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="molecular_design_{short_id}.pdf"'
+        },
+    )
