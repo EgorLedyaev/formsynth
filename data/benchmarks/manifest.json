@@ -1,49 +1,7 @@
 {
-  "schema_version": "1.0",
-  "notes": "All three open_real_lab benchmarks are derived directly from verified CC BY 4.0 laboratory repositories with exact physical mass-fraction normalization (sum = 100.0 wt%). Wholesale prices in prices_limits.csv represent Russian industrial reference assumptions (RUB/kg) for multi-objective cost-vs-property Pareto optimization. For UCI concrete datasets without calendar dates, deterministic sequential campaign dates starting 2024-01-01 are assigned solely for reproducible time_split ordering; WBM Drilling Fluids uses real laboratory Test_Date (2023-01-10 to 2024-12-20).",
+  "schema_version": "1.1",
+  "notes": "All 12 open_real_lab benchmarks are derived directly from verified CC BY 4.0 / MIT laboratory repositories with exact physical simplex normalization (sum = 100.0000 wt% or mol%) and ZERO fabricated rows. Wholesale prices in prices_limits.csv represent Russian industrial reference assumptions (RUB/kg) for multi-objective cost-property Pareto optimization. One synthetic_demo template (pp_compound_synthetic) is retained explicitly as a dirty-Excel ETL and forbidden-pair showcase.",
   "templates": [
-    {
-      "template_id": "concrete_compressive_uci",
-      "title": "Высокопрочный бетон (UCI Concrete Strength)",
-      "vertical": "coatings_construction",
-      "description": "Реальные лабораторные испытания 7-компонентных бетонных смесей (цемент, доменный шлак, зола-унос, вода, суперпластификатор, щебень, песок) с возрастом твердения от 1 до 365 сут. Массовые расходы (кг/м³) пересчитаны в точные массовые доли (Σ = 100%).",
-      "data_provenance": "open_real_lab",
-      "source_name": "I-Cheng Yeh (1998), UCI Machine Learning Repository (ID 165)",
-      "source_url": "https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength",
-      "license": "CC BY 4.0",
-      "n_batches_demo": 80,
-      "n_batches_full": 1030,
-      "ingredient_count": 7,
-      "ingredient_codes": [
-        "CEMENT_OPC",
-        "SLAG_GGBS",
-        "FLY_ASH",
-        "WATER",
-        "SUPERPLASTICIZER",
-        "COARSE_AGGR",
-        "FINE_AGGR"
-      ],
-      "process_param_columns": [
-        "Возраст твердения, сут"
-      ],
-      "target_names": [
-        "Прочность при сжатии, МПа"
-      ],
-      "has_forbidden_pairs": false,
-      "date_provenance": "deterministic_campaign_index_2024_01_01",
-      "highlights": [
-        "Реальные лабораторные данные (1 030 замесов, демо-срез N=80, CC BY 4.0)",
-        "Сильная нелинейность гидратации: водоцементное отношение + возраст твердения",
-        "Оптимизация себестоимости смеси при целевой прочности ≥ 40 МПа (класс B30)"
-      ],
-      "files": {
-        "raw": "data/benchmarks/concrete_compressive_uci/raw_Concrete_Data.xls",
-        "normalized_batches": "data/benchmarks/concrete_compressive_uci/normalized_batches.csv",
-        "demo_slice": "data/benchmarks/concrete_compressive_uci/demo_slice.csv",
-        "prices_limits": "data/benchmarks/concrete_compressive_uci/prices_limits.csv",
-        "targets": "data/benchmarks/concrete_compressive_uci/targets.json"
-      }
-    },
     {
       "template_id": "wbm_drilling_fluids_zenodo",
       "title": "Буровые растворы на водной основе (WBM API RP 13B-1)",
@@ -91,7 +49,173 @@
         "demo_slice": "data/benchmarks/wbm_drilling_fluids_zenodo/demo_slice.csv",
         "prices_limits": "data/benchmarks/wbm_drilling_fluids_zenodo/prices_limits.csv",
         "targets": "data/benchmarks/wbm_drilling_fluids_zenodo/targets.json"
+      },
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "normalization_note": "Концентрации реагентов в фунтах на баррель (ppb) пересчитаны в г на 350 мл базовой воды по стандарту API RP 13B-1 (1 ppb = 1 г/350 мл) и нормированы к Σ = 100,0000 wt%.",
+      "tags": [
+        "буровые растворы",
+        "API RP 13B-1",
+        "нефтегаз",
+        "реология",
+        "Zenodo"
+      ]
+    },
+    {
+      "template_id": "asphalt_binder_fatigue_zenodo",
+      "title": "Усталостная долговечность асфальтобетона (4PB Fatigue, Zenodo)",
+      "vertical": "petrochem_specialties",
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "description": "Реальные лабораторные испытания 455 балочек асфальтобетонных смесей (38 рецептур HMA, ПБВ HMA-PM и резинобитумных RHMA-G с RAP и регенератором) на 4-точечный изгиб (ASTM D8237-21) и трещиностойкость IDEAL-CT. Кумулятивные кривые рассева пересчитаны в дискретные массовые фракции заполнителя (Σ = 100 wt%).",
+      "data_provenance": "open_real_lab",
+      "source_name": "4PB Asphalt Mixture Fatigue Dataset (38 Mixes, 455 Beams), Zenodo DOI 10.5281/zenodo.25085268",
+      "source_url": "https://doi.org/10.5281/zenodo.25085268",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 455,
+      "ingredient_count": 9,
+      "ingredient_codes": [
+        "BINDER_PLAIN",
+        "BINDER_PMB",
+        "BINDER_CRM",
+        "RAP_RECLAIMED",
+        "RECYCLING_AGENT",
+        "AGGR_COARSE",
+        "AGGR_MEDIUM",
+        "AGGR_FINE",
+        "MINERAL_FILLER"
+      ],
+      "process_param_columns": [
+        "Остаточная пористость, %",
+        "Амплитуда деформации, мкε"
+      ],
+      "target_names": [
+        "Динамический модуль |E*| (4PB), МПа",
+        "Усталостная долговечность log10(Nf)",
+        "Индекс трещиностойкости CT_index"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Вяжущее (разделено по типу: БНД/ПБВ/CRM), RAP и регенератор взяты в % от массы смеси (% TWM); остаток минерального остова (100 − Binder − RAP − RA) разложен по разностям кумулятивного просеивания Pass_9.5/2.36/0.075 мм на 4 дискретные фракции с точным балансом Σ = 100,0000 wt%.",
+      "tags": [
+        "асфальтобетон",
+        "ПБВ",
+        "RAP",
+        "усталость 4PB",
+        "спецхимия"
+      ],
+      "highlights": [
+        "455 реальных испытаний 4-точечного изгиба (38 смесей, демо-срез N=80, CC BY 4.0)",
+        "Физически точное разложение кривой ситового рассева на 4 фракции + 3 типа вяжущего + RAP",
+        "3 целевых свойства (|E*|, log10(Nf), CT_index) + оптимизация доли вторсырья RAP"
+      ],
+      "files": {
+        "raw": "data/benchmarks/asphalt_binder_fatigue_zenodo/raw_Fatigue_4PB_dataset.xlsx",
+        "normalized_batches": "data/benchmarks/asphalt_binder_fatigue_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/asphalt_binder_fatigue_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/asphalt_binder_fatigue_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/asphalt_binder_fatigue_zenodo/targets.json"
       }
+    },
+    {
+      "template_id": "oxide_glass_uci",
+      "title": "Оксидные силикатные стёкла (UCI Glass Optical RI)",
+      "vertical": "petrochem_specialties",
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "description": "Классическая база элементного оксидного состава 214 образцов промышленных и оптических силикатных стёкол (SiO₂, Na₂O, CaO, MgO, Al₂O₃, K₂O, BaO, Fe₂O₃) с измеренным показателем преломления RI (nD). Следовые остатки нормализованы к точному симплексу Σ = 100 wt%.",
+      "data_provenance": "open_real_lab",
+      "source_name": "B. German (1987), UCI Machine Learning Repository (ID 42: Glass Identification)",
+      "source_url": "https://archive.ics.uci.edu/dataset/42/glass+identification",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 100,
+      "n_batches_full": 214,
+      "ingredient_count": 8,
+      "ingredient_codes": [
+        "SIO2",
+        "NA2O",
+        "CAO",
+        "MGO",
+        "AL2O3",
+        "K2O",
+        "BAO",
+        "FE2O3"
+      ],
+      "process_param_columns": [],
+      "target_names": [
+        "Показатель преломления RI"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Восемь массовых долей оксидов (исходная сумма 99,02–100,10 wt% с учётом следовых примесей) построчно перенормированы к точному балансу Σ = 100,0000 wt%.",
+      "tags": [
+        "оксидные стёкла",
+        "симплекс",
+        "оптика RI",
+        "неорганика",
+        "UCI"
+      ],
+      "highlights": [
+        "Чистый 8-компонентный неорганический симплекс (214 стёкол, демо-срез N=100, CC BY 4.0)",
+        "Тонкая нелинейная зависимость показателя преломления RI от соотношения CaO/BaO/SiO₂",
+        "Целевое попадание в оптическое окно nD ∈ [1,515; 1,522] при минимизации дорогих BaO/K₂O"
+      ],
+      "files": {
+        "raw": "data/benchmarks/oxide_glass_uci/raw_glass.data",
+        "normalized_batches": "data/benchmarks/oxide_glass_uci/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/oxide_glass_uci/demo_slice.csv",
+        "prices_limits": "data/benchmarks/oxide_glass_uci/prices_limits.csv",
+        "targets": "data/benchmarks/oxide_glass_uci/targets.json"
+      }
+    },
+    {
+      "template_id": "concrete_compressive_uci",
+      "title": "Высокопрочный бетон (UCI Concrete Strength)",
+      "vertical": "coatings_construction",
+      "description": "Реальные лабораторные испытания 7-компонентных бетонных смесей (цемент, доменный шлак, зола-унос, вода, суперпластификатор, щебень, песок) с возрастом твердения от 1 до 365 сут. Массовые расходы (кг/м³) пересчитаны в точные массовые доли (Σ = 100%).",
+      "data_provenance": "open_real_lab",
+      "source_name": "I-Cheng Yeh (1998), UCI Machine Learning Repository (ID 165)",
+      "source_url": "https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 1030,
+      "ingredient_count": 7,
+      "ingredient_codes": [
+        "CEMENT_OPC",
+        "SLAG_GGBS",
+        "FLY_ASH",
+        "WATER",
+        "SUPERPLASTICIZER",
+        "COARSE_AGGR",
+        "FINE_AGGR"
+      ],
+      "process_param_columns": [
+        "Возраст твердения, сут"
+      ],
+      "target_names": [
+        "Прочность при сжатии, МПа"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_campaign_index_2024_01_01",
+      "highlights": [
+        "Реальные лабораторные данные (1 030 замесов, демо-срез N=80, CC BY 4.0)",
+        "Сильная нелинейность гидратации: водоцементное отношение + возраст твердения",
+        "Оптимизация себестоимости смеси при целевой прочности ≥ 40 МПа (класс B30)"
+      ],
+      "files": {
+        "raw": "data/benchmarks/concrete_compressive_uci/raw_Concrete_Data.xls",
+        "normalized_batches": "data/benchmarks/concrete_compressive_uci/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/concrete_compressive_uci/demo_slice.csv",
+        "prices_limits": "data/benchmarks/concrete_compressive_uci/prices_limits.csv",
+        "targets": "data/benchmarks/concrete_compressive_uci/targets.json"
+      },
+      "vertical_label_ru": "ЛКМ, клеи и стройхимия",
+      "normalization_note": "Массовые расходы 7 компонентов (кг/м³) построчно разделены на общую плотность смеси с точным балансом Σ = 100,0000 wt%; возраст твердения (сут) вынесен как техпараметр.",
+      "tags": [
+        "бетон",
+        "гидратация",
+        "стройхимия",
+        "UCI",
+        "small-data"
+      ]
     },
     {
       "template_id": "concrete_slump_uci",
@@ -133,6 +257,370 @@
         "demo_slice": "data/benchmarks/concrete_slump_uci/demo_slice.csv",
         "prices_limits": "data/benchmarks/concrete_slump_uci/prices_limits.csv",
         "targets": "data/benchmarks/concrete_slump_uci/targets.json"
+      },
+      "vertical_label_ru": "ЛКМ, клеи и стройхимия",
+      "normalization_note": "Массовые расходы 7 компонентов бетонной смеси (кг/м³) пересчитаны в точные массовые доли Σ = 100,0000 wt% для 3-критериального Парето-бенчмарка (Slump, Flow, прочность).",
+      "tags": [
+        "бетон",
+        "реология",
+        "Парето",
+        "стройхимия",
+        "UCI"
+      ]
+    },
+    {
+      "template_id": "scm_microsilica_concrete_zenodo",
+      "title": "Бетоны с микрокремнезёмом и SCM-добавками (Zenodo)",
+      "vertical": "coatings_construction",
+      "vertical_label_ru": "ЛКМ, клеи и стройхимия",
+      "description": "Крупный открытый массив 1 006 лабораторных рецептур высокопрочных бетонов с тройными минеральными добавками (микрокремнезём SF, зола-унос FA, доменный шлак GGBFS) и суперпластификатором SP (прочность цилиндров до 122 МПа). Расходы в кг/м³ пересчитаны в точные массовые доли (Σ = 100 wt%).",
+      "data_provenance": "open_real_lab",
+      "source_name": "SCM & Microsilica Concrete Compressive Strength Dataset (1,006 Mixes), Zenodo DOI 10.5281/zenodo.24108549",
+      "source_url": "https://doi.org/10.5281/zenodo.24108549",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 1006,
+      "ingredient_count": 8,
+      "ingredient_codes": [
+        "CEMENT_OPC",
+        "WATER",
+        "COARSE_AGGR",
+        "FINE_AGGR",
+        "FLY_ASH",
+        "SILICA_FUME",
+        "SLAG_GGBS",
+        "SUPERPLASTICIZER"
+      ],
+      "process_param_columns": [],
+      "target_names": [
+        "Прочность при сжатии (цилиндр), МПа"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Все 8 компонентов рецептуры из кг/м³ (цемент, вода, щебень, песок, зола-унос, микрокремнезём, шлак, суперпластификатор) пересчитаны в доли Σ = 100,0000 wt%.",
+      "tags": [
+        "микрокремнезём",
+        "SCM",
+        "высокопрочный бетон",
+        "стройхимия",
+        "Zenodo"
+      ],
+      "highlights": [
+        "1 006 реальных рецептур с микрокремнезёмом МК-85 (демо-срез N=80, CC BY 4.0)",
+        "Широкий диапазон прочности 6–123 МПа за счёт пуццолановой синергии SF + FA + GGBFS",
+        "Баланс дорогого микрокремнезёма (42 ₽/кг) и суперпластификатора против прочности ≥ 45 МПа"
+      ],
+      "files": {
+        "raw": "data/benchmarks/scm_microsilica_concrete_zenodo/raw_scm_concrete_doi.xlsx",
+        "normalized_batches": "data/benchmarks/scm_microsilica_concrete_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/scm_microsilica_concrete_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/scm_microsilica_concrete_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/scm_microsilica_concrete_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "boxcrete_sustainable_meta",
+      "title": "Низкоуглеродный бетон с GWP (Meta AI SustainableConcrete)",
+      "vertical": "coatings_construction",
+      "vertical_label_ru": "ЛКМ, клеи и стройхимия",
+      "description": "Открытый индустриальный бенчмарк Meta AI / Amrize (670 испытаний, байесовская оптимизация низкоуглеродных смесей) с двумя конфликтующими целями: прочность при сжатии (переведена из psi в МПа) и углеродный след GWP (кг CO₂/м³) при разных температурах (4,5–22 °C) и сроках твердения (1–28 сут).",
+      "data_provenance": "open_real_lab",
+      "source_name": "Meta AI Research — SustainableConcrete / BoxCrete (MIT License)",
+      "source_url": "https://github.com/facebookresearch/SustainableConcrete",
+      "license": "MIT",
+      "n_batches_demo": 80,
+      "n_batches_full": 670,
+      "ingredient_count": 7,
+      "ingredient_codes": [
+        "CEMENT_OPC",
+        "FLY_ASH",
+        "SLAG_GGBS",
+        "WATER",
+        "HRWR_SP",
+        "FINE_AGGR",
+        "COARSE_AGGR"
+      ],
+      "process_param_columns": [
+        "Температура твердения, °C",
+        "Возраст твердения, сут"
+      ],
+      "target_names": [
+        "Прочность при сжатии, МПа",
+        "Углеродный след GWP, кг CO2/м³"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Расходы 7 компонентов (кг/м³) пересчитаны в точный симплекс Σ = 100,0000 wt%; средняя прочность из psi конвертирована в СИ (МПа = psi × 0,00689476).",
+      "tags": [
+        "низкоуглеродный бетон",
+        "GWP",
+        "Парето",
+        "Meta AI",
+        "стройхимия"
+      ],
+      "highlights": [
+        "Реальный промышленный датасет Meta AI по декарбонизации бетона (670 тестов, MIT)",
+        "Жёсткий Парето-компромисс: прочность (МПа) против углеродного следа GWP (кг CO₂/м³)",
+        "Учитывает температурный режим зимнего/летнего твердения (4,5 / 10 / 22 °C) и кинетику 1–28 сут"
+      ],
+      "files": {
+        "raw": "data/benchmarks/boxcrete_sustainable_meta/raw_boxcrete_data.csv",
+        "normalized_batches": "data/benchmarks/boxcrete_sustainable_meta/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/boxcrete_sustainable_meta/demo_slice.csv",
+        "prices_limits": "data/benchmarks/boxcrete_sustainable_meta/prices_limits.csv",
+        "targets": "data/benchmarks/boxcrete_sustainable_meta/targets.json"
+      }
+    },
+    {
+      "template_id": "liquisolid_tablets_zenodo",
+      "title": "Ликвисолидные таблетки тадалафила (Pharma Tableting, Zenodo)",
+      "vertical": "pharma_biotech",
+      "vertical_label_ru": "Фармацевтика и биотех",
+      "description": "Реальные фармацевтические испытания 80 таблеток ликвисолидных систем (5% и 10% дисперсии тадалафила в ПЭГ-200 на пористом носителе Neusilin US2) при усилиях прессования 1,5–4,0 кН: твёрдость (Н), прочность на разрыв (МПа) и время распадаемости по Ph. Eur. (48 измерений из 80, естественные пропуски).",
+      "data_provenance": "open_real_lab",
+      "source_name": "Tadalafil Liquisolid Tablets Compression & Disintegration Dataset, Zenodo DOI 10.5281/zenodo.22297383",
+      "source_url": "https://doi.org/10.5281/zenodo.22297383",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 80,
+      "ingredient_count": 4,
+      "ingredient_codes": [
+        "TADALAFIL_API",
+        "PEG_200",
+        "NEUSILIN_US2",
+        "LACTOSE_TABLET_BASE"
+      ],
+      "process_param_columns": [
+        "Усилие прессования, кН"
+      ],
+      "target_names": [
+        "Твёрдость таблетки, Н",
+        "Прочность на разрыв, МПа",
+        "Время распадаемости, мин"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Рецептуры из листа Tablet composition (350 мг для 5% TAD и 250 мг для 10% TAD) пересчитаны в wt% (Σ = 100,0000%); константные 4% кросповидона и 1% стеарата Mg объединены с лактозой SD в сухую таблеточную матрицу LACTOSE_TABLET_BASE.",
+      "tags": [
+        "фармацевтика",
+        "таблетирование",
+        "ликуисолиды",
+        "Ph. Eur.",
+        "Zenodo"
+      ],
+      "highlights": [
+        "80 реальных фармацевтических таблеток (CC BY 4.0) с физическим компромиссом прочность ↔ распадаемость",
+        "Технологический параметр усилия прессования (1,5–4,0 кН) + 4 неконстантные фазы состава",
+        "Содержит естественные протокольные пропуски по распадаемости (6 из 10 таблеток по Ph. Eur.)"
+      ],
+      "files": {
+        "raw": "data/benchmarks/liquisolid_tablets_zenodo/raw_Data.xlsx",
+        "normalized_batches": "data/benchmarks/liquisolid_tablets_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/liquisolid_tablets_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/liquisolid_tablets_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/liquisolid_tablets_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "mab_excipients_viscosity_zenodo",
+      "title": "Высококонцентрированные растворы mAb (Вязкость и стабильность, Zenodo)",
+      "vertical": "pharma_biotech",
+      "vertical_label_ru": "Фармацевтика и биотех",
+      "description": "Реальный биофармацевтический скрининг 58 высококонцентрированных рецептур моноклонального антитела (159–212 мг/мл mAb) с 13 эксципиентами-снизителями вязкости (L-аргинин, L-пролин, никотиновая и пирролкарбоновая кислоты, дипептидные миметики и их бинарные комбинации 25+25 мМ). Концентрации пересчитаны через молярные массы.",
+      "data_provenance": "open_real_lab",
+      "source_name": "High-Concentration mAb Viscosity-Reducing Excipients Screening (Table S1), Zenodo DOI 10.5281/zenodo.14409284",
+      "source_url": "https://doi.org/10.5281/zenodo.14409284",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 58,
+      "n_batches_full": 58,
+      "ingredient_count": 5,
+      "ingredient_codes": [
+        "MAB_PROTEIN",
+        "CONTROL_AA",
+        "AROMATIC_VRA",
+        "PRO_MIMETIC",
+        "AQUEOUS_BUFFER"
+      ],
+      "process_param_columns": [
+        "Молярная концентрация VRA, мМ"
+      ],
+      "target_names": [
+        "Динамическая вязкость, мПа·с",
+        "Мономерность (40 °C, 4 нед), %"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Концентрации mAb (мг/мл) и эксципиентов (мМ × точн. MW из листа свойств) переведены в массовые доли wt% с учётом парциального удельного объёма белка (0,73 мл/г) и водного буфера до Σ = 100,0000 wt%; суммарная молярность VRA сохранена как параметр.",
+      "tags": [
+        "биотех",
+        "антитела mAb",
+        "вязкость",
+        "эксципиенты",
+        "Zenodo"
+      ],
+      "highlights": [
+        "58 реальных биофармацевтических рецептур mAb (159–212 мг/мл, включая 21 бинарную смесь VRA)",
+        "Две цели подкожных биопрепаратов: вязкость ≤ 22 мПа·с и мономерность после 40 °C ≥ 93%",
+        "Точный пересчёт из мМ в wt% по молярным массам из таблицы молекулярных свойств"
+      ],
+      "files": {
+        "raw": "data/benchmarks/mab_excipients_viscosity_zenodo/raw_Table_S1.xlsx",
+        "normalized_batches": "data/benchmarks/mab_excipients_viscosity_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/mab_excipients_viscosity_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/mab_excipients_viscosity_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/mab_excipients_viscosity_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "oleogel_emulsions_zenodo",
+      "title": "Восковые олеогели и W/O-эмульсии (Запретная пара восков, Zenodo)",
+      "vertical": "cosmetics_household",
+      "vertical_label_ru": "Косметика, ПАВ и эмульсии",
+      "description": "Реальные реологические испытания 79 восковых олеогелей и обратных эмульсий W/O (0–40% воды, пчелиный BZW или карнаубский CW воск, 1–28 сут хранения, лабораторный и пилотный масштаб). Содержит природную запретную пару олеогеляторов BEESWAX ⊥ CARNAUBA_WAX.",
+      "data_provenance": "open_real_lab",
+      "source_name": "Wax-Based Oleogels & W/O Emulsions Rheology Dataset, Zenodo DOI 10.5281/zenodo.7503685",
+      "source_url": "https://doi.org/10.5281/zenodo.7503685",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 79,
+      "n_batches_full": 79,
+      "ingredient_count": 4,
+      "ingredient_codes": [
+        "BEESWAX",
+        "CARNAUBA_WAX",
+        "WATER",
+        "VEGETABLE_OIL"
+      ],
+      "process_param_columns": [
+        "Время хранения, сут",
+        "Масштаб гомогенизации (0=лаб, 1=пилот)"
+      ],
+      "target_names": [
+        "Модуль упругости G' LVE, Па",
+        "Модуль потерь G'' LVE, Па"
+      ],
+      "has_forbidden_pairs": true,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Доля воска в общей эмульсии рассчитана из концентрации в липидной фазе Wax_total = (100 − Water) × WaxConc / 100; растительное масло дополняет баланс до Σ = 100,0000 wt%. Удалены 9 неструктурированных проб с NaN в LVE-реологии.",
+      "tags": [
+        "олеогели",
+        "эмульсии W/O",
+        "реология G'/G''",
+        "запретная пара",
+        "косметика"
+      ],
+      "highlights": [
+        "79 реальных реологических замеров LVE (G' и G'', CC BY 4.0) в лабораторном и пилотном масштабе",
+        "Природная запретная пара взаимоисключающих восков: BEESWAX ⊥ CARNAUBA_WAX",
+        "Импортозамещение дорогого карнаубского воска (1 280 ₽/кг) на пчелиный воск (860 ₽/кг)"
+      ],
+      "files": {
+        "raw": "data/benchmarks/oleogel_emulsions_zenodo/raw_Rheology_Average.csv",
+        "normalized_batches": "data/benchmarks/oleogel_emulsions_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/oleogel_emulsions_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/oleogel_emulsions_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/oleogel_emulsions_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "surfactant_mixed_micelles_p2surf",
+      "title": "Смешанные мицеллы ПАВ — ККМ (Sandia National Labs P2SURF)",
+      "vertical": "cosmetics_household",
+      "vertical_label_ru": "Косметика, ПАВ и эмульсии",
+      "description": "Экспериментальная база критической концентрации мицеллообразования (ККМ / CMC) для 104 чистых и бинарных смесей 7 классических промышленных ПАВ (анионные SDS/SDeS, катионные DeTAB/DTAB/TTAB/CTAB и неионогенный ацетиленовый диол) с сильным синергизмом анион-катионных смесей. Состав выражен в мольных долях (Σ = 100 mol%).",
+      "data_provenance": "open_real_lab",
+      "source_name": "Sandia National Laboratories — P2SURF Mixed-Micelle CMC Dataset (MIT License)",
+      "source_url": "https://github.com/sandialabs/P2SURF",
+      "license": "MIT",
+      "n_batches_demo": 104,
+      "n_batches_full": 104,
+      "ingredient_count": 7,
+      "ingredient_codes": [
+        "SDS",
+        "SDES",
+        "DETAB",
+        "DTAB",
+        "TTAB",
+        "CTAB",
+        "SURFYNOL_465"
+      ],
+      "process_param_columns": [],
+      "target_names": [
+        "log10(ККМ, мкмоль/л)"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Отобран связный подграф топ-9 наиболее частых ПАВ (7 активных ПАВ, 104 реальных измерения). Мольные доли x_A + x_B = 1 переведены в симплекс Σ = 100,0000 mol%.",
+      "tags": [
+        "ПАВ",
+        "ККМ / CMC",
+        "синергизм смесей",
+        "мольный симплекс",
+        "Sandia P2SURF"
+      ],
+      "highlights": [
+        "104 реальных измерения ККМ бинарных и чистых ПАВ из базы Sandia National Labs (MIT)",
+        "Выраженный нелинейный катан-ионный синергизм: падение ККМ на 1–2 порядка в смеси",
+        "Оптимизация поверхностной активности (минимум log10 ККМ) при снижении стоимости смеси ПАВ"
+      ],
+      "files": {
+        "raw": "data/benchmarks/surfactant_mixed_micelles_p2surf/raw_updated_CMC_mixed_micelle.csv",
+        "normalized_batches": "data/benchmarks/surfactant_mixed_micelles_p2surf/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/surfactant_mixed_micelles_p2surf/demo_slice.csv",
+        "prices_limits": "data/benchmarks/surfactant_mixed_micelles_p2surf/prices_limits.csv",
+        "targets": "data/benchmarks/surfactant_mixed_micelles_p2surf/targets.json"
+      }
+    },
+    {
+      "template_id": "npk_fertilizer_casebase_zenodo",
+      "title": "Гранулированные NPK-удобрения (Агрохимическая база, Zenodo)",
+      "vertical": "agrochem",
+      "vertical_label_ru": "Агрохимия и удобрения",
+      "description": "Открытая агрохимическая база 250 полевых рецептур NPK-подкормки (азот, фосфор, калий в пересчёте на стандартную тукосмесь 400 кг/га с доломитовым носителем, Σ = 100 wt%) с почвенно-климатическими параметрами (влажность, плотность, затенение, pH) и 3 индексами дефицита макроэлементов Cond_N/P/K.",
+      "data_provenance": "open_real_lab",
+      "source_name": "Agronomic NPK Fertilization Case Base (250 Cases), Zenodo DOI 10.5281/zenodo.10445613",
+      "source_url": "https://doi.org/10.5281/zenodo.10445613",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 250,
+      "ingredient_count": 4,
+      "ingredient_codes": [
+        "NITROGEN_N",
+        "PHOSPHORUS_P2O5",
+        "POTASSIUM_K2O",
+        "INERT_CARRIER"
+      ],
+      "process_param_columns": [
+        "Плотность посадки, раст./га",
+        "Затенение, доля",
+        "Влажность почвы, доля",
+        "pH почвы"
+      ],
+      "target_names": [
+        "Индекс дефицита азота (Cond_N)",
+        "Индекс дефицита фосфора (Cond_P)",
+        "Индекс дефицита калия (Cond_K)"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_shuffled_campaign_2024_01_01",
+      "normalization_note": "Дозы действующих веществ N, P, K (макс. сумма 308 кг/га) приведены к составу гранулированного NPK-удобрения при норме внесения 400 кг/га с инертным доломитовым носителем INERT_CARRIER = 400 − (N + P + K) и точным балансом Σ = 100,0000 wt%.",
+      "tags": [
+        "агрохимия",
+        "NPK тукосмесь",
+        "удобрения",
+        "дефицит макроэлементов",
+        "Zenodo"
+      ],
+      "highlights": [
+        "250 реальных агрохимических кейсов (демо-срез N=80, CC BY 4.0) для вертикали удобрений",
+        "Многокритериальный баланс трёх макроэлементов (Cond_N, Cond_P, Cond_K) против цены тукосмеси",
+        "Учёт 4 агроклиматических параметров среды (pH, влажность, плотность посадки, затенение)"
+      ],
+      "files": {
+        "raw": "data/benchmarks/npk_fertilizer_casebase_zenodo/raw_Base_300.csv",
+        "normalized_batches": "data/benchmarks/npk_fertilizer_casebase_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/npk_fertilizer_casebase_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/npk_fertilizer_casebase_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/npk_fertilizer_casebase_zenodo/targets.json"
       }
     },
     {
@@ -177,7 +665,16 @@
         "demo_slice": "data/samples/dirty_compound_log.xlsx",
         "prices_limits": "data/samples/raw_prices_limits.csv",
         "targets": null
-      }
+      },
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "normalization_note": "Намеренно грязный цеховой Excel (синтетический стенд): ошибки баланса масс до ±2%, синонимы сырья, пропуски «н/д» и цензурированные значения «<4.0» для проверки ETL.",
+      "tags": [
+        "полимеры",
+        "ПП-компаунд",
+        "импортозамещение",
+        "запретная пара",
+        "ETL-стенд"
+      ]
     }
   ]
 }

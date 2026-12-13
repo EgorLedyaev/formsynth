@@ -1,0 +1,18 @@
+[
+  {
+    "property_name": "Показатель преломления RI",
+    "unit": "nD",
+    "min_limit": 1.515,
+    "max_limit": 1.522,
+    "direction": "target_range",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость сырья",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": 13000.0,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

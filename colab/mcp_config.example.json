@@ -1,0 +1,20 @@
+{
+  "$comment": "FormSynth example MCP configuration for Hosted Google Colab MCP (Antigravity CLI). Do NOT store real tokens or client secrets in this file.",
+  "mcpServers": {
+    "google-colab": {
+      "url": "https://colaboratory.googleapis.com/mcp",
+      "transport": "streamable-http",
+      "auth": {
+        "type": "oauth2",
+        "scopes": [
+          "https://www.googleapis.com/auth/colaboratory"
+        ],
+        "tokenPathEnv": "COLAB_OAUTH_TOKEN_PATH",
+        "defaultTokenPath": "%USERPROFILE%\\.config\\formsynth-colab\\token.json"
+      },
+      "headers": {
+        "Authorization": "Bearer ${COLAB_ACCESS_TOKEN}"
+      }
+    }
+  }
+}

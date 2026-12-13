@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import { INDUSTRIAL_VERTICALS } from "../api/types";
-import type { DemoTemplateOut, ProjectOut, SplitMode } from "../api/types";
+import type {
+  DataProvenance,
+  DemoTemplateOut,
+  ProjectOut,
+  SplitMode,
+} from "../api/types";
 import type { AppRoute } from "../components/AppShell";
 
 interface ProjectsPageProps {
@@ -15,9 +20,65 @@ interface ProjectsPageProps {
   onNavigate: (route: AppRoute) => void;
 }
 
+type VerticalFilterValue =
+  | "all"
+  | "petrochem_specialties"
+  | "coatings_construction"
+  | "pharma_biotech"
+  | "cosmetics_household"
+  | "agrochem";
+
+type ProvenanceFilterValue = "all" | DataProvenance;
+
+interface VerticalTabOption {
+  value: VerticalFilterValue;
+  label: string;
+}
+
+interface ProvenancePillOption {
+  value: ProvenanceFilterValue;
+  label: string;
+}
+
+const DEMO_VERTICAL_TABS: readonly VerticalTabOption[] = [
+  { value: "all", label: "Все вертикали" },
+  { value: "petrochem_specialties", label: "Нефтегаз и полимеры" },
+  { value: "coatings_construction", label: "ЛКМ и стройхимия" },
+  { value: "pharma_biotech", label: "Фарма и биотех" },
+  { value: "cosmetics_household", label: "Косметика и ПАВ" },
+  { value: "agrochem", label: "Агрохимия" },
+] as const;
+
+const DEMO_PROVENANCE_PILLS: readonly ProvenancePillOption[] = [
+  { value: "all", label: "Все источники" },
+  { value: "open_real_lab", label: "Открытые лаб. базы" },
+  { value: "synthetic_demo", label: "Учебный стенд" },
+] as const;
+
 function getVerticalLabel(value: string): string {
   const match = INDUSTRIAL_VERTICALS.find((v) => v.value === value);
   return match ? match.label : value;
+}
+
+function matchesDemoSearch(
+  tpl: DemoTemplateOut,
+  tokens: readonly string[],
+): boolean {
+  if (tokens.length === 0) {
+    return true;
+  }
+  const haystack = [
+    tpl.title,
+    tpl.description,
+    tpl.source_name,
+    tpl.vertical_label_ru,
+    ...tpl.tags,
+    ...tpl.target_names,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  return tokens.every((token) => haystack.includes(token));
 }
 
 function formatDate(iso: string): string {
@@ -45,9 +106,16 @@ export function ProjectsPage({
   const [loadingDemos, setLoadingDemos] = useState<boolean>(true);
   const [demoLoadError, setDemoLoadError] = useState<string | null>(null);
   const [demoLaunchError, setDemoLaunchError] = useState<string | null>(null);
-  const [autoRun, setAutoRun] = useState<boolean>(true);
+  const [runRetrotest, setRunRetrotest] = useState<boolean>(true);
+  const [runOptimization, setRunOptimization] = useState<boolean>(true);
   const [demoSplitMode, setDemoSplitMode] = useState<SplitMode>("kfold");
   const [launchingTemplateId, setLaunchingTemplateId] = useState<string | null>(null);
+
+  const [selectedVertical, setSelectedVertical] =
+    useState<VerticalFilterValue>("all");
+  const [selectedProvenance, setSelectedProvenance] =
+    useState<ProvenanceFilterValue>("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
 
   const [name, setName] = useState<string>("");
   const [vertical, setVertical] = useState<string>(INDUSTRIAL_VERTICALS[0].value);
@@ -104,13 +172,94 @@ export function ProjectsPage({
     };
   }, []);
 
+  const searchTokens = useMemo<readonly string[]>(() => {
+    const trimmed = searchQuery.trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed.split(/\s+/) : [];
+  }, [searchQuery]);
+
+  const verticalCounts = useMemo<Record<VerticalFilterValue, number>>(() => {
+    const counts: Record<VerticalFilterValue, number> = {
+      all: 0,
+      petrochem_specialties: 0,
+      coatings_construction: 0,
+      pharma_biotech: 0,
+      cosmetics_household: 0,
+      agrochem: 0,
+    };
+
+    for (const tpl of demoTemplates) {
+      if (
+        selectedProvenance !== "all" &&
+        tpl.data_provenance !== selectedProvenance
+      ) {
+        continue;
+      }
+      if (!matchesDemoSearch(tpl, searchTokens)) {
+        continue;
+      }
+      counts.all += 1;
+      if (tpl.vertical in counts && tpl.vertical !== "all") {
+        counts[tpl.vertical as Exclude<VerticalFilterValue, "all">] += 1;
+      }
+    }
+
+    return counts;
+  }, [demoTemplates, selectedProvenance, searchTokens]);
+
+  const provenanceCounts = useMemo<Record<ProvenanceFilterValue, number>>(() => {
+    const counts: Record<ProvenanceFilterValue, number> = {
+      all: 0,
+      open_real_lab: 0,
+      synthetic_demo: 0,
+    };
+
+    for (const tpl of demoTemplates) {
+      if (selectedVertical !== "all" && tpl.vertical !== selectedVertical) {
+        continue;
+      }
+      if (!matchesDemoSearch(tpl, searchTokens)) {
+        continue;
+      }
+      counts.all += 1;
+      counts[tpl.data_provenance] += 1;
+    }
+
+    return counts;
+  }, [demoTemplates, selectedVertical, searchTokens]);
+
+  const filteredTemplates = useMemo<DemoTemplateOut[]>(() => {
+    return demoTemplates.filter((tpl) => {
+      if (selectedVertical !== "all" && tpl.vertical !== selectedVertical) {
+        return false;
+      }
+      if (
+        selectedProvenance !== "all" &&
+        tpl.data_provenance !== selectedProvenance
+      ) {
+        return false;
+      }
+      return matchesDemoSearch(tpl, searchTokens);
+    });
+  }, [demoTemplates, selectedVertical, selectedProvenance, searchTokens]);
+
+  const hasActiveFilters =
+    selectedVertical !== "all" ||
+    selectedProvenance !== "all" ||
+    searchQuery.trim().length > 0;
+
+  function handleResetFilters(): void {
+    setSelectedVertical("all");
+    setSelectedProvenance("all");
+    setSearchQuery("");
+  }
+
   async function handleLaunchDemo(tpl: DemoTemplateOut): Promise<void> {
     setDemoLaunchError(null);
     setLaunchingTemplateId(tpl.template_id);
     try {
       const res = await apiClient.createProjectFromDemo(tpl.template_id, {
-        run_retrotest: autoRun,
-        run_optimization: autoRun,
+        run_retrotest: runRetrotest,
+        run_optimization: runOptimization,
         retrotest_mode: demoSplitMode,
         n_candidates: 8,
       });
@@ -184,25 +333,117 @@ export function ProjectsPage({
           <div>
             <h2 className="panel-title">Демо-проекты в 1 клик</h2>
             <p className="panel-subtitle">
-              Готовые рецептурные кейсы с предзагруженным справочником сырья, допусками и журналом лабораторных замесов
+              Готовые рецептурные кейсы по 5 отраслевым вертикалям с предзагруженным сырьём, допусками и журналом лабораторных замесов
             </p>
           </div>
-          <span className="chip chip-mono">Шаблонов: {demoTemplates.length}</span>
+          <span className="chip chip-mono">
+            {hasActiveFilters
+              ? `Показано: ${filteredTemplates.length} из ${demoTemplates.length}`
+              : `Шаблонов: ${demoTemplates.length}`}
+          </span>
+        </div>
+
+        <div className="demo-vertical-tabs-wrap">
+          <div
+            className="tabs-bar demo-vertical-tabs"
+            role="tablist"
+            aria-label="Фильтр по отраслевой вертикали"
+          >
+            {DEMO_VERTICAL_TABS.map((tab) => {
+              const isSelected = selectedVertical === tab.value;
+              const count = verticalCounts[tab.value];
+              return (
+                <button
+                  key={tab.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={`tab-btn demo-vertical-tab ${isSelected ? "is-active" : ""}`}
+                  onClick={() => setSelectedVertical(tab.value)}
+                >
+                  <span>{tab.label}</span>
+                  <span className="tab-metric-pill mono">{count}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="panel-body">
-          <div className="demo-launch-bar">
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={autoRun}
-                onChange={(e) => setAutoRun(e.target.checked)}
-                disabled={launchingTemplateId !== null}
-              />
-              <span>Сразу запустить слепой ретро-тест и Парето-оптимизацию</span>
-            </label>
+          <div className="demo-filter-toolbar">
+            <div
+              className="demo-provenance-group"
+              role="group"
+              aria-label="Фильтр по источнику данных"
+            >
+              {DEMO_PROVENANCE_PILLS.map((pill) => {
+                const isActive = selectedProvenance === pill.value;
+                return (
+                  <button
+                    key={pill.value}
+                    type="button"
+                    className={`demo-filter-pill ${isActive ? "is-active" : ""}`}
+                    aria-pressed={isActive}
+                    onClick={() => setSelectedProvenance(pill.value)}
+                  >
+                    <span>{pill.label}</span>
+                    <span className="demo-filter-pill-count mono">
+                      {provenanceCounts[pill.value]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
 
-            {autoRun && (
+            <div className="demo-search-wrap">
+              <label htmlFor="demo-template-search" className="sr-only">
+                Поиск по демо-шаблонам
+              </label>
+              <input
+                id="demo-template-search"
+                type="search"
+                className="input input-sm demo-search-input"
+                placeholder="Поиск по названию, источнику, тегам, показателям..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery.length > 0 && (
+                <button
+                  type="button"
+                  className="demo-search-clear"
+                  aria-label="Очистить поиск"
+                  onClick={() => setSearchQuery("")}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="demo-launch-bar">
+            <div className="demo-launch-checks">
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={runRetrotest}
+                  onChange={(e) => setRunRetrotest(e.target.checked)}
+                  disabled={launchingTemplateId !== null}
+                />
+                <span>Запустить ретро-тест</span>
+              </label>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={runOptimization}
+                  onChange={(e) => setRunOptimization(e.target.checked)}
+                  disabled={launchingTemplateId !== null}
+                />
+                <span>Запустить Парето-оптимизацию</span>
+              </label>
+            </div>
+
+            {runRetrotest && (
               <div className="demo-split-picker">
                 <span className="field-label">Схема ретро-теста:</span>
                 <div
@@ -263,26 +504,49 @@ export function ProjectsPage({
             <div className="empty-state">
               Демо-шаблоны не найдены. Создайте пустой проект ниже.
             </div>
+          ) : filteredTemplates.length === 0 ? (
+            <div className="demo-empty-filter" role="status">
+              <div className="demo-empty-filter-title">
+                По текущим фильтрам шаблоны не найдены
+              </div>
+              <div className="demo-empty-filter-sub">
+                Измените поисковый запрос, источник данных или выберите другую вертикаль.
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={handleResetFilters}
+              >
+                Сбросить фильтры
+              </button>
+            </div>
           ) : (
             <div className="demo-grid">
-              {demoTemplates.map((tpl) => {
+              {filteredTemplates.map((tpl) => {
                 const isLaunching = launchingTemplateId === tpl.template_id;
                 const isOpenDataset = tpl.data_provenance === "open_real_lab";
+                const verticalBadgeLabel =
+                  tpl.vertical_label_ru.trim().length > 0
+                    ? tpl.vertical_label_ru
+                    : getVerticalLabel(tpl.vertical);
+                const hasNormNote = tpl.normalization_note.trim().length > 0;
+
                 return (
-                  <article key={tpl.template_id} className="demo-card">
-                    <div className="demo-card-meta">
+                  <article
+                    key={tpl.template_id}
+                    className={`demo-card ${isLaunching ? "is-launching" : ""}`}
+                  >
+                    <div className="demo-card-badges">
                       {isOpenDataset ? (
-                        <span className="chip chip-pass">
-                          Открытый датасет · {tpl.license}
-                        </span>
+                        <span className="chip chip-pass">Открытый датасет</span>
                       ) : (
-                        <span className="chip chip-warn">
-                          Учебный кейс (синтетика)
-                        </span>
+                        <span className="chip chip-warn">Учебный кейс</span>
                       )}
-                      <span className="demo-card-vertical">
-                        {getVerticalLabel(tpl.vertical)}
-                      </span>
+                      <span className="chip chip-accent">{verticalBadgeLabel}</span>
+                      <span className="chip chip-mono">{tpl.license}</span>
+                      {tpl.has_forbidden_pairs && (
+                        <span className="chip chip-err">Запретная пара</span>
+                      )}
                     </div>
 
                     <div className="demo-card-head">
@@ -297,62 +561,93 @@ export function ProjectsPage({
 
                     <div className="demo-card-specs">
                       <div className="demo-spec-item">
-                        <span className="demo-spec-label">Замесов</span>
+                        <span className="demo-spec-label">Замесы</span>
                         <span className="demo-spec-value mono">
                           {tpl.n_batches_demo}
                           {tpl.n_batches_full !== tpl.n_batches_demo && (
                             <span className="demo-spec-sub">
-                              {" "}
-                              / {tpl.n_batches_full}
+                              /{tpl.n_batches_full}
                             </span>
                           )}
                         </span>
                       </div>
                       <div className="demo-spec-item">
-                        <span className="demo-spec-label">Компонентов</span>
+                        <span className="demo-spec-label">Сырьё</span>
                         <span className="demo-spec-value mono">
-                          {tpl.ingredient_count}
+                          {tpl.ingredient_count} комп.
                         </span>
                       </div>
                       <div className="demo-spec-item">
-                        <span className="demo-spec-label">Целей</span>
+                        <span className="demo-spec-label">Цели</span>
                         <span className="demo-spec-value mono">
                           {tpl.target_names.length}
                         </span>
                       </div>
-                      {tpl.has_forbidden_pairs && (
-                        <span className="chip chip-warn">Запрещённые пары</span>
-                      )}
                     </div>
 
                     {tpl.target_names.length > 0 && (
-                      <div className="chip-group" aria-label="Целевые показатели">
+                      <div className="demo-targets-row" aria-label="Целевые показатели">
                         {tpl.target_names.map((targetName) => (
-                          <span key={targetName} className="chip chip-mono">
+                          <span
+                            key={targetName}
+                            className="chip chip-mono demo-target-chip"
+                          >
                             {targetName}
                           </span>
                         ))}
                       </div>
                     )}
 
-                    {tpl.highlights.length > 0 && (
-                      <ul className="demo-card-highlights">
-                        {tpl.highlights.map((item) => (
-                          <li key={item}>{item}</li>
+                    {hasNormNote && (
+                      <details className="demo-norm-details">
+                        <summary
+                          className="demo-norm-summary"
+                          title={tpl.normalization_note}
+                        >
+                          <span className="demo-norm-label">Нормализация:</span>{" "}
+                          <span className="demo-norm-preview">
+                            {tpl.normalization_note}
+                          </span>
+                        </summary>
+                        <div className="demo-norm-body">
+                          <p className="demo-norm-text">{tpl.normalization_note}</p>
+                          {tpl.highlights.length > 0 && (
+                            <ul className="demo-card-highlights">
+                              {tpl.highlights.map((item) => (
+                                <li key={item}>{item}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      </details>
+                    )}
+
+                    {tpl.tags.length > 0 && (
+                      <div className="demo-tags-row" aria-label="Теги кейса">
+                        {tpl.tags.map((tag) => (
+                          <span key={tag} className="demo-tag-chip">
+                            {tag}
+                          </span>
                         ))}
-                      </ul>
+                      </div>
                     )}
 
                     <div className="demo-card-footer">
-                      <span className="mono demo-card-id">{tpl.template_id}</span>
                       <button
                         type="button"
-                        className="btn btn-primary btn-sm"
+                        className="btn btn-primary btn-sm demo-launch-btn"
                         disabled={launchingTemplateId !== null}
                         aria-busy={isLaunching}
                         onClick={() => void handleLaunchDemo(tpl)}
                       >
-                        {isLaunching ? "Развертывание..." : "Развернуть проект"}
+                        {isLaunching && (
+                          <span className="btn-spinner" aria-hidden="true" />
+                        )}
+                        <span>
+                          {isLaunching
+                            ? "Развертывание..."
+                            : "Развернуть демо в 1 клик"}
+                        </span>
                       </button>
                     </div>
                   </article>

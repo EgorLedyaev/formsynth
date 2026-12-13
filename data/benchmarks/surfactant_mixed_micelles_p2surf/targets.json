@@ -1,0 +1,18 @@
+[
+  {
+    "property_name": "log10(ККМ, мкмоль/л)",
+    "unit": "log10(мкМ)",
+    "min_limit": null,
+    "max_limit": 2.5,
+    "direction": "minimize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость сырья",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": 650000.0,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from ml_core.compute.colab_api import ColabApiComputeBackend, ColabRuntimeSpec
 from ml_core.compute.colab_remote import ColabRemoteBackend
 from ml_core.compute.gpu_worker import GPUWorkerBackend
 from ml_core.compute.local_cpu import LocalCPUBackend
@@ -21,11 +22,13 @@ def get_compute_backend(
     colab_worker_url: str | None = None,
     colab_worker_token: str | None = None,
     colab_timeout_seconds: float | None = None,
+    colab_gpu_accelerator: str = "T4",
 ) -> ComputeBackend:
     """Instantiate a ComputeBackend from explicit arguments or environment variables.
 
     Environment variables read when arguments are omitted:
-    - ``COMPUTE_BACKEND`` (default: ``local_cpu``)
+    - ``COMPUTE_BACKEND`` (default: ``local_cpu``; supports ``local_cpu``,
+      ``colab_remote``, ``colab_api``, ``gpu_worker``)
     - ``COLAB_WORKER_URL``
     - ``COLAB_WORKER_TOKEN``
     - ``COLAB_TIMEOUT_SECONDS`` (default: ``180``)
@@ -37,10 +40,18 @@ def get_compute_backend(
     )
     resolved_str = (raw_backend or DEFAULT_COMPUTE_BACKEND.value).strip().lower()
 
+    if resolved_str == "colab_api":
+        return ColabApiComputeBackend(
+            spec=ColabRuntimeSpec(
+                variant="VARIANT_GPU",
+                accelerator=colab_gpu_accelerator,
+            )
+        )
+
     try:
         resolved = ComputeBackendType(resolved_str)
     except ValueError as exc:
-        valid_values = ", ".join(item.value for item in ComputeBackendType)
+        valid_values = ", ".join([*(item.value for item in ComputeBackendType), "colab_api"])
         raise ComputeBackendError(
             f"Unsupported COMPUTE_BACKEND '{resolved_str}'. Expected one of: {valid_values}."
         ) from exc

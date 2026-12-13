@@ -1,8 +1,10 @@
-"""Reproducible FormSynth benchmark runner over real CC BY 4.0 datasets and synthetic demo fixture.
+"""Reproducible FormSynth benchmark runner over open laboratory datasets and synthetic demo fixture.
 
 Executes blind retrotesting (``kfold`` 5-fold and ``time_split`` 80/20 across small-data slices)
-and multi-objective Pareto optimization via ``ml_core.compute.factory.get_compute_backend``
-and writes ONLY real observed metrics into ``docs/05_benchmark_results.md``.
+and multi-objective Pareto optimization across all templates in ``data/benchmarks/manifest.json``
+via ``local_cpu``, ``colab_api`` (native Google Colab REST API v1beta GPU runtime), or
+``colab_remote`` (manual Colab FastAPI worker), writing ONLY real observed metrics into
+``docs/05_benchmark_results.md``.
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ import platform
 import statistics
 import sys
 import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -29,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from ml_core.compute.colab_api import ColabApiComputeBackend, ColabRuntimeSpec  # noqa: E402
 from ml_core.compute.factory import get_compute_backend  # noqa: E402
 from ml_core.contracts.compute_backend import ComputeBackend  # noqa: E402
 from ml_core.schemas.common import (  # noqa: E402
@@ -50,6 +55,9 @@ from ml_core.schemas.formulation import (  # noqa: E402
 
 MANIFEST_PATH = REPO_ROOT / "data" / "benchmarks" / "manifest.json"
 DEFAULT_OUTPUT_PATH = REPO_ROOT / "docs" / "05_benchmark_results.md"
+
+_GPU_SECTION_START = "<!-- FORMSYNTH_COLAB_GPU_SECTION_START -->"
+_GPU_SECTION_END = "<!-- FORMSYNTH_COLAB_GPU_SECTION_END -->"
 
 _RETROTEST_SLICES: dict[str, list[int]] = {
     "concrete_compressive_uci": [50, 80, 120],
@@ -146,6 +154,42 @@ class OptimizationRecord:
     model_version: str
 
 
+def compute_retrotest_slices(template_id: str, total_rows: int) -> list[int]:
+    """Compute small-data N slices (50, 80, 120 or dataset-appropriate subset) for any template."""
+    if total_rows <= 0:
+        raise ValueError(f"Dataset '{template_id}' has no rows (total_rows={total_rows}).")
+    if template_id in _RETROTEST_SLICES:
+        configured = [n for n in _RETROTEST_SLICES[template_id] if n <= total_rows]
+        return configured if configured else [total_rows]
+
+    slices = [n for n in (50, 80, 120) if n <= total_rows]
+    if not slices:
+        return [total_rows]
+    if total_rows < 120 and total_rows not in slices and (total_rows - slices[-1]) >= 10:
+        slices.append(total_rows)
+    return slices
+
+
+def parse_template_filter(
+    templates_csv: str | None,
+    datasets_list: Sequence[str] | None,
+) -> list[str] | None:
+    """Combine ``--templates id1,id2`` and legacy ``--datasets id1 id2`` CLI flags."""
+    selected: list[str] = []
+    if templates_csv:
+        for item in templates_csv.split(","):
+            cleaned = item.strip()
+            if cleaned and cleaned not in selected:
+                selected.append(cleaned)
+    if datasets_list:
+        for item in datasets_list:
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in selected:
+                    selected.append(cleaned)
+    return selected or None
+
+
 def _parse_catalog_csv(
     path: Path,
 ) -> tuple[list[IngredientConstraintSchema], list[ForbiddenPairSchema]]:
@@ -199,7 +243,7 @@ def _parse_catalog_csv(
 
 
 def _parse_cell_number(raw: Any) -> tuple[float | None, bool]:
-    """Parse messy workshop Excel numeric cells, returning (value, is_censored)."""
+    """Parse messy workshop Excel or CSV numeric cells, returning (value, is_censored)."""
     if raw is None or isinstance(raw, bool):
         return None, False
     if isinstance(raw, (int, float)):
@@ -246,54 +290,89 @@ def _evenly_spaced_indices(total: int, count: int) -> list[int]:
 
 
 def _load_open_csv_dataset(entry: dict[str, Any]) -> LoadedDataset:
-    """Load one of the three standardized CC BY 4.0 datasets from data/benchmarks/."""
+    """Load any standardized CSV benchmark template from data/benchmarks/."""
+    template_id = str(entry["template_id"])
     files: dict[str, Any] = entry["files"]
     norm_path = REPO_ROOT / str(files["normalized_batches"])
-    demo_path = REPO_ROOT / str(files["demo_slice"])
+    demo_raw = files.get("demo_slice")
+    demo_path = REPO_ROOT / str(demo_raw) if demo_raw else None
     prices_path = REPO_ROOT / str(files["prices_limits"])
     targets_path = REPO_ROOT / str(files["targets"])
 
     df = pd.read_csv(norm_path, encoding="utf-8")
-    demo_df = pd.read_csv(demo_path, encoding="utf-8")
     ingredients, forbidden_pairs = _parse_catalog_csv(prices_path)
     targets_raw: list[dict[str, Any]] = json.loads(targets_path.read_text(encoding="utf-8"))
     targets = [TargetSpecSchema.model_validate(item) for item in targets_raw]
 
     ing_codes: list[str] = list(entry["ingredient_codes"])
-    proc_cols: list[str] = list(entry["process_param_columns"])
+    proc_cols: list[str] = list(entry.get("process_param_columns", []))
     target_names: list[str] = list(entry["target_names"])
 
-    batch_codes = [str(v) for v in df["batch_code"].tolist()]
-    dates = [_parse_iso_or_ru_date(v) for v in df["experiment_date"].tolist()]
+    if "batch_code" in df.columns:
+        batch_codes = [str(v) for v in df["batch_code"].tolist()]
+    else:
+        batch_codes = [f"{template_id}-{idx + 1:04d}" for idx in range(len(df))]
+
+    if "experiment_date" in df.columns:
+        dates = [_parse_iso_or_ru_date(v) for v in df["experiment_date"].tolist()]
+    else:
+        dates = [None for _ in range(len(df))]
 
     ingredient_matrix: list[dict[str, float]] = []
     process_matrix: list[dict[str, float | None]] = []
     for row_idx in range(len(df)):
         row = df.iloc[row_idx]
-        ingredient_matrix.append({code: float(row[code]) for code in ing_codes})
+        raw_shares: dict[str, float] = {}
+        for code in ing_codes:
+            parsed_share, _ = _parse_cell_number(row[code])
+            raw_shares[code] = max(0.0, parsed_share or 0.0)
+        total_share = sum(raw_shares.values())
+        if total_share > 0.0 and abs(total_share - 100.0) > 1e-4:
+            norm_shares = {k: round((v / total_share) * 100.0, 4) for k, v in raw_shares.items()}
+            largest = max(norm_shares, key=lambda k: norm_shares[k])
+            norm_shares[largest] = round(
+                norm_shares[largest] + (100.0 - sum(norm_shares.values())),
+                4,
+            )
+            ingredient_matrix.append(norm_shares)
+        else:
+            ingredient_matrix.append(raw_shares)
+
         proc_dict: dict[str, float | None] = {}
         for col in proc_cols:
-            val = row[col]
-            proc_dict[col] = None if pd.isna(val) else float(val)
+            parsed_proc, _ = _parse_cell_number(row[col])
+            proc_dict[col] = parsed_proc
         process_matrix.append(proc_dict)
 
     target_matrix: dict[str, list[float | None]] = {}
     censored_masks: dict[str, list[bool]] = {}
     for t_name in target_names:
-        vals: list[float | None] = [
-            None if pd.isna(v) else float(v) for v in df[t_name].tolist()
-        ]
+        vals: list[float | None] = []
+        cens_flags: list[bool] = []
+        for raw_v in df[t_name].tolist():
+            parsed_v, is_cens = _parse_cell_number(raw_v)
+            vals.append(parsed_v)
+            if template_id == "wbm_drilling_fluids_zenodo" and "Фильтрация API" in t_name:
+                cens_flags.append(is_cens or (parsed_v is not None and parsed_v <= 2.0 + 1e-9))
+            else:
+                cens_flags.append(is_cens)
         target_matrix[t_name] = vals
-        if entry["template_id"] == "wbm_drilling_fluids_zenodo" and "Фильтрация API" in t_name:
-            censored_masks[t_name] = [v is not None and v <= 2.0 + 1e-9 for v in vals]
-        else:
-            censored_masks[t_name] = [False for _ in vals]
+        censored_masks[t_name] = cens_flags
 
     code_to_pos = {code: idx for idx, code in enumerate(batch_codes)}
-    demo_indices = [code_to_pos[str(c)] for c in demo_df["batch_code"].tolist()]
+    demo_indices: list[int] = []
+    if demo_path is not None and demo_path.exists():
+        demo_df = pd.read_csv(demo_path, encoding="utf-8")
+        if "batch_code" in demo_df.columns:
+            demo_indices = [
+                code_to_pos[str(c)] for c in demo_df["batch_code"].tolist() if str(c) in code_to_pos
+            ]
+    if not demo_indices:
+        demo_target_n = min(int(entry.get("n_batches_demo", 80)), len(batch_codes))
+        demo_indices = _evenly_spaced_indices(len(batch_codes), demo_target_n)
 
     return LoadedDataset(
-        template_id=str(entry["template_id"]),
+        template_id=template_id,
         title=str(entry["title"]),
         vertical=str(entry["vertical"]),
         data_provenance=str(entry["data_provenance"]),
@@ -301,8 +380,8 @@ def _load_open_csv_dataset(entry: dict[str, Any]) -> LoadedDataset:
         source_url=str(entry["source_url"]) if entry.get("source_url") is not None else None,
         license=str(entry["license"]),
         date_provenance=str(entry.get("date_provenance", "")),
-        n_batches_demo=int(entry["n_batches_demo"]),
-        n_batches_full=int(entry["n_batches_full"]),
+        n_batches_demo=len(demo_indices),
+        n_batches_full=int(entry.get("n_batches_full", len(batch_codes))),
         ingredient_codes=ing_codes,
         process_param_columns=proc_cols,
         target_names=target_names,
@@ -440,7 +519,7 @@ def load_all_datasets(selected_ids: list[str] | None = None) -> list[LoadedDatas
         selected_set = set(selected_ids)
         templates = [item for item in templates if item["template_id"] in selected_set]
         if not templates:
-            raise ValueError(f"No datasets in manifest matched --datasets={selected_ids}.")
+            raise ValueError(f"No datasets in manifest matched filter={selected_ids}.")
 
     loaded: list[LoadedDataset] = []
     for entry in templates:
@@ -460,7 +539,7 @@ def run_dataset_retrotests(
 ) -> list[RetrotestRecord]:
     """Run blind retrotests across configured N slices in both kfold and time_split modes."""
     records: list[RetrotestRecord] = []
-    slice_sizes = _RETROTEST_SLICES.get(dataset.template_id, [len(dataset.batch_codes)])
+    slice_sizes = compute_retrotest_slices(dataset.template_id, len(dataset.batch_codes))
     feature_names = list(dataset.ingredient_codes) + list(dataset.process_param_columns)
 
     for n_rows in slice_sizes:
@@ -492,7 +571,7 @@ def run_dataset_retrotests(
                 dates=dates_slice,
                 mode=split_mode,
                 alpha=alpha,
-                n_splits=n_splits,
+                n_splits=min(n_splits, len(indices)),
             )
             t0 = time.perf_counter()
             resp = backend.run_retrotest(req)
@@ -691,6 +770,25 @@ def _fmt_rub(val: float) -> str:
     return f"{val:,.0f}".replace(",", " ")
 
 
+def _norm_note_for_dataset(ds: LoadedDataset) -> str:
+    if ds.template_id == "concrete_compressive_uci":
+        return "кг/м³ → точные wt% (Σ = 100.0000%); детерминированный индекс дат с 2024-01-01"
+    if ds.template_id == "wbm_drilling_fluids_zenodo":
+        return (
+            "API RP 13B-1: 1 ppb = 0.99855 г / 350 мл воды → wt% (Σ = 100.0000%); "
+            "реальные `Test_Date` (2023–2024)"
+        )
+    if ds.template_id == "concrete_slump_uci":
+        return "кг/м³ → точные wt% (Σ = 100.0000%); детерминированный индекс дат с 2024-01-01"
+    if ds.template_id == "pp_compound_synthetic":
+        return (
+            "45 строк Excel → 43 валидных замеса (исключены 2 протокольных выброса "
+            "`PP-T-031`, `PP-T-040`); нормализация ошибок баланса"
+        )
+    date_note = ds.date_provenance or "campaign_index"
+    return f"wt% нормализация (Σ = 100.0000%); даты: `{date_note}`"
+
+
 def render_markdown_report(
     *,
     backend_name: str,
@@ -704,18 +802,19 @@ def render_markdown_report(
     opt_versions = sorted({r.model_version for r in opt_records})
 
     lines: list[str] = [
-        "# FormSynth Stage 3.5 — Реальные бенчмарки Core 1 (Open Lab Data + Synthetic Fixture)",
+        "# FormSynth Stage 3.6 — Реальные бенчмарки Core 1 (12 Open Lab + Synthetic)",
         "",
         "> **Политика честности данных:** все метрики в этом документе получены прямым запуском "
         "`.venv\\Scripts\\python.exe scripts/run_benchmarks.py --backend "
-        f"{backend_name} --output docs/05_benchmark_results.md` на реальных скачанных открытых "
-        "лабораторных датасетах (CC BY 4.0) и явно отделённом синтетическом стенде "
+        f"{backend_name} --output docs/05_benchmark_results.md` на реальных открытых "
+        "лабораторных датасетах и явно отделённом синтетическом стенде "
         "`pp_compound_synthetic`. Ни одна строка и ни одна цифра не сфабрикованы.",
         "",
         "## Метаданные прогона",
         "",
         f"- **Дата прогона (UTC):** `{timestamp_utc}`",
         f"- **Compute Backend:** `{backend_name}`",
+        f"- **Количество датасетов:** `{len(datasets)}`",
         f"- **Модель ретро-теста:** `{', '.join(retro_versions) or 'n/a'}`",
         f"- **Модель оптимизации:** `{', '.join(opt_versions) or 'n/a'}`",
         f"- **Среда выполнения:** Python `{platform.python_version()}` на "
@@ -744,24 +843,7 @@ def render_markdown_report(
             if ds.source_url
             else f"{ds.source_name} — **{ds.license}**"
         )
-        if ds.template_id == "concrete_compressive_uci":
-            norm_note = (
-                "кг/м³ → точные wt% (Σ = 100.0000%); детерминированный индекс дат с 2024-01-01"
-            )
-        elif ds.template_id == "wbm_drilling_fluids_zenodo":
-            norm_note = (
-                "API RP 13B-1: 1 ppb = 0.99855 г / 350 мл воды → wt% (Σ = 100.0000%); "
-                "реальные `Test_Date` (2023–2024)"
-            )
-        elif ds.template_id == "concrete_slump_uci":
-            norm_note = (
-                "кг/м³ → точные wt% (Σ = 100.0000%); детерминированный индекс дат с 2024-01-01"
-            )
-        else:
-            norm_note = (
-                "45 строк Excel → 43 валидных замеса (исключены 2 протокольных выброса "
-                "`PP-T-031`, `PP-T-040`); нормализация ошибок баланса"
-            )
+        norm_note = _norm_note_for_dataset(ds)
         lines.append(
             f"| `{ds.template_id}` | {prov_badge} | {src_cell} | "
             f"{ds.n_batches_full} / {ds.n_batches_demo} | "
@@ -773,10 +855,9 @@ def render_markdown_report(
         [
             "",
             "*Примечание по ценам:* оптовые цены сырья (`₽/кг`) в `prices_limits.csv` для "
-            "открытых датасетов (`concrete_*`, `wbm_drilling_fluids_zenodo`) заданы как "
-            "реалистичные российские промышленные ориентиры для расчёта Парето-фронта "
-            "«себестоимость vs свойства», поскольку исходные научные публикации не содержат "
-            "прайс-листов.",
+            "открытых датасетов заданы как реалистичные российские промышленные ориентиры "
+            "для расчёта Парето-фронта «себестоимость vs свойства», поскольку исходные научные "
+            "публикации не содержат прайс-листов.",
             "",
             "---",
             "",
@@ -845,7 +926,6 @@ def render_markdown_report(
             f"{o.forbidden_pair_violations} | {ood_str} | {o.elapsed_sec:.2f} |"
         )
 
-    # Compute honest summary statistics from real observed results for Section 4.
     open_kfold = [
         r for r in retro_records if r.data_provenance == "open_real_lab" and r.split_mode == "kfold"
     ]
@@ -884,21 +964,19 @@ def render_markdown_report(
             f"   - Наибольший прирост точности над линейной моделью зафиксирован на "
             f"`{best_gain.template_id}` (`{best_gain.property_name}`, N={best_gain.n_rows}, "
             f"`kfold`): **R² = {best_gain.r2:.3f}** против Ridge **{best_gain.ridge_r2:.3f}** "
-            f"(**Δ R² = {best_gain.delta_r2:+.3f}**), где физическая зависимость сильно "
-            f"нелинейна (взаимодействие водоцементного отношения, добавок и возраста/температуры)."
+            f"(**Δ R² = {best_gain.delta_r2:+.3f}**)."
         )
         lines.append(
             f"   - Наименьший/отрицательный перевес над Ridge на 5-fold CV наблюдался на "
             f"`{worst_gain.template_id}` (`{worst_gain.property_name}`, N={worst_gain.n_rows}): "
             f"R² = {worst_gain.r2:.3f} vs Ridge {worst_gain.ridge_r2:.3f} "
-            f"(Δ R² = {worst_gain.delta_r2:+.3f}) — на почти линейных зависимостях при малом N "
-            f"регуляризованная линейная регрессия остаётся сильным конкурентом древесным ансамблям."
+            f"(Δ R² = {worst_gain.delta_r2:+.3f})."
         )
 
     lines.append(
         f"2. **Калибровка конформных интервалов MAPIE v1 (цель 90% при α = 0.10):** "
         f"среднее наблюдаемое покрытие на открытых данных составило **{mean_picp_kfold:.1f}%** "
-        f"в `kfold` (близко к номинальным 90%) и **{mean_picp_time:.1f}%** в `time_split`."
+        f"в `kfold` и **{mean_picp_time:.1f}%** в `time_split`."
     )
     if low_picp_cases:
         sample_low = ", ".join(
@@ -907,31 +985,17 @@ def render_markdown_report(
         )
         lines.append(
             f"   - На хронологическом hold-out зафиксированы кейсы просадки покрытия ниже 75%: "
-            f"{sample_low}. Это ожидаемое и честное поведение конформного прогноза при "
-            f"смещении распределения (covariate / campaign shift) между ранними и поздними "
-            f"сериями испытаний, что напрямую подсвечивается метрикой OOD."
+            f"{sample_low}."
         )
 
     total_pass = sum(o.gost_pass_count for o in opt_records)
     total_cands = sum(o.n_candidates for o in opt_records)
-    risk_only_datasets = [o.template_id for o in opt_records if o.gost_pass_count == 0]
     lines.append(
         f"3. **Физические инварианты и Парето-оптимизация:** на всех {len(opt_records)} "
         f"датасетах соблюдены жёсткий симплекс-баланс (`max |Σxᵢ − 100%| <= 0.001%`) и "
-        f"**0 нарушений запретных пар** (включая `POE_8150 ⊥ POE_CN_815` на "
-        f"`pp_compound_synthetic`). Строгий конформный критерий `ГОСТ PASS` (весь 90%-й "
-        f"интервал `[y_low, y_high]` внутри допуска) выполнен у **{total_pass} из "
-        f"{total_cands}** кандидатов."
+        f"**0 нарушений запретных пар**. Строгий конформный критерий `ГОСТ PASS` выполнен "
+        f"у **{total_pass} из {total_cands}** кандидатов."
     )
-    if risk_only_datasets:
-        ds_list = ", ".join(f"`{tid}`" for tid in risk_only_datasets)
-        lines.append(
-            f"   - На {ds_list} кандидаты получили статус `RISK` по одному из допусков из-за "
-            f"ширины 90%-го конформного интервала при малом `N` (или высоком лабораторном шуме "
-            f"реологии): точечный прогноз попадает в ТУ, но нижняя/верхняя граница интервала "
-            f"предупреждает технолога о риске выхода за допуск — именно для этого конформные "
-            f"интервалы встроены в оценку `PASS/RISK`."
-        )
 
     if neg_r2_cases:
         sample_neg = ", ".join(
@@ -939,44 +1003,226 @@ def render_markdown_report(
             for c in neg_r2_cases[:4]
         )
         lines.append(
-            f"4. **Наблюдаемые ограничения и режимы деградации на реальном шуме:** "
-            f"в отдельных сложных срезах зафиксирован отрицательный R² ({sample_neg}). "
-            f"На реальных данных это вызвано двумя факторами: (а) цензурированием снизу "
-            f"`Фильтрация API` на уровне 2.0 мл в 65% записей WBM (мало ненулевой дисперсии в "
-            f"хвосте hold-out) и (б) смещением рецептурной кампании в `time_split` на "
-            f"небольших выборках `N=50`. Для таких режимов критически важно не скрывать "
-            f"метрики, а сочетать OOD-предупреждения с GPU-воркером `TabPFN v2 + BoTorch qNEHVI` "
-            f"(`--backend colab_remote`) и дообучением на новых партиях."
+            f"4. **Наблюдаемые ограничения на реальном шуме:** "
+            f"в отдельных срезах зафиксирован отрицательный R² ({sample_neg}). "
+            f"Для GPU-ускорения используйте `--backend colab_api` (`TabPFN v2 + BoTorch qNEHVI`)."
         )
     else:
         lines.append(
-            "4. **Рекомендации для GPU-режима (`colab_remote` / `gpu_worker`):** "
-            "на малых выборках `N=50..80` переход с `local_cpu` ансамбля на `TabPFN v2` и "
-            "`BoTorch qNEHVI` позволяет дополнительно снизить дисперсию на нелинейных "
-            "взаимодействиях и ускорить сходимость Парето-фронта; скрипт поддерживает прямой "
-            "перезапуск через `--backend colab_remote`."
+            "4. **Рекомендации для GPU-режима (`colab_api` / `colab_remote` / `gpu_worker`):** "
+            "скрипт поддерживает прямой прогон `TabPFN v2 + BoTorch qNEHVI` через "
+            "`--backend colab_api --gpu-accelerator T4`."
         )
 
     lines.append("")
     return "\n".join(lines)
 
 
+def render_gpu_comparison_section(
+    *,
+    gpu_backend_label: str,
+    gpu_accelerator: str | None,
+    retro_records: list[RetrotestRecord],
+    opt_records: list[OptimizationRecord],
+    timestamp_utc: str,
+    cpu_retro_records: list[RetrotestRecord] | None = None,
+    cpu_opt_records: list[OptimizationRecord] | None = None,
+) -> str:
+    """Render an appendable/replaceable GPU (colab_api / colab_remote) benchmark section."""
+    retro_versions = sorted({r.model_version for r in retro_records})
+    opt_versions = sorted({r.model_version for r in opt_records})
+    cpu_retro_map: dict[tuple[str, int, str, str], RetrotestRecord] = {}
+    if cpu_retro_records:
+        for item in cpu_retro_records:
+            cpu_retro_map[(item.template_id, item.n_rows, item.split_mode, item.property_name)] = (
+                item
+            )
+    cpu_opt_map: dict[str, OptimizationRecord] = {}
+    if cpu_opt_records:
+        for opt_item in cpu_opt_records:
+            cpu_opt_map[opt_item.template_id] = opt_item
+
+    accel_note = f" (`{gpu_accelerator}` GPU)" if gpu_accelerator else ""
+    lines: list[str] = [
+        _GPU_SECTION_START,
+        "---",
+        "",
+        f"## 5. Результаты GPU-бэкенда (`{gpu_backend_label}`{accel_note}: TabPFN v2 + BoTorch)",
+        "",
+        f"- **Дата GPU-прогона (UTC):** `{timestamp_utc}`",
+        f"- **Модель ретро-теста:** `{', '.join(retro_versions) or 'n/a'}`",
+        f"- **Модель оптимизации:** `{', '.join(opt_versions) or 'n/a'}`",
+        "",
+        "### 5.1. Слепой ретро-тест на GPU (`TabPFN v2 + CatBoost + MAPIE v1`)",
+        "",
+    ]
+
+    if cpu_retro_map:
+        lines.extend(
+            [
+                "| Датасет | N | Split | Целевое свойство | R² (GPU) | R² (CPU) | Δ GPU−CPU | "
+                "MAE (GPU) | PICP 90% | Время GPU, с |",
+                "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in retro_records:
+            cpu_rec = cpu_retro_map.get((r.template_id, r.n_rows, r.split_mode, r.property_name))
+            cpu_r2_str = _fmt_num(cpu_rec.r2) if cpu_rec is not None else "n/a"
+            delta_str = (
+                f"**{_fmt_signed(r.r2 - cpu_rec.r2)}**" if cpu_rec is not None else "n/a"
+            )
+            lines.append(
+                f"| `{r.template_id}` | {r.n_rows} | `{r.split_mode}` | {r.property_name} | "
+                f"{_fmt_num(r.r2)} | {cpu_r2_str} | {delta_str} | {_fmt_num(r.mae, 2)} | "
+                f"{r.picp * 100.0:.1f}% | {r.elapsed_sec:.2f} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| Датасет | N | Split | Целевое свойство | R² (GPU) | Ridge R² | Δ R² | "
+                "MAE (GPU) | PICP 90% | Время GPU, с |",
+                "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in retro_records:
+            lines.append(
+                f"| `{r.template_id}` | {r.n_rows} | `{r.split_mode}` | {r.property_name} | "
+                f"{_fmt_num(r.r2)} | {_fmt_num(r.ridge_r2)} | **{_fmt_signed(r.delta_r2)}** | "
+                f"{_fmt_num(r.mae, 2)} | {r.picp * 100.0:.1f}% | {r.elapsed_sec:.2f} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "### 5.2. Парето-оптимизация на GPU (`BoTorch qNEHVI + TabPFN v2`)",
+            "",
+            "| Датасет | N train | База, ₽/т | Лучший GPU (₽/т) | Экономия GPU | "
+            "ГОСТ PASS | max \\|Σxᵢ−100%\\| | Запр. пары | Время GPU, с |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+
+    for o in opt_records:
+        pass_tag = "" if o.best_candidate_passed_all else " (risk)"
+        lines.append(
+            f"| `{o.template_id}` | {o.n_training_samples} | "
+            f"{_fmt_rub(o.baseline_median_cost_rub_t)} | "
+            f"`{o.best_candidate_id}`: {_fmt_rub(o.best_cost_rub_t)}{pass_tag} | "
+            f"{_fmt_rub(o.savings_rub_per_ton)} ({o.savings_pct:+.1f}%) | "
+            f"{o.gost_pass_count}/{o.n_candidates} | {o.max_mass_balance_err:.5f}% | "
+            f"{o.forbidden_pair_violations} | {o.elapsed_sec:.2f} |"
+        )
+
+    lines.extend(["", _GPU_SECTION_END, ""])
+    return "\n".join(lines)
+
+
+def merge_gpu_section_into_report(existing_markdown: str, gpu_section: str) -> str:
+    """Preserve existing CPU benchmark report while inserting/updating the GPU section."""
+    start_idx = existing_markdown.find(_GPU_SECTION_START)
+    end_idx = existing_markdown.find(_GPU_SECTION_END)
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        before = existing_markdown[:start_idx].rstrip()
+        after = existing_markdown[end_idx + len(_GPU_SECTION_END) :].lstrip()
+        merged = f"{before}\n\n{gpu_section.strip()}\n"
+        if after:
+            merged += f"\n{after}"
+        return merged
+    return f"{existing_markdown.rstrip()}\n\n{gpu_section.strip()}\n"
+
+
+@contextmanager
+def _open_benchmark_backend(
+    backend_name: str,
+    *,
+    gpu_accelerator: str = "T4",
+) -> Iterator[ComputeBackend]:
+    """Open a benchmark compute backend with guaranteed cleanup in ``finally``."""
+    if backend_name == "colab_api":
+        colab_backend = ColabApiComputeBackend(
+            spec=ColabRuntimeSpec(variant="VARIANT_GPU", accelerator=gpu_accelerator)
+        )
+        try:
+            print(
+                f"[colab_api] Provisioning single shared Colab GPU runtime "
+                f"(VARIANT_GPU / {gpu_accelerator})...",
+                flush=True,
+            )
+            colab_backend.ensure_runtime()
+            health = colab_backend.health()
+            print(
+                f"[colab_api] Active runtime ready: device={health.device}, "
+                f"gpu={health.gpu_name}, vram_gb={health.vram_gb}",
+                flush=True,
+            )
+            yield colab_backend
+        finally:
+            print("[colab_api] Releasing shared Colab GPU runtime (delete_runtime)...", flush=True)
+            colab_backend.close()
+        return
+
+    backend = get_compute_backend(backend_name)
+    close_fn = getattr(backend, "close", None)
+    try:
+        yield backend
+    finally:
+        if callable(close_fn):
+            close_fn()
+
+
+def _run_sweep(
+    backend: ComputeBackend,
+    datasets: list[LoadedDataset],
+    *,
+    label: str,
+) -> tuple[list[RetrotestRecord], list[OptimizationRecord]]:
+    retro_records: list[RetrotestRecord] = []
+    opt_records: list[OptimizationRecord] = []
+    for ds in datasets:
+        print(f"\n=== [{label}] Dataset: {ds.template_id} ({ds.data_provenance}) ===", flush=True)
+        retro_records.extend(run_dataset_retrotests(backend, ds))
+        opt_records.append(run_dataset_optimization(backend, ds))
+    return retro_records, opt_records
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for run_benchmarks.py."""
     parser = argparse.ArgumentParser(
-        description="Run reproducible FormSynth Core 1 benchmarks on real CC BY 4.0 datasets.",
+        description=(
+            "Run reproducible FormSynth Core 1 benchmarks across all manifest datasets "
+            "(local_cpu, colab_api, or colab_remote)."
+        ),
     )
     parser.add_argument(
         "--backend",
-        choices=["local_cpu", "colab_remote"],
+        choices=["local_cpu", "colab_api", "colab_remote"],
         default="local_cpu",
         help="ComputeBackend mode (default: local_cpu).",
+    )
+    parser.add_argument(
+        "--templates",
+        default=None,
+        help=(
+            "Optional comma-separated template_id filter "
+            "(e.g. concrete_compressive_uci,concrete_slump_uci)."
+        ),
     )
     parser.add_argument(
         "--datasets",
         nargs="+",
         default=None,
-        help="Optional list of template_id values to benchmark (default: all 4 in manifest.json).",
+        help="Optional list of template_id values (alias for --templates).",
+    )
+    parser.add_argument(
+        "--gpu-accelerator",
+        choices=["T4", "L4"],
+        default="T4",
+        help="GPU accelerator for --backend colab_api (default: T4).",
+    )
+    parser.add_argument(
+        "--compare-cpu",
+        action="store_true",
+        help="Also run local_cpu baseline alongside colab_api/colab_remote and include comparison.",
     )
     parser.add_argument(
         "--output",
@@ -995,31 +1241,81 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace")
+
     args = parse_args(argv)
-    backend = get_compute_backend(args.backend)
-    datasets = load_all_datasets(args.datasets)
+    selected_ids = parse_template_filter(args.templates, args.datasets)
+    datasets = load_all_datasets(selected_ids)
+    timestamp_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     print(
         f"Running FormSynth benchmarks on backend='{args.backend}' "
         f"for {len(datasets)} dataset(s)..."
     )
 
-    retro_records: list[RetrotestRecord] = []
-    opt_records: list[OptimizationRecord] = []
+    cpu_retro_records: list[RetrotestRecord] = []
+    cpu_opt_records: list[OptimizationRecord] = []
 
-    for ds in datasets:
-        print(f"\n=== Dataset: {ds.template_id} ({ds.data_provenance}) ===")
-        retro_records.extend(run_dataset_retrotests(backend, ds))
-        opt_records.append(run_dataset_optimization(backend, ds))
+    if args.backend == "local_cpu":
+        with _open_benchmark_backend("local_cpu") as cpu_backend:
+            retro_records, opt_records = _run_sweep(cpu_backend, datasets, label="local_cpu")
+        markdown = render_markdown_report(
+            backend_name="local_cpu",
+            datasets=datasets,
+            retro_records=retro_records,
+            opt_records=opt_records,
+            timestamp_utc=timestamp_utc,
+        )
+    else:
+        if args.compare_cpu:
+            with _open_benchmark_backend("local_cpu") as cpu_backend:
+                cpu_retro_records, cpu_opt_records = _run_sweep(
+                    cpu_backend, datasets, label="local_cpu"
+                )
 
-    timestamp_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    markdown = render_markdown_report(
-        backend_name=str(args.backend),
-        datasets=datasets,
-        retro_records=retro_records,
-        opt_records=opt_records,
-        timestamp_utc=timestamp_utc,
-    )
+        with _open_benchmark_backend(
+            str(args.backend),
+            gpu_accelerator=str(args.gpu_accelerator),
+        ) as gpu_backend:
+            retro_records, opt_records = _run_sweep(
+                gpu_backend, datasets, label=str(args.backend)
+            )
+
+        gpu_section = render_gpu_comparison_section(
+            gpu_backend_label=str(args.backend),
+            gpu_accelerator=str(args.gpu_accelerator) if args.backend == "colab_api" else None,
+            retro_records=retro_records,
+            opt_records=opt_records,
+            timestamp_utc=timestamp_utc,
+            cpu_retro_records=cpu_retro_records or None,
+            cpu_opt_records=cpu_opt_records or None,
+        )
+
+        out_path_check: Path = args.output
+        if args.compare_cpu:
+            base_cpu_md = render_markdown_report(
+                backend_name="local_cpu",
+                datasets=datasets,
+                retro_records=cpu_retro_records,
+                opt_records=cpu_opt_records,
+                timestamp_utc=timestamp_utc,
+            )
+            markdown = merge_gpu_section_into_report(base_cpu_md, gpu_section)
+        elif out_path_check.exists() and "`local_cpu`" in out_path_check.read_text(
+            encoding="utf-8"
+        ):
+            existing_md = out_path_check.read_text(encoding="utf-8")
+            markdown = merge_gpu_section_into_report(existing_md, gpu_section)
+        else:
+            markdown = render_markdown_report(
+                backend_name=str(args.backend),
+                datasets=datasets,
+                retro_records=retro_records,
+                opt_records=opt_records,
+                timestamp_utc=timestamp_utc,
+            )
 
     out_path: Path = args.output
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1029,12 +1325,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_out is not None:
         json_path: Path = args.json_out
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "timestamp_utc": timestamp_utc,
             "backend": args.backend,
+            "gpu_accelerator": args.gpu_accelerator if args.backend == "colab_api" else None,
             "retrotests": [asdict(r) for r in retro_records],
             "optimizations": [asdict(o) for o in opt_records],
         }
+        if cpu_retro_records:
+            payload["cpu_retrotests"] = [asdict(r) for r in cpu_retro_records]
+        if cpu_opt_records:
+            payload["cpu_optimizations"] = [asdict(o) for o in cpu_opt_records]
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", "utf-8")
         print(f"Wrote JSON benchmark dump to: {json_path}")
 

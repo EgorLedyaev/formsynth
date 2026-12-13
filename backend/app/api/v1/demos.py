@@ -7,10 +7,10 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUserDep, TenantSessionDep, WriteUserDep
@@ -71,6 +71,7 @@ class _DemoTemplateSpec:
     template_id: str
     title: str
     vertical: str
+    vertical_label_ru: str
     description: str
     data_provenance: DataProvenance
     source_name: str
@@ -84,6 +85,8 @@ class _DemoTemplateSpec:
     target_names: tuple[str, ...]
     has_forbidden_pairs: bool
     highlights: tuple[str, ...]
+    normalization_note: str
+    tags: tuple[str, ...]
     demo_slice_rel: str
     prices_limits_rel: str
     targets_rel: str | None
@@ -93,6 +96,7 @@ class _DemoTemplateSpec:
             template_id=self.template_id,
             title=self.title,
             vertical=self.vertical,
+            vertical_label_ru=self.vertical_label_ru,
             description=self.description,
             data_provenance=self.data_provenance,
             source_name=self.source_name,
@@ -104,6 +108,8 @@ class _DemoTemplateSpec:
             target_names=list(self.target_names),
             has_forbidden_pairs=self.has_forbidden_pairs,
             highlights=list(self.highlights),
+            normalization_note=self.normalization_note,
+            tags=list(self.tags),
         )
 
 
@@ -221,6 +227,7 @@ def _load_demo_manifest() -> tuple[Path, list[_DemoTemplateSpec]]:
                 template_id=str(item["template_id"]),
                 title=str(item["title"]),
                 vertical=str(item["vertical"]),
+                vertical_label_ru=str(item["vertical_label_ru"]),
                 description=str(item["description"]),
                 data_provenance=cast(DataProvenance, provenance_raw),
                 source_name=str(item["source_name"]),
@@ -236,6 +243,8 @@ def _load_demo_manifest() -> tuple[Path, list[_DemoTemplateSpec]]:
                 target_names=tuple(str(t) for t in (item.get("target_names") or [])),
                 has_forbidden_pairs=bool(item.get("has_forbidden_pairs", False)),
                 highlights=tuple(str(h) for h in (item.get("highlights") or [])),
+                normalization_note=str(item["normalization_note"]),
+                tags=tuple(str(tag) for tag in (item.get("tags") or [])),
                 demo_slice_rel=str(files_obj["demo_slice"]),
                 prices_limits_rel=str(files_obj["prices_limits"]),
                 targets_rel=str(raw_targets_rel) if raw_targets_rel is not None else None,
@@ -837,10 +846,18 @@ async def _import_synthetic_xlsx_template(
 @router.get("/demo-templates", response_model=list[DemoTemplateOut])
 async def list_demo_templates(
     _current_user: CurrentUserDep,
+    vertical: Annotated[str | None, Query()] = None,
+    provenance: Annotated[DataProvenance | None, Query()] = None,
 ) -> list[DemoTemplateOut]:
     """Return the local catalog of air-gapped open_real_lab and synthetic_demo templates."""
     _, templates = _load_demo_manifest()
-    return [tpl.to_out() for tpl in templates]
+    filtered = [
+        tpl
+        for tpl in templates
+        if (vertical is None or tpl.vertical == vertical)
+        and (provenance is None or tpl.data_provenance == provenance)
+    ]
+    return [tpl.to_out() for tpl in filtered]
 
 
 @router.post(

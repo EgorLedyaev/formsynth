@@ -509,10 +509,16 @@ export interface ActiveLearningFeedbackOut {
 
 export type DataProvenance = "open_real_lab" | "synthetic_demo";
 
+export interface DemoTemplateFilters {
+  vertical?: string;
+  provenance?: DataProvenance;
+}
+
 export interface DemoTemplateOut {
   template_id: string;
   title: string;
   vertical: string;
+  vertical_label_ru: string;
   description: string;
   data_provenance: DataProvenance;
   source_name: string;
@@ -524,6 +530,8 @@ export interface DemoTemplateOut {
   target_names: string[];
   has_forbidden_pairs: boolean;
   highlights: string[];
+  normalization_note: string;
+  tags: string[];
 }
 
 export interface CreateDemoProjectRequest {

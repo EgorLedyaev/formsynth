@@ -1,0 +1,34 @@
+[
+  {
+    "property_name": "Твёрдость таблетки, Н",
+    "unit": "Н",
+    "min_limit": 55.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Прочность на разрыв, МПа",
+    "unit": "МПа",
+    "min_limit": 0.9,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Время распадаемости, мин",
+    "unit": "мин",
+    "min_limit": null,
+    "max_limit": 2.0,
+    "direction": "minimize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость сырья",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": 1755000.0,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

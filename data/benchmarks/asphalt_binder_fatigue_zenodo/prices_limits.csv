@@ -1,0 +1,10 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+BINDER_PLAIN;Битум дорожный БНД 70/100 (HMA);"Binder_pct HMA;Plain Binder;БНД;Битум дорожный";Вяжущее;44.0;0.0;5.5;false;
+BINDER_PMB;Полимерно-битумное вяжущее ПБВ 60 (HMA-PM);"Binder_pct HMA-PM;PMB;ПБВ;Модифицированный битум";Вяжущее;68.0;0.0;5.1;false;
+BINDER_CRM;Резинобитумное вяжущее (RHMA-G / CRM);"Binder_pct RHMA-G;CRM Binder;Резинобитум;БИТРЭК";Вяжущее;59.0;0.0;8.1;false;
+RAP_RECLAIMED;Асфальтогранулят регенерированный (RAP);"RAP_pct;RAP;Фрезерованный асфальтобетон;Асфальтогранулят";Вторичное_сырьё;1.4;0.0;42.3;false;
+RECYCLING_AGENT;Омолаживающая добавка-регенератор битума;"RecyclingAgent_pct;Rejuvenator;Регенератор битума";Модификатор;285.0;0.0;1.2;false;
+AGGR_COARSE;Щебень кубовидный фр. > 9,5 мм;"Coarse Aggregate >9.5mm;Щебень крупный";Заполнитель;2.1;0.0;53.1;false;
+AGGR_MEDIUM;Щебень мелкий фр. 2,36–9,5 мм;"Medium Aggregate 2.36-9.5mm;Щебень мелкий;Отсев";Заполнитель;1.9;13.5;66.8;false;
+AGGR_FINE;Песок дробленый фр. 0,075–2,36 мм;"Fine Aggregate 0.075-2.36mm;Песок из отсевов дробления";Заполнитель;1.3;6.1;42.5;false;
+MINERAL_FILLER;Минеральный порошок МП-1 (< 0,075 мм);"Pass_0.075mm;Mineral Filler;Минеральный порошок";Наполнитель;4.5;0.6;5.7;false;

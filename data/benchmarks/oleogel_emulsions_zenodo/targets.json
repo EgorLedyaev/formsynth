@@ -1,0 +1,26 @@
+[
+  {
+    "property_name": "Модуль упругости G' LVE, Па",
+    "unit": "Па",
+    "min_limit": 15000.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Модуль потерь G'' LVE, Па",
+    "unit": "Па",
+    "min_limit": 2000.0,
+    "max_limit": 35000.0,
+    "direction": "target_range",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость сырья",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": 155000.0,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

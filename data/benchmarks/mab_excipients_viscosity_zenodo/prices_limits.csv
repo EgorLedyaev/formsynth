@@ -1,0 +1,6 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+MAB_PROTEIN;Моноклональное антитело IgG1 (субстанция mAb);"c (mAb);mAb;Моноклональное антитело;IgG1";Биосубстанция;185000.0;14.2;21.0;false;
+CONTROL_AA;Аминокислотные контроли VRA (L-Аргинин / L-Пролин);"Arg;Pro;S01;S02;L-Arginine;L-Proline;Аргинин;Пролин";Эксципиент_VRA;2400.0;0.0;3.8;false;
+AROMATIC_VRA;Ароматические карбоновые кислоты VRA (S32 никотиновая / S36 пиррол);"S32;S36;nicotinic acid;pyrrole-3-carboxylic acid;Никотиновая кислота";Эксципиент_VRA;5800.0;0.0;2.9;false;
+PRO_MIMETIC;Пролиновые миметики и ди-/трипептиды VRA (S05–S17, S31);"S05;S06;S09;S10;S11;S13;S15;S17;S31;Pro mimetics;Пролиновые пептиды";Эксципиент_VRA;13200.0;0.0;5.2;false;
+AQUEOUS_BUFFER;Водный гистидиновый буфер pH 6,0 (WFI);"Buffer;Вода для инъекций;Буферный раствор";Растворитель;85.0;75.7;86.5;false;

@@ -1,0 +1,5 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+BEESWAX;Воск пчелиный отбелённый (BZW);"BZW;Beeswax;Пчелиный воск;Воск пчелиный";Олеогелятор;860.0;0.0;8.0;false;CARNAUBA_WAX
+CARNAUBA_WAX;Воск карнаубский T1 (CW);"CW;CRW;Carnauba Wax;Карнаубский воск";Олеогелятор;1280.0;0.0;8.0;true;BEESWAX
+WATER;Вода деминерализованная (дисперсная фаза);"Water;Вода;Водная фаза";Водная_фаза;0.2;0.0;45.0;false;
+VEGETABLE_OIL;Масло растительное рафинированное (липидная основа);"Oil;Vegetable Oil;Растительное масло;Масляная фаза";Масляная_основа;135.0;50.0;98.0;false;

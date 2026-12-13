@@ -1,0 +1,26 @@
+[
+  {
+    "property_name": "Динамическая вязкость, мПа·с",
+    "unit": "мПа·с",
+    "min_limit": null,
+    "max_limit": 22.0,
+    "direction": "minimize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Мономерность (40 °C, 4 нед), %",
+    "unit": "%",
+    "min_limit": 93.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость сырья",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": 30800000.0,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

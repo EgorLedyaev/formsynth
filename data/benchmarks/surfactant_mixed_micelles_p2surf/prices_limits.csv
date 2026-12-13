@@ -1,0 +1,8 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+SDS;Лаурилсульфат натрия (SDS, C12 анионный ПАВ);"SDS;SLS;Sodium dodecyl sulfate;Лаурилсульфат натрия";Анионный_ПАВ;215.0;0.0;100.0;false;
+SDES;Децилсульфат натрия (SDeS, C10 анионный ПАВ);"SDeS;Sodium decyl sulfate;Децилсульфат натрия";Анионный_ПАВ;260.0;0.0;100.0;false;
+DETAB;Децилтриметиламмоний бромид (DeTAB, C10 катионный);"DeTAB;Decyltrimethylammonium bromide";Катионный_ПАВ;690.0;0.0;100.0;false;
+DTAB;Додецилтриметиламмоний бромид (DTAB, C12 катионный);"DTAB;Dodecyltrimethylammonium bromide";Катионный_ПАВ;640.0;0.0;100.0;false;
+TTAB;Тетрадецилтриметиламмоний бромид (TTAB, C14 катионный);"TTAB;Tetradecyltrimethylammonium bromide";Катионный_ПАВ;720.0;0.0;100.0;false;
+CTAB;Цетилтриметиламмоний бромид (CTAB, C16 катионный);"CTAB;Cetyltrimethylammonium bromide;ЦТАБ";Катионный_ПАВ;580.0;0.0;100.0;false;
+SURFYNOL_465;Этоксилированный ацетиленовый диол (Surfynol, неионогенный);"Surfynol;Acetylenic diol ethoxylate;Неионогенный ПАВ";Неионогенный_ПАВ;890.0;0.0;100.0;false;

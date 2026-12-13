@@ -1,0 +1,8 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+CEMENT_OPC;Портландцемент ЦЕМ I 42,5Н;"Cement;Cement (kg/m3);Цемент";Вяжущее;11.5;0.0;33.7;false;
+FLY_ASH;Зола-унос ТЭЦ (класс F);"Fly Ash;Fly Ash (kg/m3);Зола-унос";Минеральная_добавка;2.8;0.0;21.1;false;
+SLAG_GGBS;Доменный гранулированный шлак (GGBS);"Slag;Slag (kg/m3);Доменный шлак";Минеральная_добавка;4.2;0.0;44.1;false;
+WATER;Вода затворения техническая;"Water;Water (kg/m3);Вода";Растворитель;0.1;0.6;16.1;false;
+HRWR_SP;Гиперпластификатор поликарбоксилатный (HRWR);"HRWR;HRWR (kg/m3);Суперпластификатор;Гиперпластификатор";Химическая_добавка;195.0;0.0;0.8;false;
+FINE_AGGR;Песок строительный кварцевый;"Fine Aggregate;Песок;Мелкий заполнитель";Заполнитель;1.1;13.5;94.1;false;
+COARSE_AGGR;Щебень гранитный фр. 5–20 мм;"Coarse Aggregates;Щебень;Крупный заполнитель";Заполнитель;1.8;0.0;54.1;false;

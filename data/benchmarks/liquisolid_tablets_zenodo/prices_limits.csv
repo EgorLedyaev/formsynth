@@ -1,0 +1,5 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+TADALAFIL_API;Тадалафил (АФС, микронизированный);"tadalafil;TAD;Тадалафил;API";АФС;14500.0;0.9;2.5;false;
+PEG_200;Полиэтиленгликоль ПЭГ-200 (жидкий носитель);"PEG 200;ПЭГ-200;Макрогол 200";Жидкий_носитель;340.0;15.0;30.2;false;
+NEUSILIN_US2;Неусилин US2 (алюмометасиликат магния);"Neusilin US2;Неусилин;Алюмометасиликат магния";Сорбент_носитель;2850.0;29.3;51.6;false;
+LACTOSE_TABLET_BASE;Таблеточная матрица (Лактоза SD + 4% кросповидон + 1% стеарат Mg);"lactose SD;Лактоза SD;Таблеточная основа";Наполнитель_матрица;420.0;19.8;50.7;false;

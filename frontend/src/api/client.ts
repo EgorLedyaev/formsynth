@@ -7,6 +7,7 @@ import type {
   BatchUpdateRequest,
   CreateDemoProjectRequest,
   CreateDemoProjectResponse,
+  DemoTemplateFilters,
   DemoTemplateOut,
   EtlSummaryOut,
   ForbiddenPairCreate,
@@ -317,8 +318,18 @@ export const apiClient = {
     });
   },
 
-  listDemoTemplates(): Promise<DemoTemplateOut[]> {
-    return request<DemoTemplateOut[]>("/api/v1/demo-templates");
+  listDemoTemplates(filters?: DemoTemplateFilters): Promise<DemoTemplateOut[]> {
+    const params = new URLSearchParams();
+    if (filters?.vertical) {
+      params.set("vertical", filters.vertical);
+    }
+    if (filters?.provenance) {
+      params.set("provenance", filters.provenance);
+    }
+    const query = params.toString();
+    const path =
+      query.length > 0 ? `/api/v1/demo-templates?${query}` : "/api/v1/demo-templates";
+    return request<DemoTemplateOut[]>(path);
   },
 
   createProjectFromDemo(

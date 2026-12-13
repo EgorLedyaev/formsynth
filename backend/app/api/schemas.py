@@ -606,6 +606,7 @@ class DemoTemplateOut(BaseModel):
     template_id: str
     title: str
     vertical: str
+    vertical_label_ru: str
     description: str
     data_provenance: DataProvenance
     source_name: str
@@ -617,6 +618,8 @@ class DemoTemplateOut(BaseModel):
     target_names: list[str]
     has_forbidden_pairs: bool
     highlights: list[str]
+    normalization_note: str
+    tags: list[str]
 
 
 class CreateDemoProjectRequest(BaseModel):
