@@ -232,6 +232,7 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
     async (
       runId: string,
       silent = false,
+      rethrow = false,
     ): Promise<OptimizationRunDetailOut | null> => {
       const seq = detailReqSeqRef.current + 1;
       detailReqSeqRef.current = seq;
@@ -259,6 +260,7 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
                   n_candidates: detail.n_candidates,
                   alpha: detail.alpha,
                   compute_backend: detail.compute_backend,
+                  actual_engine: detail.actual_engine,
                   model_version: detail.model_version,
                   status: detail.status,
                   n_training_samples: detail.n_training_samples,
@@ -273,6 +275,9 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
         );
         return detail;
       } catch (err: unknown) {
+        if (rethrow) {
+          throw err;
+        }
         if (!silent) {
           if (err instanceof ApiError) {
             setErrorMessage(err.detail);
@@ -336,9 +341,16 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
           ? prev
           : firstPrimary,
       );
-    } catch {
+    } catch (err: unknown) {
       setBatches([]);
       setTargets([]);
+      if (err instanceof ApiError) {
+        setErrorMessage(err.detail);
+      } else {
+        setErrorMessage(
+          "Не удалось загрузить замесы и целевые допуски проекта.",
+        );
+      }
     } finally {
       setLoadingContext(false);
     }
@@ -382,39 +394,70 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
     });
   }, [activeRun]);
 
+  const activeRunId = activeRun?.id ?? null;
+  const activeRunStatus = activeRun?.status ?? null;
+
   // Poll active run while PENDING or RUNNING
   useEffect(() => {
     if (
-      activeRun === null ||
-      (activeRun.status !== "PENDING" && activeRun.status !== "RUNNING")
+      activeRunId === null ||
+      (activeRunStatus !== "PENDING" && activeRunStatus !== "RUNNING")
     ) {
       return;
     }
 
-    const runId = activeRun.id;
+    let cancelled = false;
+    let consecutiveFailures = 0;
+
     const timerId = window.setInterval(() => {
       void (async () => {
-        const updated = await loadRunDetail(runId, true);
-        void onJobsUpdated();
-        if (
-          updated !== null &&
-          (updated.status === "SUCCEEDED" || updated.status === "FAILED")
-        ) {
-          try {
-            const refreshedList = await apiClient.listOptimizations(project.id);
-            setRuns(refreshedList);
-          } catch {
-            // Keep existing list on transient error
+        try {
+          const updated = await loadRunDetail(activeRunId, true, true);
+          if (cancelled) {
+            return;
           }
-          if (updated.status === "SUCCEEDED") {
-            setInfoMessage(
-              `Итерация #${updated.iteration_number} завершена: сформировано ${updated.candidates.length} кандидатов на Парето-фронте.`,
-            );
-            setErrorMessage(null);
-          } else {
+          consecutiveFailures = 0;
+          void onJobsUpdated();
+          if (
+            updated !== null &&
+            (updated.status === "SUCCEEDED" || updated.status === "FAILED")
+          ) {
+            window.clearInterval(timerId);
+            try {
+              const refreshedList = await apiClient.listOptimizations(project.id);
+              if (!cancelled) {
+                setRuns(refreshedList);
+              }
+            } catch {
+              // Keep existing list on transient error
+            }
+            if (!cancelled) {
+              if (updated.status === "SUCCEEDED") {
+                setInfoMessage(
+                  `Итерация #${updated.iteration_number} завершена: сформировано ${updated.candidates.length} кандидатов на Парето-фронте.`,
+                );
+                setErrorMessage(null);
+              } else {
+                setErrorMessage(
+                  updated.error_message ??
+                    "Выполнение байесовской оптимизации завершилось ошибкой.",
+                );
+              }
+            }
+          }
+        } catch (err: unknown) {
+          if (cancelled) {
+            return;
+          }
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 5) {
+            window.clearInterval(timerId);
+            const detail =
+              err instanceof ApiError
+                ? err.detail
+                : "Нет ответа от сервера при опросе статуса оптимизации.";
             setErrorMessage(
-              updated.error_message ??
-                "Выполнение байесовской оптимизации завершилось ошибкой.",
+              `Опрос статуса оптимизации остановлен после 5 ошибок подряд: ${detail}`,
             );
           }
         }
@@ -422,9 +465,10 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
     }, 1800);
 
     return () => {
+      cancelled = true;
       window.clearInterval(timerId);
     };
-  }, [activeRun, loadRunDetail, onJobsUpdated, project.id]);
+  }, [activeRunId, activeRunStatus, loadRunDetail, onJobsUpdated, project.id]);
 
   const selectedBaselineBatch = useMemo(
     () => batches.find((b) => b.id === baselineBatchId) ?? null,
@@ -1060,6 +1104,16 @@ export function OptimizationPage({ project, onJobsUpdated }: OptimizationPagePro
 
               <div className="chip-group">
                 <ComputeBackendBadge mode={activeRun.compute_backend} />
+                <span
+                  className={`chip chip-mono ${
+                    (activeRun.actual_engine ?? "").toLowerCase().includes("gpu")
+                      ? "chip-pass"
+                      : "chip-accent"
+                  }`}
+                  title="Фактически выполненный вычислительный движок"
+                >
+                  Фактический движок: {activeRun.actual_engine ?? activeRun.model_version ?? "—"}
+                </span>
                 <span className="chip chip-mono">
                   Модель: {activeRun.model_version ?? "н/д"}
                 </span>

@@ -49,6 +49,7 @@ class ComputeBackendType(StrEnum):
 
     LOCAL_CPU = "local_cpu"
     COLAB_REMOTE = "colab_remote"
+    COLAB_API = "colab_api"
     GPU_WORKER = "gpu_worker"
 
 

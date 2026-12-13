@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -10,6 +11,7 @@ from uuid import UUID
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.storage import StorageBackend
 from app.db.models import (
@@ -20,6 +22,7 @@ from app.db.models import (
     EtlUpload,
     ExperimentBatch,
     Ingredient,
+    IngredientSynonym,
     ProcessParamDefinition,
     Project,
     SynonymAuditLog,
@@ -40,6 +43,60 @@ from app.etl.validators import (
 
 _FOUR_DP = Decimal("0.0001")
 _VALID_MATCH_METHODS: frozenset[str] = frozenset({"exact", "normalized", "token_fuzzy", "manual"})
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+_CYRILLIC_SLUG_MAP: dict[str, str] = {
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "g",
+    "д": "d",
+    "е": "e",
+    "ё": "e",
+    "ж": "zh",
+    "з": "z",
+    "и": "i",
+    "й": "y",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "kh",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "shch",
+    "ъ": "",
+    "ы": "y",
+    "ь": "",
+    "э": "e",
+    "ю": "yu",
+    "я": "ya",
+}
+
+
+def _slugify_canonical_code(raw_name: str, existing_codes: set[str], max_len: int = 64) -> str:
+    """Create a deterministic unique uppercase ASCII canonical_code up to max_len characters."""
+    translit = "".join(_CYRILLIC_SLUG_MAP.get(ch, ch) for ch in raw_name.strip().lower())
+    base = _NON_ALNUM_RE.sub("_", translit).strip("_").upper()
+    if not base:
+        base = "ING"
+    base = base[:max_len]
+    if base not in existing_codes:
+        return base
+    suffix_num = 2
+    while True:
+        suffix = f"_{suffix_num}"
+        candidate = f"{base[: max_len - len(suffix)]}{suffix}"
+        if candidate not in existing_codes:
+            return candidate
+        suffix_num += 1
 
 
 @dataclass(slots=True)
@@ -196,11 +253,13 @@ async def run_etl_commit_pipeline(
                     existing.max_limit = det.max_limit
         await session.flush()
 
-    # 2. Load ingredient catalog and existing process param definitions
+    # 2. Load ingredient catalog (with synonyms) and existing process param definitions
     ingredients_list = list(
         (
             await session.execute(
-                select(Ingredient).where(
+                select(Ingredient)
+                .options(selectinload(Ingredient.synonyms))
+                .where(
                     Ingredient.project_id == project_id,
                     Ingredient.tenant_id == tenant_id,
                 )
@@ -208,6 +267,20 @@ async def run_etl_commit_pipeline(
         ).scalars()
     )
     ingredients_by_id: dict[UUID, Ingredient] = {ing.id: ing for ing in ingredients_list}
+    existing_codes: set[str] = {ing.canonical_code for ing in ingredients_list}
+    ingredients_by_norm: dict[str, Ingredient] = {}
+    existing_syn_norms: set[str] = set()
+    for ing in ingredients_list:
+        for key_text in (ing.canonical_code, ing.canonical_name):
+            norm_key = normalize_synonym_text(key_text)
+            if norm_key and norm_key not in ingredients_by_norm:
+                ingredients_by_norm[norm_key] = ing
+        for syn in ing.synonyms:
+            if syn.normalized_text:
+                existing_syn_norms.add(syn.normalized_text)
+                if syn.normalized_text not in ingredients_by_norm:
+                    ingredients_by_norm[syn.normalized_text] = ing
+
     prices_by_code: dict[str, float] = {
         ing.canonical_code: float(ing.price_rub_per_kg) for ing in ingredients_list
     }
@@ -227,7 +300,9 @@ async def run_etl_commit_pipeline(
     }
 
     # 3. Parse user-confirmed column mapping
-    column_mapping: list[dict[str, Any]] = list(commit_payload.get("column_mapping", []))
+    column_mapping: list[dict[str, Any]] = [
+        dict(entry) for entry in commit_payload.get("column_mapping", [])
+    ]
     batch_code_col: str | None = None
     date_col: str | None = None
     note_col: str | None = None
@@ -249,20 +324,70 @@ async def run_etl_commit_pipeline(
             note_col = col_name
         elif role == "ingredient":
             raw_ing_id = item.get("canonical_ingredient_id")
-            if not raw_ing_id:
-                continue
-            ing_uuid = UUID(str(raw_ing_id))
-            ing = ingredients_by_id.get(ing_uuid)
-            if ing is None:
-                raise ValueError(
-                    f"Mapped ingredient_id '{ing_uuid}' for column '{col_name}' "
-                    "does not belong to this project."
-                )
-            method_raw = str(item.get("match_method") or "manual").strip()
-            match_method = method_raw if method_raw in _VALID_MATCH_METHODS else "manual"
-            raw_conf = item.get("confidence")
-            confidence = float(raw_conf) if raw_conf is not None else 1.0
-            ingredient_mappings.append((col_name, ing, match_method, confidence))
+            if raw_ing_id:
+                ing_uuid = UUID(str(raw_ing_id))
+                found_ing = ingredients_by_id.get(ing_uuid)
+                if found_ing is None:
+                    raise ValueError(
+                        f"Mapped ingredient_id '{ing_uuid}' for column '{col_name}' "
+                        "does not belong to this project."
+                    )
+                method_raw = str(item.get("match_method") or "manual").strip()
+                match_method = method_raw if method_raw in _VALID_MATCH_METHODS else "manual"
+                raw_conf = item.get("confidence")
+                confidence = float(raw_conf) if raw_conf is not None else 1.0
+                ingredient_mappings.append((col_name, found_ing, match_method, confidence))
+            else:
+                col_norm = normalize_synonym_text(col_name)
+                matched_ing = ingredients_by_norm.get(col_norm) if col_norm else None
+                if matched_ing is not None:
+                    ing = matched_ing
+                    match_method = "normalized"
+                    confidence = 0.95
+                else:
+                    slug_code = _slugify_canonical_code(col_name, existing_codes, max_len=64)
+                    ing = Ingredient(
+                        tenant_id=tenant_id,
+                        project_id=project_id,
+                        canonical_code=slug_code,
+                        canonical_name=col_name[:255],
+                        category=None,
+                        price_rub_per_kg=Decimal("0.00"),
+                        min_pct=Decimal("0.000"),
+                        max_pct=Decimal("100.000"),
+                        is_import_replaced=False,
+                    )
+                    session.add(ing)
+                    await session.flush()
+
+                    existing_codes.add(slug_code)
+                    ingredients_by_id[ing.id] = ing
+                    prices_by_code[ing.canonical_code] = 0.0
+                    if col_norm:
+                        ingredients_by_norm[col_norm] = ing
+                    code_norm = normalize_synonym_text(slug_code)
+                    if code_norm and code_norm not in ingredients_by_norm:
+                        ingredients_by_norm[code_norm] = ing
+
+                    if col_norm and col_norm not in existing_syn_norms:
+                        session.add(
+                            IngredientSynonym(
+                                tenant_id=tenant_id,
+                                project_id=project_id,
+                                ingredient_id=ing.id,
+                                synonym_text=col_name[:255],
+                                normalized_text=col_norm[:255],
+                            )
+                        )
+                        existing_syn_norms.add(col_norm)
+                    match_method = "manual"
+                    confidence = 1.0
+
+                item["canonical_ingredient_id"] = str(ing.id)
+                item["canonical_code"] = ing.canonical_code
+                item["match_method"] = match_method
+                item["confidence"] = confidence
+                ingredient_mappings.append((col_name, ing, match_method, confidence))
         elif role == "process_param":
             unit_raw = item.get("unit")
             unit = str(unit_raw).strip() if unit_raw else None

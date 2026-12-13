@@ -21,7 +21,7 @@ from ml_core.schemas.molecules import MoleculeGenerateRequest, MoleculeGenerateR
 
 GPU_WORKER_MODEL_VERSION = "gpu-tabpfn-catboost-mapie-v1"
 GPU_WORKER_OPT_MODEL_VERSION = "gpu-tabpfn-botorch-qnehvi-mapie-v1"
-GPU_WORKER_MOLECULES_MODEL_VERSION = "gpu-chemprop-reinvent-aizynth-rdkit-v1"
+GPU_WORKER_MOLECULES_MODEL_VERSION = "local-cpu-rdkit-brics-esol-catboost-mapie-v1"
 
 
 def _has_torch_package() -> bool:
@@ -109,10 +109,13 @@ class GPUWorkerBackend(ComputeBackend):
     ) -> MoleculeGenerateResponse:
         self._require_gpu_runtime()
         # Lazy import inside GPU runtime execution path to preserve zero-torch import invariant.
-        from ml_core.molecules.generator import generate_molecular_candidates  # noqa: PLC0415
+        from ml_core.molecules.generator import (  # noqa: PLC0415
+            DEFAULT_CPU_MOLECULE_MODEL_VERSION,
+            generate_molecular_candidates,
+        )
 
         return generate_molecular_candidates(
             request,
             use_gpu_models=True,
-            model_version=GPU_WORKER_MOLECULES_MODEL_VERSION,
+            model_version=DEFAULT_CPU_MOLECULE_MODEL_VERSION,
         )

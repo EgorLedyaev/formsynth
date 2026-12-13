@@ -52,6 +52,52 @@ class MapieConformalPredictor:
         """Whether MAPIE v1 CrossConformalRegressor was used (vs tiny-fold fallback)."""
         return self._used_mapie
 
+    def _iter_fitted_inner_models(self) -> list[Any]:
+        """Extract all fitted inner estimators (unwrapping sklearn Pipelines)."""
+        raw_estimators: list[Any] = []
+        if self._mapie_model is not None:
+            inner_reg = getattr(self._mapie_model, "_mapie_regressor", None)
+            ens = getattr(inner_reg, "estimator_", None)
+            fold_ests = getattr(ens, "estimators_", None)
+            if fold_ests is not None:
+                raw_estimators.extend(list(fold_ests))
+            single_est = getattr(ens, "single_estimator_", None)
+            if single_est is not None:
+                raw_estimators.append(single_est)
+        elif self._fallback_model is not None:
+            raw_estimators.append(self._fallback_model)
+
+        unwrapped: list[Any] = []
+        for est in raw_estimators:
+            named_steps = getattr(est, "named_steps", None)
+            if isinstance(named_steps, dict) and "model" in named_steps:
+                unwrapped.append(named_steps["model"])
+            elif hasattr(est, "steps") and est.steps:
+                unwrapped.append(est.steps[-1][1])
+            else:
+                unwrapped.append(est)
+        return unwrapped
+
+    @property
+    def used_tabpfn(self) -> bool:
+        """Whether any fitted inner estimator actually executed TabPFN v2."""
+        return any(
+            bool(getattr(m, "used_tabpfn_", False)) for m in self._iter_fitted_inner_models()
+        )
+
+    @property
+    def actual_engine(self) -> str:
+        """Actual surrogate engine executed inside fitted folds."""
+        engines = [
+            str(getattr(m, "actual_engine_", "catboost_et_hgb_cpu"))
+            for m in self._iter_fitted_inner_models()
+        ]
+        if "tabpfn_v2_gpu" in engines:
+            return "tabpfn_v2_gpu"
+        if "tabpfn_v2_cpu" in engines:
+            return "tabpfn_v2_cpu"
+        return engines[0] if engines else "catboost_et_hgb_cpu"
+
     def _min_mapie_samples(self) -> int:
         """Minimum training sample count required by MAPIE v1 finite-sample quantile."""
         confidence_level = 1.0 - self.alpha

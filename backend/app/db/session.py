@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 from uuid import UUID
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -14,6 +16,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from app.core.config import get_settings
 from app.db.rls import set_tenant_context
 
 _engine: AsyncEngine | None = None
@@ -21,8 +24,11 @@ _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
 def get_database_url() -> str:
-    """Return configured async DATABASE_URL from environment."""
-    database_url = os.environ.get("DATABASE_URL", "").strip()
+    """Return configured async DATABASE_URL from environment or .env settings."""
+    database_url = (
+        os.environ.get("DATABASE_URL", "").strip()
+        or get_settings().database_url.strip()
+    )
     if not database_url:
         raise RuntimeError(
             "DATABASE_URL environment variable is not set. "
@@ -42,6 +48,21 @@ def create_engine_and_sessionmaker(
         echo=echo,
         pool_pre_ping=True,
     )
+    if database_url.startswith("sqlite"):
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _configure_sqlite_pragmas(
+            dbapi_connection: Any,
+            _connection_record: Any,
+        ) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=30000")
+                cursor.execute("PRAGMA foreign_keys=ON")
+            finally:
+                cursor.close()
+
     session_factory = async_sessionmaker(
         bind=engine,
         class_=AsyncSession,

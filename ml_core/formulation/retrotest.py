@@ -32,6 +32,11 @@ DEFAULT_CPU_MODEL_VERSION = "local-cpu-catboost-et-hgb-mapie-v1"
 DEFAULT_GPU_MODEL_VERSION = "gpu-tabpfn-catboost-mapie-v1"
 _MIN_LABELED_ROWS = 5
 _RANDOM_STATE = 42
+_OOD_RANK: dict[OODStatus, int] = {
+    OODStatus.IN_DOMAIN: 0,
+    OODStatus.BORDERLINE: 1,
+    OODStatus.OOD_HIGH_RISK: 2,
+}
 
 
 def _build_baseline_pipeline() -> Pipeline:
@@ -73,10 +78,12 @@ def _build_outer_folds(
 
     order = list(range(n_valid))
     if dates is not None:
+        # Undated historical rows (None) sort BEFORE dated rows so they enter training,
+        # leaving the most recent dated batches in the chronological hold-out test window.
         order.sort(
             key=lambda pos: (
-                dates[valid_indices[pos]] is None,
-                dates[valid_indices[pos]] or date.max,
+                dates[valid_indices[pos]] is not None,
+                dates[valid_indices[pos]] or date.min,
                 valid_indices[pos],
             )
         )
@@ -104,24 +111,29 @@ def run_blind_retrotest(
     1. Median imputer + StandardScaler + FormulationEnsembleRegressor inside MAPIE v1 CV+
     2. Median imputer + StandardScaler + Ridge(alpha=1.0) linear baseline
     3. LedoitWolfKnnOODDetector (Mahalanobis + kNN with p90/p97 thresholds)
+
+    ``OODSummarySchema`` counts aggregate over the union of unique evaluated test row
+    indices across all targets (retaining the highest-risk OOD status when a row is
+    evaluated under multiple targets) with p90/p97 averaged across all evaluated folds.
     """
     x_all = np.array(
         [[np.nan if val is None else float(val) for val in row] for row in request.X],
         dtype=np.float64,
     )
 
-    resolved_version = model_version or (
-        DEFAULT_GPU_MODEL_VERSION if use_tabpfn else DEFAULT_CPU_MODEL_VERSION
-    )
-
     metrics: list[RetrotestMetricRow] = []
     predictions: dict[str, list[RetrotestPredictionPoint]] = {}
+    warnings: list[str] = []
 
     row_ood_status: dict[int, OODStatus] = {}
-    primary_p90_thresholds: list[float] = []
-    primary_p97_thresholds: list[float] = []
+    fold_p90_thresholds: list[float] = []
+    fold_p97_thresholds: list[float] = []
 
-    for target_pos, target_name in enumerate(request.target_names):
+    any_used_tabpfn = False
+    any_tabpfn_gpu = False
+    any_used_mapie = False
+
+    for target_name in request.target_names:
         raw_target = request.y[target_name]
         valid_pairs: list[tuple[int, float]] = [
             (idx, val)
@@ -177,6 +189,13 @@ def run_blind_retrotest(
                 random_state=_RANDOM_STATE,
             )
             conformal.fit(x_tr, y_tr)
+            if conformal.used_tabpfn:
+                any_used_tabpfn = True
+                if conformal.actual_engine == "tabpfn_v2_gpu":
+                    any_tabpfn_gpu = True
+            if conformal.used_mapie:
+                any_used_mapie = True
+
             y_hat_fold, y_low_fold, y_high_fold = conformal.predict_interval(x_val)
 
             baseline_pipe = _build_baseline_pipeline()
@@ -187,9 +206,8 @@ def run_blind_retrotest(
             ood_detector.fit(x_tr)
             ood_scored_fold = ood_detector.score_points(x_val)
 
-            if target_pos == 0:
-                primary_p90_thresholds.append(ood_detector.p90_threshold)
-                primary_p97_thresholds.append(ood_detector.p97_threshold)
+            fold_p90_thresholds.append(ood_detector.p90_threshold)
+            fold_p97_thresholds.append(ood_detector.p97_threshold)
 
             for local_pos, idx_in_valid in enumerate(val_idx):
                 orig_idx = valid_indices[int(idx_in_valid)]
@@ -208,7 +226,8 @@ def run_blind_retrotest(
                 y_high_list.append(y_high_v)
                 base_list.append(float(base_preds_fold[local_pos]))
 
-                if orig_idx not in row_ood_status:
+                prev_ood = row_ood_status.get(orig_idx)
+                if prev_ood is None or _OOD_RANK[ood_status_v] > _OOD_RANK[prev_ood]:
                     row_ood_status[orig_idx] = ood_status_v
 
                 target_points.append(
@@ -256,10 +275,35 @@ def run_blind_retrotest(
         target_points.sort(key=lambda pt: pt.row_index)
         predictions[target_name] = target_points
 
-    mean_p90 = float(np.mean(primary_p90_thresholds)) if primary_p90_thresholds else 0.0
+    if any_used_tabpfn:
+        actual_engine = "tabpfn_v2_gpu" if any_tabpfn_gpu else "tabpfn_v2_cpu"
+        resolved_version = model_version or (
+            DEFAULT_GPU_MODEL_VERSION if any_tabpfn_gpu else "local-cpu-tabpfn-catboost-mapie-v1"
+        )
+    else:
+        actual_engine = "catboost_et_hgb_cpu"
+        claims_gpu_or_tabpfn = model_version is not None and any(
+            tok in model_version.lower() for tok in ("gpu", "tabpfn")
+        )
+        if use_tabpfn or claims_gpu_or_tabpfn:
+            resolved_version = DEFAULT_CPU_MODEL_VERSION
+            warnings.append(
+                "TabPFN v2 did not execute (CPU fallback occurred); actual_engine set to "
+                f"'{actual_engine}' and model_version adjusted to '{resolved_version}'."
+            )
+        else:
+            resolved_version = model_version or DEFAULT_CPU_MODEL_VERSION
+
+    if not any_used_mapie:
+        warnings.append(
+            "Small training fold size triggered inner-CV conformal fallback instead of "
+            "MAPIE CrossConformalRegressor."
+        )
+
+    mean_p90 = float(np.mean(fold_p90_thresholds)) if fold_p90_thresholds else 0.0
     mean_p97 = max(
         mean_p90,
-        float(np.mean(primary_p97_thresholds)) if primary_p97_thresholds else mean_p90,
+        float(np.mean(fold_p97_thresholds)) if fold_p97_thresholds else mean_p90,
     )
     in_domain_count = sum(1 for st in row_ood_status.values() if st == OODStatus.IN_DOMAIN)
     borderline_count = sum(1 for st in row_ood_status.values() if st == OODStatus.BORDERLINE)
@@ -277,7 +321,9 @@ def run_blind_retrotest(
         mode=request.mode,
         alpha=request.alpha,
         model_version=resolved_version,
+        actual_engine=actual_engine,
         metrics=metrics,
         predictions=predictions,
         ood_summary=ood_summary,
+        warnings=warnings,
     )

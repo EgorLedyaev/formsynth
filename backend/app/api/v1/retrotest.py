@@ -102,7 +102,48 @@ def _parse_ood_summary(raw_ood: dict[str, Any] | None) -> OodSummaryOut | None:
     return OodSummaryOut.model_validate(raw_ood)
 
 
-def _serialize_summary(run: RetrotestRun) -> RetrotestRunSummaryOut:
+def _infer_actual_engine(model_version: str | None) -> str | None:
+    """Deterministically infer actual_engine for older runs lacking BackgroundJob metadata."""
+    if not model_version:
+        return None
+    lowered = model_version.lower()
+    if "tabpfn" in lowered:
+        return "tabpfn_v2_gpu" if "gpu" in lowered else "tabpfn_v2_cpu"
+    return "catboost_et_hgb_cpu"
+
+
+async def _load_actual_engines_by_job_id(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    job_ids: list[UUID],
+) -> dict[UUID, str]:
+    """Read persisted actual_engine values from linked BackgroundJob.result_json records."""
+    if not job_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(BackgroundJob.id, BackgroundJob.result_json).where(
+                BackgroundJob.tenant_id == tenant_id,
+                BackgroundJob.id.in_(job_ids),
+            )
+        )
+    ).all()
+    resolved: dict[UUID, str] = {}
+    for jid, result_json in rows:
+        if isinstance(result_json, dict):
+            raw_engine = result_json.get("actual_engine")
+            if isinstance(raw_engine, str) and raw_engine.strip():
+                resolved[jid] = raw_engine.strip()
+    return resolved
+
+
+def _serialize_summary(
+    run: RetrotestRun,
+    *,
+    actual_engine: str | None = None,
+) -> RetrotestRunSummaryOut:
+    resolved_engine = actual_engine or _infer_actual_engine(run.model_version)
     return RetrotestRunSummaryOut(
         id=run.id,
         project_id=run.project_id,
@@ -111,6 +152,7 @@ def _serialize_summary(run: RetrotestRun) -> RetrotestRunSummaryOut:
         alpha=float(run.alpha),
         n_splits=int(run.n_splits),
         compute_backend=cast(ComputeBackendMode, run.compute_backend),
+        actual_engine=resolved_engine,
         model_version=run.model_version,
         status=cast(JobStatus, run.status),
         n_batches_used=int(run.n_batches_used),
@@ -123,8 +165,12 @@ def _serialize_summary(run: RetrotestRun) -> RetrotestRunSummaryOut:
     )
 
 
-def _serialize_detail(run: RetrotestRun) -> RetrotestRunDetailOut:
-    summary = _serialize_summary(run)
+def _serialize_detail(
+    run: RetrotestRun,
+    *,
+    actual_engine: str | None = None,
+) -> RetrotestRunDetailOut:
+    summary = _serialize_summary(run, actual_engine=actual_engine)
     batch_map: dict[str, dict[str, Any]] = (
         run.batch_id_map_json if isinstance(run.batch_id_map_json, dict) else {}
     )
@@ -423,7 +469,11 @@ async def create_retrotest_run(
         for tname in selected_targets:
             prop_item = prop_map.get(tname)
             if _is_usable_numeric(prop_item):
-                assert prop_item is not None and prop_item.value is not None
+                if prop_item is None or prop_item.value is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=f"Unexpected null property value for target '{tname}'.",
+                    )
                 y_map[tname].append(float(prop_item.value))
             else:
                 y_map[tname].append(None)
@@ -496,16 +546,47 @@ async def create_retrotest_run(
     run_id = run.id
     await session.commit()
 
-    async_result = run_retrotest_task.apply_async(
-        kwargs={
-            "tenant_id": str(current_user.tenant_id),
-            "project_id": str(project_id),
-            "job_id": str(job_id),
-            "run_id": str(run_id),
-            "retrotest_payload": retrotest_req.model_dump(mode="json"),
-        },
-        queue="gpu_compute",
-    )
+    try:
+        async_result = run_retrotest_task.apply_async(
+            kwargs={
+                "tenant_id": str(current_user.tenant_id),
+                "project_id": str(project_id),
+                "job_id": str(job_id),
+                "run_id": str(run_id),
+                "retrotest_payload": retrotest_req.model_dump(mode="json"),
+            },
+            queue="gpu_compute",
+        )
+    except Exception as exc:
+        session.expire_all()
+        await set_tenant_context(session, current_user.tenant_id)
+        failed_job = (
+            await session.execute(
+                select(BackgroundJob).where(
+                    BackgroundJob.id == job_id,
+                    BackgroundJob.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_job is not None:
+            failed_job.status = "FAILED"
+            failed_job.error_message = str(exc)
+        failed_run = (
+            await session.execute(
+                select(RetrotestRun).where(
+                    RetrotestRun.id == run_id,
+                    RetrotestRun.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_run is not None:
+            failed_run.status = "FAILED"
+            failed_run.error_message = str(exc)
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Task queue unavailable: {exc}",
+        ) from exc
     task_id = str(async_result.id) if async_result.id is not None else None
 
     # Re-bind PG RLS context and expire identity map after commit / eager task execution
@@ -561,7 +642,19 @@ async def list_retrotest_runs(
             )
         ).scalars()
     )
-    return [_serialize_summary(run) for run in runs]
+    job_ids = [r.job_id for r in runs if r.job_id is not None]
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=job_ids,
+    )
+    return [
+        _serialize_summary(
+            run,
+            actual_engine=engine_by_job.get(run.job_id) if run.job_id is not None else None,
+        )
+        for run in runs
+    ]
 
 
 @router.get("/retrotest/{run_id}", response_model=RetrotestRunDetailOut)
@@ -579,7 +672,13 @@ async def get_retrotest_run(
         project_id=project_id,
         run_id=run_id,
     )
-    return _serialize_detail(run)
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=[run.job_id] if run.job_id is not None else [],
+    )
+    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
+    return _serialize_detail(run, actual_engine=actual_engine)
 
 
 @router.get("/retrotest/{run_id}/export")
@@ -609,7 +708,13 @@ async def export_retrotest_run(
             ),
         )
 
-    detail = _serialize_detail(run)
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=[run.job_id] if run.job_id is not None else [],
+    )
+    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
+    detail = _serialize_detail(run, actual_engine=actual_engine)
     filename_base = f"retrotest_{run.mode}_{str(run.id)[:8]}"
 
     if export_format == "xlsx":

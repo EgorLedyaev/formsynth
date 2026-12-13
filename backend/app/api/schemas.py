@@ -23,7 +23,8 @@ from ml_core.schemas.molecules import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-ComputeBackendMode = Literal["local_cpu", "colab_remote", "gpu_worker"]
+ComputeBackendMode = Literal["local_cpu", "colab_remote", "colab_api", "gpu_worker"]
+ComputeBackendType = ComputeBackendMode
 UserRole = Literal["admin", "technologist", "viewer"]
 TargetDirection = Literal["maximize", "minimize", "target_range"]
 ColumnRole = Literal[
@@ -302,6 +303,9 @@ class UploadPreviewOut(BaseModel):
     detected_targets: list[DetectedTargetOut]
 
 
+EtlUploadResponse = UploadPreviewOut
+
+
 class UploadCommitRequest(BaseModel):
     sheet_name: str | None = None
     header_row_index: int = Field(ge=0)
@@ -490,6 +494,7 @@ class RetrotestRunSummaryOut(BaseModel):
     alpha: float
     n_splits: int
     compute_backend: ComputeBackendMode
+    actual_engine: str | None = None
     model_version: str | None
     status: JobStatus
     n_batches_used: int
@@ -576,6 +581,7 @@ class OptimizationRunSummaryOut(BaseModel):
     n_candidates: int
     alpha: float
     compute_backend: ComputeBackendMode
+    actual_engine: str | None = None
     model_version: str | None
     status: JobStatus
     n_training_samples: int
@@ -719,6 +725,7 @@ class MolecularDesignRunSummaryOut(BaseModel):
     job_id: UUID | None
     status: JobStatus
     compute_backend: ComputeBackendMode
+    actual_engine: str | None = None
     model_version: str | None
     seed_smiles: list[str]
     n_candidates: int

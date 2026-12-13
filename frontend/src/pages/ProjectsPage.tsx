@@ -14,6 +14,8 @@ interface ProjectsPageProps {
   projects: ProjectOut[];
   activeProjectId: string | null;
   loading: boolean;
+  projectsError: string | null;
+  onRetryProjects: () => Promise<void>;
   onSelectProject: (projectId: string) => void;
   onProjectCreated: (project: ProjectOut) => void;
   onJobsUpdated: () => Promise<void>;
@@ -97,6 +99,8 @@ export function ProjectsPage({
   projects,
   activeProjectId,
   loading,
+  projectsError,
+  onRetryProjects,
   onSelectProject,
   onProjectCreated,
   onJobsUpdated,
@@ -297,8 +301,8 @@ export function ProjectsPage({
     }
 
     const parsedEpsilon = Number.parseFloat(epsilon.replace(",", "."));
-    if (Number.isNaN(parsedEpsilon) || parsedEpsilon <= 0 || parsedEpsilon > 10) {
-      setErrorMessage("Допуск баланса масс ε должен быть в диапазоне (0; 10] %.");
+    if (Number.isNaN(parsedEpsilon) || parsedEpsilon <= 0 || parsedEpsilon > 5) {
+      setErrorMessage("Допуск баланса масс ε должен быть в диапазоне (0; 5] %.");
       return;
     }
 
@@ -724,7 +728,7 @@ export function ProjectsPage({
                   type="number"
                   step="0.05"
                   min="0.01"
-                  max="10"
+                  max="5"
                   className="input input-num"
                   value={epsilon}
                   onChange={(e) => setEpsilon(e.target.value)}
@@ -773,6 +777,19 @@ export function ProjectsPage({
         <div className="table-wrap">
           {loading ? (
             <div className="empty-state">Загрузка списка проектов...</div>
+          ) : projectsError !== null ? (
+            <div className="panel-body">
+              <div className="alert alert-err" role="alert">
+                <span>Не удалось загрузить проекты: {projectsError}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void onRetryProjects()}
+                >
+                  Повторить
+                </button>
+              </div>
+            </div>
           ) : projects.length === 0 ? (
             <div className="empty-state">
               Проектов пока нет. Разверните демо-проект или создайте новый проект выше.
@@ -867,6 +884,16 @@ export function ProjectsPage({
                             }}
                           >
                             Оптимизация
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              onSelectProject(project.id);
+                              onNavigate("molecules");
+                            }}
+                          >
+                            Молекулы
                           </button>
                         </div>
                       </td>

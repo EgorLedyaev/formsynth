@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from catboost import CatBoostRegressor
 from numpy.typing import NDArray
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
-from sklearn.model_selection import KFold
+from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -39,6 +40,7 @@ DEFAULT_ESOL_CSV_PATH: Path = (
 
 _MORGAN_RADIUS = 2
 _MORGAN_BITS = 256
+_CACHE_LOCK = threading.Lock()
 _PREDICTOR_CACHE: dict[tuple[str, float], EsolSolubilityPredictor] = {}
 
 
@@ -49,8 +51,14 @@ def _featurize_mol(mol: RDKitMol) -> NDArray[np.float64]:
     return np.concatenate([desc, fp])
 
 
-def _load_esol_dataset(csv_path: Path) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Load and featurize MoleculeNet ESOL CSV strictly from a local file path."""
+def _load_esol_dataset(
+    csv_path: Path,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.str_]]:
+    """Load and featurize MoleculeNet ESOL CSV strictly from a local file path.
+
+    Returns ``(X, y, inchikeys)`` so cross-validation can group identical molecules by
+    ``InChIKey`` and eliminate duplicate-molecule leakage across folds.
+    """
     if not csv_path.is_file():
         raise FileNotFoundError(
             f"Local ESOL solubility benchmark CSV not found at '{csv_path}'. "
@@ -59,6 +67,7 @@ def _load_esol_dataset(csv_path: Path) -> tuple[NDArray[np.float64], NDArray[np.
 
     features: list[NDArray[np.float64]] = []
     targets: list[float] = []
+    inchikeys: list[str] = []
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
@@ -69,15 +78,21 @@ def _load_esol_dataset(csv_path: Path) -> tuple[NDArray[np.float64], NDArray[np.
             mol = Chem.MolFromSmiles(raw_smiles)
             if mol is None:
                 continue
+            ik = str(Chem.MolToInchiKey(mol)) or str(Chem.MolToSmiles(mol, canonical=True))
             features.append(_featurize_mol(mol))
             targets.append(float(raw_target))
+            inchikeys.append(ik)
 
     if len(features) < 50:
         raise ValueError(
             f"ESOL dataset at '{csv_path}' contains too few valid molecules ({len(features)})."
         )
 
-    return np.vstack(features).astype(np.float64), np.asarray(targets, dtype=np.float64)
+    return (
+        np.vstack(features).astype(np.float64),
+        np.asarray(targets, dtype=np.float64),
+        np.asarray(inchikeys, dtype=np.str_),
+    )
 
 
 def _build_esol_pipeline(*, random_seed: int = 42, iterations: int = 250) -> Pipeline:
@@ -103,39 +118,12 @@ def _build_esol_pipeline(*, random_seed: int = 42, iterations: int = 250) -> Pip
     )
 
 
-def has_chemprop_runtime() -> bool:
-    """Check whether Chemprop v2 + PyTorch are installed without importing either."""
+def is_chemprop_available() -> bool:
+    """Capability probe checking whether Chemprop v2 + PyTorch are installed (no imports)."""
     return (
         importlib.util.find_spec("chemprop") is not None
         and importlib.util.find_spec("torch") is not None
     )
-
-
-def predict_with_chemprop_if_available(
-    mols: Sequence[RDKitMol],
-    *,
-    checkpoint_path: Path | None = None,
-) -> list[float] | None:
-    """Lazy GPU hook for Chemprop v2 MPNN inference when locally installed and checkpoint exists.
-
-    Returns ``None`` cleanly when Chemprop or a local checkpoint is not present so callers
-    seamlessly fall back to the local CatBoost + MAPIE ESOL predictor without importing torch.
-    """
-    if checkpoint_path is None or not checkpoint_path.is_file():
-        return None
-    if not has_chemprop_runtime():
-        return None
-
-    # Lazy import strictly inside verified Chemprop runtime path (never at module import time).
-    import chemprop  # noqa: PLC0415
-    import torch  # noqa: PLC0415
-
-    if not hasattr(chemprop, "models") or not mols:
-        return None
-
-    # Reserved for locally fine-tuned Chemprop v2 MPNN checkpoints on GPU workers.
-    _ = torch.cuda.is_available()
-    return None
 
 
 class EsolSolubilityPredictor:
@@ -158,30 +146,48 @@ class EsolSolubilityPredictor:
         self.mapie_cv = mapie_cv
         self.iterations = iterations
 
+        self._lock = threading.Lock()
         self._X: NDArray[np.float64] | None = None
         self._y: NDArray[np.float64] | None = None
+        self._inchikeys: NDArray[np.str_] | None = None
         self._conformal_models: dict[float, MapieConformalPredictor] = {}
-        self._cv_metrics: dict[str, float] | None = None
+        self._cv_metrics: dict[float, dict[str, float]] = {}
 
     @property
     def cv_r2(self) -> float | None:
-        """Cached 5-fold CV R2 score if ``evaluate_5fold_cv`` has been run."""
-        if self._cv_metrics is None:
+        """Cached 5-fold GroupKFold CV R2 score for default ``alpha`` (if evaluated)."""
+        with self._lock:
+            default_key = round(self.alpha, 6)
+            if default_key in self._cv_metrics:
+                return self._cv_metrics[default_key].get("r2")
+            if self._cv_metrics:
+                latest_metrics = next(reversed(self._cv_metrics.values()))
+                return latest_metrics.get("r2")
             return None
-        return self._cv_metrics.get("r2")
 
-    def _ensure_dataset_loaded(self) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        if self._X is None or self._y is None:
-            self._X, self._y = _load_esol_dataset(self.csv_path)
-        return self._X, self._y
+    def get_cv_r2(self, alpha: float | None = None) -> float | None:
+        """Return cached 5-fold GroupKFold CV R2 for a specific ``alpha`` if available."""
+        key = round(self.alpha if alpha is None else alpha, 6)
+        with self._lock:
+            metrics = self._cv_metrics.get(key)
+            return metrics.get("r2") if metrics is not None else None
+
+    def _ensure_dataset_loaded(
+        self,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.str_]]:
+        with self._lock:
+            if self._X is None or self._y is None or self._inchikeys is None:
+                self._X, self._y, self._inchikeys = _load_esol_dataset(self.csv_path)
+            return self._X, self._y, self._inchikeys
 
     def fit(self, *, alpha: float | None = None) -> EsolSolubilityPredictor:
         """Fit CatBoost + MAPIE CV+ conformal predictor on the full local ESOL dataset."""
         target_alpha = round(self.alpha if alpha is None else alpha, 6)
-        if target_alpha in self._conformal_models:
-            return self
+        with self._lock:
+            if target_alpha in self._conformal_models:
+                return self
 
-        x_all, y_all = self._ensure_dataset_loaded()
+        x_all, y_all, _ = self._ensure_dataset_loaded()
         pipeline = _build_esol_pipeline(
             random_seed=self.random_seed,
             iterations=self.iterations,
@@ -193,27 +199,46 @@ class EsolSolubilityPredictor:
             random_state=self.random_seed,
         )
         conformal.fit(x_all, y_all)
-        self._conformal_models[target_alpha] = conformal
+        with self._lock:
+            self._conformal_models[target_alpha] = conformal
         return self
 
-    def evaluate_5fold_cv(self, alpha: float = 0.10) -> dict[str, float]:
-        """Run strict leakage-free 5-fold cross-validation on local ESOL molecules.
+    def evaluate_5fold_cv(
+        self,
+        alpha: float = 0.10,
+        *,
+        y_override: NDArray[np.float64] | None = None,
+    ) -> dict[str, float]:
+        """Run strict leakage-free 5-fold InChIKey-grouped CV on local ESOL molecules.
 
-        Every preprocessing step (imputer, scaler), CatBoost model, and MAPIE conformal
-        calibrator is fitted strictly inside each training fold.
+        Uses ``GroupKFold(n_splits=5)`` grouped by ``InChIKey`` so identical molecules
+        (duplicate InChIKeys in ``delaney-processed.csv``) NEVER leak between train and
+        test folds. Every preprocessing step (imputer, scaler), CatBoost model, and MAPIE
+        conformal calibrator is fitted strictly inside each training fold.
         """
         if not (0.0 < alpha < 0.5):
             raise ValueError(f"alpha must lie strictly in (0, 0.5), got {alpha}.")
 
-        x_all, y_all = self._ensure_dataset_loaded()
+        alpha_key = round(alpha, 6)
+        x_all, y_loaded, groups = self._ensure_dataset_loaded()
+        if y_override is not None:
+            y_all = np.asarray(y_override, dtype=np.float64).reshape(-1)
+            if y_all.shape[0] != x_all.shape[0]:
+                raise ValueError(
+                    f"y_override length ({y_all.shape[0]}) must match "
+                    f"dataset rows ({x_all.shape[0]})."
+                )
+        else:
+            y_all = y_loaded
+
         n_samples = int(y_all.shape[0])
-        kf = KFold(n_splits=5, shuffle=True, random_state=self.random_seed)
+        gkf = GroupKFold(n_splits=5, shuffle=True, random_state=self.random_seed)
 
         oof_hat = np.empty(n_samples, dtype=np.float64)
         oof_low = np.empty(n_samples, dtype=np.float64)
         oof_high = np.empty(n_samples, dtype=np.float64)
 
-        for fold_idx, (train_idx, test_idx) in enumerate(kf.split(x_all)):
+        for fold_idx, (train_idx, test_idx) in enumerate(gkf.split(x_all, y_all, groups=groups)):
             pipeline = _build_esol_pipeline(
                 random_seed=self.random_seed + fold_idx,
                 iterations=self.iterations,
@@ -236,8 +261,11 @@ class EsolSolubilityPredictor:
             "rmse": round(float(root_mean_squared_error(y_all, oof_hat)), 4),
             "picp": round(float(np.mean((y_all >= oof_low) & (y_all <= oof_high))), 4),
             "n_evaluated": float(n_samples),
+            "n_unique_inchikeys": float(len(set(groups.tolist()))),
         }
-        self._cv_metrics = metrics
+        if y_override is None:
+            with self._lock:
+                self._cv_metrics[alpha_key] = metrics
         return metrics
 
     def predict_intervals_batch(
@@ -251,10 +279,13 @@ class EsolSolubilityPredictor:
             return []
 
         target_alpha = round(self.alpha if alpha is None else alpha, 6)
-        if target_alpha not in self._conformal_models:
+        with self._lock:
+            conformal = self._conformal_models.get(target_alpha)
+        if conformal is None:
             self.fit(alpha=target_alpha)
+            with self._lock:
+                conformal = self._conformal_models[target_alpha]
 
-        conformal = self._conformal_models[target_alpha]
         x_query = np.vstack([_featurize_mol(mol) for mol in mols]).astype(np.float64)
         y_hat, y_low, y_high = conformal.predict_interval(x_query)
 
@@ -291,9 +322,10 @@ def get_esol_predictor(
     """Return a cached, fitted ``EsolSolubilityPredictor`` singleton for instant repeated calls."""
     resolved_path = (csv_path if csv_path is not None else DEFAULT_ESOL_CSV_PATH).resolve()
     key = (str(resolved_path), round(alpha, 6))
-    predictor = _PREDICTOR_CACHE.get(key)
-    if predictor is None:
-        predictor = EsolSolubilityPredictor(csv_path=resolved_path, alpha=alpha)
-        predictor.fit(alpha=alpha)
-        _PREDICTOR_CACHE[key] = predictor
-    return predictor
+    with _CACHE_LOCK:
+        predictor = _PREDICTOR_CACHE.get(key)
+        if predictor is None:
+            predictor = EsolSolubilityPredictor(csv_path=resolved_path, alpha=alpha)
+            predictor.fit(alpha=alpha)
+            _PREDICTOR_CACHE[key] = predictor
+        return predictor

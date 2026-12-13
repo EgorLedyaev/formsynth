@@ -38,6 +38,7 @@ from app.etl.parsers import parse_ingredients_catalog_csv
 from app.etl.synonyms import normalize_synonym_text
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["ingredients_constraints_targets"])
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
 async def _ensure_project(
@@ -216,7 +217,27 @@ async def update_ingredient(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ingredient not found.")
 
     if payload.canonical_code is not None:
-        ing.canonical_code = payload.canonical_code.strip()
+        new_code = payload.canonical_code.strip()
+        if new_code != ing.canonical_code:
+            duplicate = (
+                await session.execute(
+                    select(Ingredient).where(
+                        Ingredient.project_id == project_id,
+                        Ingredient.tenant_id == current_user.tenant_id,
+                        Ingredient.canonical_code == new_code,
+                        Ingredient.id != ingredient_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if duplicate is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Ingredient with canonical_code '{new_code}' "
+                        "already exists in this project."
+                    ),
+                )
+        ing.canonical_code = new_code
     if payload.canonical_name is not None:
         ing.canonical_name = payload.canonical_name.strip()
     if payload.category is not None:
@@ -312,6 +333,11 @@ async def import_ingredients_csv(
     """Import raw material catalog CSV including synonyms and bidirectional forbidden pairs."""
     await _ensure_project(session, tenant_id=current_user.tenant_id, project_id=project_id)
     raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded CSV file exceeds the 25 MB limit.",
+        )
     try:
         catalog_rows = parse_ingredients_catalog_csv(raw_bytes)
     except ValueError as exc:
@@ -649,12 +675,46 @@ async def create_group_constraint(
 ) -> GroupConstraintOut:
     """Create a group sum dosage constraint across a category or explicit ingredient list."""
     await _ensure_project(session, tenant_id=current_user.tenant_id, project_id=project_id)
+    cleaned_category = (
+        payload.category.strip() if payload.category and payload.category.strip() else None
+    )
+    unique_ing_ids = list(dict.fromkeys(payload.ingredient_ids))
+    if not cleaned_category and not unique_ing_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Group constraint must specify either a non-empty category "
+                "or at least one ingredient_id."
+            ),
+        )
+    if unique_ing_ids:
+        found_ids = set(
+            (
+                await session.execute(
+                    select(Ingredient.id).where(
+                        Ingredient.project_id == project_id,
+                        Ingredient.tenant_id == current_user.tenant_id,
+                        Ingredient.id.in_(unique_ing_ids),
+                    )
+                )
+            ).scalars()
+        )
+        missing_ids = [str(iid) for iid in unique_ing_ids if iid not in found_ids]
+        if missing_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "One or more ingredient_ids do not belong to this project: "
+                    f"{', '.join(missing_ids)}."
+                ),
+            )
+
     group = IngredientGroupConstraint(
         tenant_id=current_user.tenant_id,
         project_id=project_id,
         name=payload.name.strip(),
-        category=payload.category.strip() if payload.category else None,
-        ingredient_ids=list(payload.ingredient_ids) if payload.ingredient_ids else [],
+        category=cleaned_category,
+        ingredient_ids=unique_ing_ids,
         min_sum_pct=Decimal(str(payload.min_sum_pct)),
         max_sum_pct=Decimal(str(payload.max_sum_pct)),
     )
@@ -790,7 +850,24 @@ async def update_target(
 
     updates = payload.model_dump(exclude_unset=True)
     if "property_name" in updates and updates["property_name"] is not None:
-        spec.property_name = str(updates["property_name"]).strip()
+        new_prop_name = str(updates["property_name"]).strip()
+        if new_prop_name != spec.property_name:
+            duplicate_spec = (
+                await session.execute(
+                    select(TargetSpec).where(
+                        TargetSpec.project_id == project_id,
+                        TargetSpec.tenant_id == current_user.tenant_id,
+                        TargetSpec.property_name == new_prop_name,
+                        TargetSpec.id != target_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if duplicate_spec is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Target spec for '{new_prop_name}' already exists.",
+                )
+        spec.property_name = new_prop_name
     if "unit" in updates:
         raw_u = updates["unit"]
         spec.unit = str(raw_u).strip() if raw_u else None

@@ -162,6 +162,7 @@ class MoleculeGenerateResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_version: str = Field(min_length=1)
+    actual_engine: str = Field(default="rdkit_brics_esol_catboost_cpu", min_length=1)
     esol_cv_r2: float | None = None
     warnings: list[str] = Field(default_factory=list)
     candidates: list[MoleculeCandidate]

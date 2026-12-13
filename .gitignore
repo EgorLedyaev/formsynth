@@ -24,6 +24,7 @@ frontend/.vite/
 
 # Runtime uploads & local databases (keep data/samples/ tracked)
 data/uploads/
+.local_dev/
 *.sqlite
 *.sqlite3
 *.db

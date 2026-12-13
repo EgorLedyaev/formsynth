@@ -114,10 +114,26 @@ _CYRILLIC_TRANSLIT: dict[str, str] = {
     "№": "#",
     "—": "-",
     "–": "-",
+    "…": "...",
+    "₽": "RUB",
+    "•": "*",
+    "≥": ">=",
+    "≤": "<=",
+    "×": "x",
     "°": " deg",
     "²": "2",
+    "³": "3",
     "±": "+/-",
 }
+
+_EXCEL_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_excel_text(value: str) -> str:
+    """Neutralize spreadsheet formula injection on user-controlled text cells."""
+    if value and value[0] in _EXCEL_FORMULA_PREFIXES:
+        return f"'{value}"
+    return value
 
 
 def _transliterate_ascii(text: str) -> str:
@@ -183,13 +199,13 @@ def build_retrotest_xlsx(project_name: str, detail: RetrotestRunDetailOut) -> by
     )
     confidence_pct = round((1.0 - detail.alpha) * 100.0, 1)
     meta_rows: list[tuple[str, str | int | float]] = [
-        ("Проект", project_name),
+        ("Проект", _safe_excel_text(project_name)),
         ("ID запуска", str(detail.id)),
         ("Режим валидации", mode_label),
         ("Доверительный интервал", f"{confidence_pct:.1f}% (alpha={detail.alpha:.2f})"),
         ("Число фолдов (n_splits)", detail.n_splits),
         ("Вычислительный бэкенд", detail.compute_backend),
-        ("Версия модели", detail.model_version or "—"),
+        ("Версия модели", _safe_excel_text(detail.model_version or "—")),
         ("Использовано замесов", detail.n_batches_used),
         ("Исключено замесов", detail.n_excluded_batches),
         ("Дата запуска (UTC)", detail.created_at.strftime("%Y-%m-%d %H:%M:%S")),
@@ -227,7 +243,7 @@ def build_retrotest_xlsx(project_name: str, detail: RetrotestRunDetailOut) -> by
     cur_row = metrics_header_row + 1
     for m in detail.metrics:
         values: list[str | int | float] = [
-            m.property_name,
+            _safe_excel_text(m.property_name),
             m.r2,
             m.baseline_r2,
             m.mae,
@@ -302,10 +318,11 @@ def build_retrotest_xlsx(project_name: str, detail: RetrotestRunDetailOut) -> by
 
     pred_row = 2
     for prop_name, points in detail.predictions.items():
+        safe_prop = _safe_excel_text(prop_name)
         for pt in points:
             row_vals: list[str | int | float | None] = [
-                prop_name,
-                pt.batch_code,
+                safe_prop,
+                _safe_excel_text(pt.batch_code),
                 pt.experiment_date.isoformat() if pt.experiment_date else "",
                 pt.y_true,
                 pt.y_hat,
@@ -367,11 +384,12 @@ def build_retrotest_xlsx(project_name: str, detail: RetrotestRunDetailOut) -> by
 
     err_row = 2
     for prop_name, points in detail.top_errors.items():
+        safe_prop = _safe_excel_text(prop_name)
         for rank, pt in enumerate(points, start=1):
             row_vals = [
-                prop_name,
+                safe_prop,
                 rank,
-                pt.batch_code,
+                _safe_excel_text(pt.batch_code),
                 pt.experiment_date.isoformat() if pt.experiment_date else "",
                 pt.y_true,
                 pt.y_hat,

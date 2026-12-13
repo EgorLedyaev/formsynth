@@ -132,15 +132,57 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
     )
 
 
-def _serialize_summary(run: MolecularRun) -> MolecularDesignRunSummaryOut:
+def _infer_actual_engine(model_version: str | None) -> str | None:
+    """Deterministically infer actual_engine for older molecular runs without job metadata."""
+    if not model_version:
+        return None
+    lowered = model_version.lower()
+    if any(tok in lowered for tok in ("chemprop", "reinvent", "aizynth")):
+        return "chemprop_reinvent_aizynth_gpu"
+    return "rdkit_brics_esol_catboost_cpu"
+
+
+async def _load_actual_engines_by_job_id(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    job_ids: list[UUID],
+) -> dict[UUID, str]:
+    """Read persisted actual_engine values from linked BackgroundJob.result_json records."""
+    if not job_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(BackgroundJob.id, BackgroundJob.result_json).where(
+                BackgroundJob.tenant_id == tenant_id,
+                BackgroundJob.id.in_(job_ids),
+            )
+        )
+    ).all()
+    resolved: dict[UUID, str] = {}
+    for jid, result_json in rows:
+        if isinstance(result_json, dict):
+            raw_engine = result_json.get("actual_engine")
+            if isinstance(raw_engine, str) and raw_engine.strip():
+                resolved[jid] = raw_engine.strip()
+    return resolved
+
+
+def _serialize_summary(
+    run: MolecularRun,
+    *,
+    actual_engine: str | None = None,
+) -> MolecularDesignRunSummaryOut:
     candidates = list(run.candidates)
     solved_count = sum(1 for c in candidates if c.is_solved)
+    resolved_engine = actual_engine or _infer_actual_engine(run.model_version)
     return MolecularDesignRunSummaryOut(
         id=run.id,
         project_id=run.project_id,
         job_id=run.job_id,
         status=cast(JobStatus, run.status),
         compute_backend=cast(ComputeBackendMode, run.compute_backend),
+        actual_engine=resolved_engine,
         model_version=run.model_version,
         seed_smiles=[str(s) for s in (run.seed_smiles_json or [])],
         n_candidates=int(run.n_candidates),
@@ -159,8 +201,12 @@ def _serialize_summary(run: MolecularRun) -> MolecularDesignRunSummaryOut:
     )
 
 
-def _serialize_detail(run: MolecularRun) -> MolecularDesignRunDetailOut:
-    summary = _serialize_summary(run)
+def _serialize_detail(
+    run: MolecularRun,
+    *,
+    actual_engine: str | None = None,
+) -> MolecularDesignRunDetailOut:
+    summary = _serialize_summary(run, actual_engine=actual_engine)
     sorted_candidates = sorted(run.candidates, key=lambda c: c.rank)
 
     constraints: dict[str, tuple[float | None, float | None]] = {}
@@ -289,16 +335,47 @@ async def start_molecular_design_run(
     run_id = run.id
     await session.commit()
 
-    async_result = run_molecular_design_task.apply_async(
-        kwargs={
-            "tenant_id": str(current_user.tenant_id),
-            "project_id": str(project.id),
-            "job_id": str(job_id),
-            "run_id": str(run_id),
-            "molecule_payload": generate_req.model_dump(mode="json"),
-        },
-        queue="gpu_compute",
-    )
+    try:
+        async_result = run_molecular_design_task.apply_async(
+            kwargs={
+                "tenant_id": str(current_user.tenant_id),
+                "project_id": str(project.id),
+                "job_id": str(job_id),
+                "run_id": str(run_id),
+                "molecule_payload": generate_req.model_dump(mode="json"),
+            },
+            queue="gpu_compute",
+        )
+    except Exception as exc:
+        session.expire_all()
+        await set_tenant_context(session, current_user.tenant_id)
+        failed_job = (
+            await session.execute(
+                select(BackgroundJob).where(
+                    BackgroundJob.id == job_id,
+                    BackgroundJob.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_job is not None:
+            failed_job.status = "FAILED"
+            failed_job.error_message = str(exc)
+        failed_run = (
+            await session.execute(
+                select(MolecularRun).where(
+                    MolecularRun.id == run_id,
+                    MolecularRun.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_run is not None:
+            failed_run.status = "FAILED"
+            failed_run.error_message = str(exc)
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Task queue unavailable: {exc}",
+        ) from exc
     task_id = str(async_result.id) if async_result.id is not None else None
 
     # Re-bind PG RLS context and expire identity map after commit / eager execution
@@ -327,7 +404,15 @@ async def start_molecular_design_run(
     ).scalar_one()
     await session.flush()
 
-    summary = _serialize_summary(refreshed_run)
+    raw_engine = (
+        refreshed_job.result_json.get("actual_engine")
+        if isinstance(refreshed_job.result_json, dict)
+        else None
+    )
+    resolved_engine = (
+        str(raw_engine).strip() if isinstance(raw_engine, str) and raw_engine else None
+    )
+    summary = _serialize_summary(refreshed_run, actual_engine=resolved_engine)
     return MolecularDesignStartResponse(
         run=summary,
         job_id=refreshed_job.id,
@@ -363,7 +448,19 @@ async def list_molecular_design_runs(
             )
         ).scalars()
     )
-    return [_serialize_summary(r) for r in runs]
+    job_ids = [r.job_id for r in runs if r.job_id is not None]
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=job_ids,
+    )
+    return [
+        _serialize_summary(
+            r,
+            actual_engine=engine_by_job.get(r.job_id) if r.job_id is not None else None,
+        )
+        for r in runs
+    ]
 
 
 @router.get(
@@ -388,7 +485,13 @@ async def get_molecular_design_run(
         project_id=project_id,
         run_id=run_id,
     )
-    return _serialize_detail(run)
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=[run.job_id] if run.job_id is not None else [],
+    )
+    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
+    return _serialize_detail(run, actual_engine=actual_engine)
 
 
 @router.get("/projects/{project_id}/molecules/design/{run_id}/export")
@@ -420,7 +523,13 @@ async def export_molecular_design_report(
             ),
         )
 
-    detail = _serialize_detail(run)
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=[run.job_id] if run.job_id is not None else [],
+    )
+    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
+    detail = _serialize_detail(run, actual_engine=actual_engine)
     short_id = str(run.id)[:8]
 
     if export_format == "xlsx":

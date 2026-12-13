@@ -6,14 +6,22 @@ import { ComputeBackendBadge } from "../components/StatusBadges";
 
 interface LoginPageProps {
   health: HealthResponse | null;
+  sessionWarning?: string | null;
+  onRetrySession?: () => Promise<void>;
   onLoginSuccess: (user: UserOut) => void;
 }
 
-export function LoginPage({ health, onLoginSuccess }: LoginPageProps) {
+export function LoginPage({
+  health,
+  sessionWarning = null,
+  onRetrySession,
+  onLoginSuccess,
+}: LoginPageProps) {
   const [email, setEmail] = useState<string>("");
   const [password, setPassword] = useState<string>("");
   const [tenantSlug, setTenantSlug] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [retryingSession, setRetryingSession] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -65,6 +73,25 @@ export function LoginPage({ health, onLoginSuccess }: LoginPageProps) {
         <p className="login-desc">
           Авторизация с изоляцией данных по тенанту (PostgreSQL RLS).
         </p>
+
+        {sessionWarning !== null && (
+          <div className="alert alert-warn" role="status" style={{ marginBottom: 14 }}>
+            <span>{sessionWarning}</span>
+            {onRetrySession !== undefined && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={retryingSession}
+                onClick={() => {
+                  setRetryingSession(true);
+                  void onRetrySession().finally(() => setRetryingSession(false));
+                }}
+              >
+                {retryingSession ? "Проверка..." : "Повторить"}
+              </button>
+            )}
+          </div>
+        )}
 
         {errorMessage !== null && (
           <div className="alert alert-err" role="alert" style={{ marginBottom: 14 }}>

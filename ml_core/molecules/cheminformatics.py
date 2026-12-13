@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import math
 import os
 import re
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
 
 # Silence noisy RDKit stderr warnings during invalid-SMILES parsing in production/tests.
 RDLogger.DisableLog("rdApp.error")
+
+logger = logging.getLogger(__name__)
 
 _XML_DECL_RE = re.compile(r"^\s*<\?xml[^>]*\?>\s*", flags=re.IGNORECASE)
 _RDKIT_XMLNS_RE = re.compile(r"\s+xmlns:rdkit=['\"][^'\"]*['\"]")
@@ -110,8 +113,11 @@ def compute_sa_score(mol: RDKitMol) -> float:
             raw = float(sascorer.calculateScore(mol))
             if math.isfinite(raw):
                 return float(min(10.0, max(1.0, raw)))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "RDKit Contrib sascorer failed; falling back to heuristic SA_Score: %s",
+                exc,
+            )
 
     # Deterministic complexity fallback if Contrib SA_Score is unavailable.
     n_heavy = max(1, int(mol.GetNumHeavyAtoms()))
@@ -268,7 +274,14 @@ def validate_molecule(
 
     tanimoto_to_ref: float | None = None
     if request.reference_smiles is not None and request.reference_smiles.strip():
-        ref_mol, _, _ = parse_and_canonicalize(request.reference_smiles)
+        try:
+            ref_mol, _, _ = parse_and_canonicalize(request.reference_smiles)
+        except ValueError as exc:
+            return MoleculeValidateResponse(
+                valid=False,
+                error_message=f"Invalid reference_smiles: {exc}",
+                raw_smiles=request.smiles,
+            )
         tanimoto_to_ref = round(compute_tanimoto(mol, ref_mol), 4)
 
     max_tanimoto_excluded: float | None = None

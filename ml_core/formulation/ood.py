@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.spatial.distance import pdist
 from sklearn.covariance import LedoitWolf
 from sklearn.impute import SimpleImputer
 from sklearn.neighbors import NearestNeighbors
@@ -12,6 +13,7 @@ from sklearn.preprocessing import StandardScaler
 from ml_core.schemas.common import OODStatus
 
 _NORM_EPS = 1e-6
+_POSITIVE_DIST_FLOOR = 1e-9
 
 
 class LedoitWolfKnnOODDetector:
@@ -75,17 +77,6 @@ class LedoitWolfKnnOODDetector:
         self._imputer = imputer
         self._scaler = scaler
 
-        # Fit Ledoit-Wolf shrinkage covariance (positive definite even on singular simplex data).
-        if float(np.max(np.ptp(x_scaled, axis=0))) <= 1e-12:
-            self._location = np.mean(x_scaled, axis=0).astype(np.float64)
-            self._precision = np.eye(n_features, dtype=np.float64)
-        else:
-            lw = LedoitWolf().fit(x_scaled)
-            self._location = np.asarray(lw.location_, dtype=np.float64)
-            self._precision = np.asarray(lw.precision_, dtype=np.float64)
-
-        d_m_train = self._mahalanobis_distances(x_scaled)
-
         # Fit kNN index and compute leave-one-out training kNN distances (drop self distance 0).
         k = min(self._max_neighbors, max(2, n_train - 1)) if n_train >= 3 else 1
         self._k = k
@@ -97,11 +88,60 @@ class LedoitWolfKnnOODDetector:
         dists_train, _ = knn.kneighbors(x_scaled, n_neighbors=loo_neighbors)
         d_knn_train = np.asarray(np.mean(dists_train[:, 1:], axis=1), dtype=np.float64)
 
-        self._med_m = float(np.median(d_m_train))
-        self._med_knn = float(np.median(d_knn_train))
+        is_replicated_doe = float(np.median(d_knn_train)) <= _POSITIVE_DIST_FLOOR
+        x_unique = np.unique(np.round(x_scaled, 9), axis=0) if is_replicated_doe else x_scaled
+
+        # Fit Ledoit-Wolf shrinkage covariance (positive definite even on singular simplex data).
+        # On heavily replicated DOE tables (>=50% identical rows), fit Ledoit-Wolf on unique
+        # design points so replicates do not artificially under-shrink the precision matrix.
+        cov_source = x_unique if (is_replicated_doe and x_unique.shape[0] >= 2) else x_scaled
+        if float(np.max(np.ptp(cov_source, axis=0))) <= 1e-12:
+            self._location = np.mean(cov_source, axis=0).astype(np.float64)
+            self._precision = np.eye(n_features, dtype=np.float64)
+        else:
+            lw = LedoitWolf().fit(cov_source)
+            self._location = np.asarray(lw.location_, dtype=np.float64)
+            self._precision = np.asarray(lw.precision_, dtype=np.float64)
+
+        d_m_train = self._mahalanobis_distances(x_scaled)
+
+        pos_m = d_m_train[d_m_train > _POSITIVE_DIST_FLOOR]
+        self._med_m = float(np.median(pos_m)) if pos_m.size > 0 else 1.0
+
+        pos_knn = d_knn_train[d_knn_train > _POSITIVE_DIST_FLOOR]
+        d_knn_cal = d_knn_train
+
+        if is_replicated_doe:
+            # Replicated DOE guard (>=50% identical design points): never divide by med_knn=0.
+            if pos_knn.size > 0 and float(np.percentile(d_knn_train, 90)) > _POSITIVE_DIST_FLOOR:
+                self._med_knn = float(np.median(pos_knn))
+            elif x_unique.shape[0] >= 2:
+                k_u = min(self._max_neighbors, max(1, int(x_unique.shape[0]) - 1))
+                knn_u = NearestNeighbors(
+                    n_neighbors=min(k_u + 1, int(x_unique.shape[0])),
+                    metric="euclidean",
+                )
+                knn_u.fit(x_unique)
+                du_all, _ = knn_u.kneighbors(
+                    x_scaled,
+                    n_neighbors=min(k_u + 1, int(x_unique.shape[0])),
+                )
+                d_knn_u = np.asarray(np.mean(du_all[:, 1:], axis=1), dtype=np.float64)
+                pos_u = d_knn_u[d_knn_u > _POSITIVE_DIST_FLOOR]
+                if pos_u.size > 0:
+                    self._med_knn = float(np.median(pos_u))
+                    d_knn_cal = d_knn_u
+                else:
+                    pair_dists = pdist(x_unique, metric="euclidean")
+                    pos_pair = pair_dists[pair_dists > _POSITIVE_DIST_FLOOR]
+                    self._med_knn = float(np.median(pos_pair)) if pos_pair.size > 0 else 1.0
+            else:
+                self._med_knn = 1.0
+        else:
+            self._med_knn = float(np.median(d_knn_train))
 
         train_scores = 0.5 * (
-            d_m_train / (self._med_m + _NORM_EPS) + d_knn_train / (self._med_knn + _NORM_EPS)
+            d_m_train / (self._med_m + _NORM_EPS) + d_knn_cal / (self._med_knn + _NORM_EPS)
         )
 
         p90 = max(0.0, float(np.percentile(train_scores, 90)))

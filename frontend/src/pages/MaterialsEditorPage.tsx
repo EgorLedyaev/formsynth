@@ -51,13 +51,25 @@ function parseSynonyms(text: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-function parseOptionalFloat(text: string): number | null {
+function parseRequiredFloat(text: string): number | null {
   const trimmed = text.trim();
   if (!trimmed) {
     return null;
   }
-  const value = Number.parseFloat(trimmed.replace(",", "."));
-  return Number.isNaN(value) ? null : value;
+  const value = Number(trimmed.replace(/\s+/g, "").replace(",", "."));
+  return Number.isNaN(value) || !Number.isFinite(value) ? null : value;
+}
+
+function parseOptionalFloat(text: string): { value: number | null; valid: boolean } {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { value: null, valid: true };
+  }
+  const value = Number(trimmed.replace(/\s+/g, "").replace(",", "."));
+  if (Number.isNaN(value) || !Number.isFinite(value)) {
+    return { value: null, valid: false };
+  }
+  return { value, valid: true };
 }
 
 function toIngredientDraft(ing: IngredientOut): IngredientDraft {
@@ -244,16 +256,16 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       return;
     }
 
-    const price = Number.parseFloat(draft.price_rub_per_kg.replace(",", "."));
-    const minPct = Number.parseFloat(draft.min_pct.replace(",", "."));
-    const maxPct = Number.parseFloat(draft.max_pct.replace(",", "."));
-    if (Number.isNaN(price) || price < 0) {
+    const price = parseRequiredFloat(draft.price_rub_per_kg);
+    const minPct = parseRequiredFloat(draft.min_pct);
+    const maxPct = parseRequiredFloat(draft.max_pct);
+    if (price === null || price < 0) {
       setErrorMessage("Цена сырья должна быть неотрицательным числом.");
       return;
     }
     if (
-      Number.isNaN(minPct) ||
-      Number.isNaN(maxPct) ||
+      minPct === null ||
+      maxPct === null ||
       minPct < 0 ||
       maxPct > 100 ||
       minPct > maxPct
@@ -327,11 +339,21 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       return;
     }
 
-    const price = Number.parseFloat(newPrice.replace(",", "."));
-    const minPct = Number.parseFloat(newMinPct.replace(",", "."));
-    const maxPct = Number.parseFloat(newMaxPct.replace(",", "."));
-    if (Number.isNaN(price) || price < 0 || Number.isNaN(minPct) || Number.isNaN(maxPct)) {
-      setErrorMessage("Проверьте корректность цены и границ min/max %.");
+    const price = parseRequiredFloat(newPrice);
+    const minPct = parseRequiredFloat(newMinPct);
+    const maxPct = parseRequiredFloat(newMaxPct);
+    if (price === null || price < 0) {
+      setErrorMessage("Цена сырья должна быть неотрицательным числом.");
+      return;
+    }
+    if (
+      minPct === null ||
+      maxPct === null ||
+      minPct < 0 ||
+      maxPct > 100 ||
+      minPct > maxPct
+    ) {
+      setErrorMessage("Должно выполняться 0 ≤ min% ≤ max% ≤ 100.");
       return;
     }
 
@@ -442,10 +464,23 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       setErrorMessage("Укажите название группового ограничения.");
       return;
     }
-    const minSum = Number.parseFloat(groupMinSum.replace(",", "."));
-    const maxSum = Number.parseFloat(groupMaxSum.replace(",", "."));
-    if (Number.isNaN(minSum) || Number.isNaN(maxSum) || minSum > maxSum) {
-      setErrorMessage("Проверьте корректность границ суммы долей группы.");
+    const trimmedCategory = groupCategory.trim();
+    if (trimmedCategory.length === 0 && groupSelectedIds.length === 0) {
+      setErrorMessage(
+        "Укажите категорию сырья или выберите хотя бы один компонент группы.",
+      );
+      return;
+    }
+    const minSum = parseRequiredFloat(groupMinSum);
+    const maxSum = parseRequiredFloat(groupMaxSum);
+    if (
+      minSum === null ||
+      maxSum === null ||
+      minSum < 0 ||
+      maxSum > 100 ||
+      minSum > maxSum
+    ) {
+      setErrorMessage("Должно выполняться 0 ≤ min сумма % ≤ max сумма % ≤ 100.");
       return;
     }
 
@@ -453,7 +488,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
     try {
       const created = await apiClient.createGroupConstraint(project.id, {
         name: groupName.trim(),
-        category: groupCategory.trim().length > 0 ? groupCategory.trim() : null,
+        category: trimmedCategory.length > 0 ? trimmedCategory : null,
         ingredient_ids: groupSelectedIds,
         min_sum_pct: minSum,
         max_sum_pct: maxSum,
@@ -521,13 +556,28 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       return;
     }
 
+    const minParsed = parseOptionalFloat(newTargetMin);
+    const maxParsed = parseOptionalFloat(newTargetMax);
+    if (!minParsed.valid || !maxParsed.valid) {
+      setErrorMessage("Границы допуска min/max должны быть корректными числами.");
+      return;
+    }
+    if (
+      minParsed.value !== null &&
+      maxParsed.value !== null &&
+      minParsed.value > maxParsed.value
+    ) {
+      setErrorMessage("Минимальный допуск не может превышать максимальный.");
+      return;
+    }
+
     setAddingTarget(true);
     try {
       const created = await apiClient.createTarget(project.id, {
         property_name: newTargetProp.trim(),
         unit: newTargetUnit.trim().length > 0 ? newTargetUnit.trim() : null,
-        min_limit: parseOptionalFloat(newTargetMin),
-        max_limit: parseOptionalFloat(newTargetMax),
+        min_limit: minParsed.value,
+        max_limit: maxParsed.value,
         direction: newTargetDir,
         is_cost_target: newTargetCost,
       });
@@ -560,14 +610,34 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       return;
     }
 
+    if (!draft.property_name.trim()) {
+      setErrorMessage("Укажите наименование целевого свойства ГОСТ/ТУ.");
+      return;
+    }
+
+    const minParsed = parseOptionalFloat(draft.min_limit);
+    const maxParsed = parseOptionalFloat(draft.max_limit);
+    if (!minParsed.valid || !maxParsed.valid) {
+      setErrorMessage("Границы допуска min/max должны быть корректными числами.");
+      return;
+    }
+    if (
+      minParsed.value !== null &&
+      maxParsed.value !== null &&
+      minParsed.value > maxParsed.value
+    ) {
+      setErrorMessage("Минимальный допуск не может превышать максимальный.");
+      return;
+    }
+
     setErrorMessage(null);
     setSavingTargetIds((prev) => ({ ...prev, [targetId]: true }));
     try {
       const updated = await apiClient.updateTarget(project.id, targetId, {
         property_name: draft.property_name.trim(),
         unit: draft.unit.trim().length > 0 ? draft.unit.trim() : null,
-        min_limit: parseOptionalFloat(draft.min_limit),
-        max_limit: parseOptionalFloat(draft.max_limit),
+        min_limit: minParsed.value,
+        max_limit: maxParsed.value,
         direction: draft.direction,
         is_cost_target: draft.is_cost_target,
       });

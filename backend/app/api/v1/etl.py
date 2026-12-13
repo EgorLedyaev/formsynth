@@ -63,6 +63,7 @@ _ALLOWED_EXTENSIONS: dict[str, FileFormat] = {
     ".pdf": "pdf",
 }
 _FOUR_DP = Decimal("0.0001")
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
 async def _ensure_project(
@@ -179,6 +180,35 @@ def _serialize_batch(
     )
 
 
+async def _load_catalog_entries(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    project_id: UUID,
+) -> list[CatalogIngredientEntry]:
+    catalog_models = list(
+        (
+            await session.execute(
+                select(Ingredient)
+                .options(selectinload(Ingredient.synonyms))
+                .where(
+                    Ingredient.project_id == project_id,
+                    Ingredient.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    return [
+        CatalogIngredientEntry(
+            ingredient_id=ing.id,
+            canonical_code=ing.canonical_code,
+            canonical_name=ing.canonical_name,
+            synonyms=tuple(s.synonym_text for s in ing.synonyms),
+        )
+        for ing in catalog_models
+    ]
+
+
 @router.post("/uploads", response_model=UploadPreviewOut, status_code=status.HTTP_201_CREATED)
 async def upload_file_preview(
     project_id: UUID,
@@ -201,6 +231,11 @@ async def upload_file_preview(
         )
 
     raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded file exceeds the 25 MB limit.",
+        )
     if not raw_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -226,28 +261,11 @@ async def upload_file_preview(
     rel_key = f"{current_user.tenant_id}/{project_id}/{upload_id}_{safe_name}"
     stored_path = storage.save_bytes(rel_key, raw_bytes)
 
-    # Load ingredient catalog for 3-tier synonym matching
-    catalog_models = list(
-        (
-            await session.execute(
-                select(Ingredient)
-                .options(selectinload(Ingredient.synonyms))
-                .where(
-                    Ingredient.project_id == project_id,
-                    Ingredient.tenant_id == current_user.tenant_id,
-                )
-            )
-        ).scalars()
+    catalog_entries = await _load_catalog_entries(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
     )
-    catalog_entries = [
-        CatalogIngredientEntry(
-            ingredient_id=ing.id,
-            canonical_code=ing.canonical_code,
-            canonical_name=ing.canonical_name,
-            synonyms=tuple(s.synonym_text for s in ing.synonyms),
-        )
-        for ing in catalog_models
-    ]
 
     suggested = suggest_column_mapping(
         parsed.columns,
@@ -314,6 +332,116 @@ async def upload_file_preview(
     )
 
 
+@router.get("/uploads/{upload_id}/preview", response_model=UploadPreviewOut)
+async def preview_upload(
+    project_id: UUID,
+    upload_id: UUID,
+    current_user: WriteUserDep,
+    session: TenantSessionDep,
+    sheet_name: Annotated[str | None, Query()] = None,
+    header_row_index: Annotated[int | None, Query(ge=0)] = None,
+) -> UploadPreviewOut:
+    """Reload stored upload, re-parse selected sheet/header row, and refresh suggested mapping."""
+    await _ensure_project(session, tenant_id=current_user.tenant_id, project_id=project_id)
+
+    upload = (
+        await session.execute(
+            select(EtlUpload).where(
+                EtlUpload.id == upload_id,
+                EtlUpload.project_id == project_id,
+                EtlUpload.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if upload is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ETL upload not found.")
+
+    storage = get_storage_backend()
+    try:
+        raw_bytes = storage.read_bytes(upload.storage_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stored ETL upload file not found.",
+        ) from exc
+
+    file_format = cast(FileFormat, upload.file_format)
+    resolved_sheet = sheet_name if sheet_name is not None else upload.selected_sheet
+    try:
+        parsed = parse_file(
+            raw_bytes,
+            file_format,
+            sheet_name=resolved_sheet,
+            header_row_index=header_row_index,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to parse uploaded {file_format} file: {exc}",
+        ) from exc
+
+    catalog_entries = await _load_catalog_entries(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+
+    suggested = suggest_column_mapping(
+        parsed.columns,
+        group_headers=parsed.group_headers,
+        catalog=catalog_entries,
+        detected_targets=parsed.detected_targets,
+    )
+    suggested_items = [
+        ColumnMappingItem(
+            column_name=item.column_name,
+            role=item.role,
+            canonical_ingredient_id=item.canonical_ingredient_id,
+            canonical_code=item.canonical_code,
+            match_method=item.match_method,
+            confidence=item.confidence,
+            unit=item.unit,
+        )
+        for item in suggested
+    ]
+    detected_targets_out = [
+        DetectedTargetOut(
+            property_name=t.property_name,
+            min_limit=t.min_limit,
+            max_limit=t.max_limit,
+            direction=t.direction,
+            unit=t.unit,
+            is_cost_target=t.is_cost_target,
+        )
+        for t in parsed.detected_targets
+    ]
+
+    upload.selected_sheet = parsed.selected_sheet
+    upload.header_row_index = parsed.header_row_index
+    upload.column_mapping_json = {
+        "items": [item.model_dump(mode="json") for item in suggested_items]
+    }
+    await session.flush()
+
+    preview_rows = [
+        {col: _json_safe_cell(row.get(col)) for col in parsed.columns}
+        for row in parsed.rows[:15]
+    ]
+
+    return UploadPreviewOut(
+        upload_id=upload.id,
+        filename=upload.filename,
+        file_format=file_format,
+        sheets=parsed.sheets,
+        selected_sheet=parsed.selected_sheet,
+        detected_header_row=parsed.header_row_index,
+        columns=parsed.columns,
+        preview_rows=preview_rows,
+        suggested_mapping=suggested_items,
+        detected_targets=detected_targets_out,
+    )
+
+
 @router.post(
     "/uploads/{upload_id}/commit",
     response_model=UploadCommitResponse,
@@ -352,27 +480,60 @@ async def commit_upload(
     )
     session.add(job)
     upload.status = "QUEUED"
+    await session.flush()
+    job_id = job.id
     await session.commit()
 
     commit_dict = payload.model_dump(mode="json")
-    async_result = process_etl_upload_task.apply_async(
-        kwargs={
-            "tenant_id": str(current_user.tenant_id),
-            "project_id": str(project_id),
-            "upload_id": str(upload_id),
-            "job_id": str(job.id),
-            "commit_payload": commit_dict,
-        },
-        queue="cpu_etl",
-    )
+    try:
+        async_result = process_etl_upload_task.apply_async(
+            kwargs={
+                "tenant_id": str(current_user.tenant_id),
+                "project_id": str(project_id),
+                "upload_id": str(upload_id),
+                "job_id": str(job_id),
+                "commit_payload": commit_dict,
+            },
+            queue="cpu_etl",
+        )
+    except Exception as exc:
+        session.expire_all()
+        await set_tenant_context(session, current_user.tenant_id)
+        failed_job = (
+            await session.execute(
+                select(BackgroundJob).where(
+                    BackgroundJob.id == job_id,
+                    BackgroundJob.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_job is not None:
+            failed_job.status = "FAILED"
+            failed_job.error_message = str(exc)
+        failed_upload = (
+            await session.execute(
+                select(EtlUpload).where(
+                    EtlUpload.id == upload_id,
+                    EtlUpload.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_upload is not None:
+            failed_upload.status = "FAILED"
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Task queue unavailable: {exc}",
+        ) from exc
     task_id = str(async_result.id) if async_result.id is not None else None
 
-    # Re-bind transaction-local PostgreSQL RLS context after commit before subsequent read/write
+    # Expire identity map and re-bind PG RLS context after commit / eager task execution
+    session.expire_all()
     await set_tenant_context(session, current_user.tenant_id)
     refreshed_job = (
         await session.execute(
             select(BackgroundJob).where(
-                BackgroundJob.id == job.id,
+                BackgroundJob.id == job_id,
                 BackgroundJob.tenant_id == current_user.tenant_id,
             )
         )

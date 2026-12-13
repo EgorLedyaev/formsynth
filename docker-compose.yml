@@ -59,7 +59,7 @@ services:
       COLAB_WORKER_URL: ${COLAB_WORKER_URL:-}
       COLAB_WORKER_TOKEN: ${COLAB_WORKER_TOKEN:-}
       COLAB_TIMEOUT_SECONDS: ${COLAB_TIMEOUT_SECONDS:-180}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     ports:
       - "8000:8000"
     volumes:
@@ -82,7 +82,7 @@ services:
         "app.workers.celery_app:celery_app",
         "worker",
         "-Q",
-        "cpu_etl",
+        "cpu_etl,gpu_compute",
         "-l",
         "info",
         "--concurrency=2",

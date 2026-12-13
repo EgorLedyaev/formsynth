@@ -51,7 +51,7 @@ const ACCESS_TOKEN_KEY = "formsynth_access_token";
 const REFRESH_TOKEN_KEY = "formsynth_refresh_token";
 
 export const API_BASE_URL: string = (
-  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000"
+  import.meta.env.VITE_API_BASE_URL ?? ""
 ).replace(/\/+$/, "");
 
 export class ApiError extends Error {
@@ -160,7 +160,9 @@ async function attemptTokenRefresh(): Promise<boolean> {
       });
 
       if (!response.ok) {
-        clearTokens();
+        if (response.status === 401 || response.status === 403) {
+          clearTokens();
+        }
         return false;
       }
 
@@ -218,10 +220,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       body: fetchBody,
     });
   } catch (err: unknown) {
+    const targetLabel = API_BASE_URL || window.location.origin;
     const message =
       err instanceof Error
-        ? `Нет соединения с API (${API_BASE_URL}): ${err.message}`
-        : `Нет соединения с API (${API_BASE_URL})`;
+        ? `Нет соединения с API (${targetLabel}): ${err.message}`
+        : `Нет соединения с API (${targetLabel})`;
     throw new ApiError(0, message, null);
   }
 
@@ -263,10 +266,11 @@ async function requestBlob(path: string, retryOn401 = true): Promise<Blob> {
       headers,
     });
   } catch (err: unknown) {
+    const targetLabel = API_BASE_URL || window.location.origin;
     const message =
       err instanceof Error
-        ? `Нет соединения с API (${API_BASE_URL}): ${err.message}`
-        : `Нет соединения с API (${API_BASE_URL})`;
+        ? `Нет соединения с API (${targetLabel}): ${err.message}`
+        : `Нет соединения с API (${targetLabel})`;
     throw new ApiError(0, message, null);
   }
 
@@ -488,6 +492,27 @@ export const apiClient = {
       method: "POST",
       formData,
     });
+  },
+
+  previewUpload(
+    projectId: string,
+    uploadId: string,
+    sheetName?: string | null,
+    headerRowIndex?: number | null,
+  ): Promise<UploadPreviewOut> {
+    const params = new URLSearchParams();
+    if (sheetName !== undefined && sheetName !== null && sheetName.length > 0) {
+      params.set("sheet_name", sheetName);
+    }
+    if (headerRowIndex !== undefined && headerRowIndex !== null) {
+      params.set("header_row_index", String(headerRowIndex));
+    }
+    const query = params.toString();
+    const path =
+      query.length > 0
+        ? `/api/v1/projects/${projectId}/uploads/${uploadId}/preview?${query}`
+        : `/api/v1/projects/${projectId}/uploads/${uploadId}/preview`;
+    return request<UploadPreviewOut>(path);
   },
 
   commitUpload(

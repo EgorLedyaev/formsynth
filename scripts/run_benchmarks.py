@@ -128,6 +128,7 @@ class RetrotestRecord:
     ood_high_risk_count: int
     elapsed_sec: float
     model_version: str
+    actual_engine: str = "catboost_et_hgb_cpu"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,7 @@ class OptimizationRecord:
     ood_high_risk: int
     elapsed_sec: float
     model_version: str
+    actual_engine: str = "catboost_pareto_cpu"
 
 
 def compute_retrotest_slices(template_id: str, total_rows: int) -> list[int]:
@@ -601,6 +603,7 @@ def run_dataset_retrotests(
                     ood_high_risk_count=high_risk,
                     elapsed_sec=elapsed,
                     model_version=resp.model_version,
+                    actual_engine=resp.actual_engine,
                 )
                 records.append(rec)
                 print(
@@ -746,6 +749,7 @@ def run_dataset_optimization(
         ood_high_risk=ood_high_risk,
         elapsed_sec=elapsed,
         model_version=resp.model_version,
+        actual_engine=resp.actual_engine,
     )
     print(
         f"  [optim] {dataset.template_id} N={resp.n_training_samples:3d} "
@@ -800,6 +804,8 @@ def render_markdown_report(
     """Render a transparent, audit-ready Markdown benchmark report from real observed results."""
     retro_versions = sorted({r.model_version for r in retro_records})
     opt_versions = sorted({r.model_version for r in opt_records})
+    retro_engines = sorted({r.actual_engine for r in retro_records})
+    opt_engines = sorted({r.actual_engine for r in opt_records})
 
     lines: list[str] = [
         "# FormSynth Stage 3.6 — Реальные бенчмарки Core 1 (12 Open Lab + Synthetic)",
@@ -815,8 +821,10 @@ def render_markdown_report(
         f"- **Дата прогона (UTC):** `{timestamp_utc}`",
         f"- **Compute Backend:** `{backend_name}`",
         f"- **Количество датасетов:** `{len(datasets)}`",
-        f"- **Модель ретро-теста:** `{', '.join(retro_versions) or 'n/a'}`",
-        f"- **Модель оптимизации:** `{', '.join(opt_versions) or 'n/a'}`",
+        f"- **Модель ретро-теста:** `{', '.join(retro_versions) or 'n/a'}` "
+        f"(actual_engine: `{', '.join(retro_engines) or 'n/a'}`)",
+        f"- **Модель оптимизации:** `{', '.join(opt_versions) or 'n/a'}` "
+        f"(actual_engine: `{', '.join(opt_engines) or 'n/a'}`)",
         f"- **Среда выполнения:** Python `{platform.python_version()}` на "
         f"`{platform.system()} {platform.release()}` (`{platform.machine()}`)",
         "- **Воспроизводимость:** "
@@ -1031,6 +1039,10 @@ def render_gpu_comparison_section(
     """Render an appendable/replaceable GPU (colab_api / colab_remote) benchmark section."""
     retro_versions = sorted({r.model_version for r in retro_records})
     opt_versions = sorted({r.model_version for r in opt_records})
+    retro_engines = sorted({r.actual_engine for r in retro_records})
+    opt_engines = sorted({r.actual_engine for r in opt_records})
+    retro_engine_str = ", ".join(retro_engines) or "n/a"
+    opt_engine_str = ", ".join(opt_engines) or "n/a"
     cpu_retro_map: dict[tuple[str, int, str, str], RetrotestRecord] = {}
     if cpu_retro_records:
         for item in cpu_retro_records:
@@ -1047,13 +1059,15 @@ def render_gpu_comparison_section(
         _GPU_SECTION_START,
         "---",
         "",
-        f"## 5. Результаты GPU-бэкенда (`{gpu_backend_label}`{accel_note}: TabPFN v2 + BoTorch)",
+        f"## 5. Результаты удалённого/GPU-бэкенда (`{gpu_backend_label}`{accel_note})",
         "",
-        f"- **Дата GPU-прогона (UTC):** `{timestamp_utc}`",
-        f"- **Модель ретро-теста:** `{', '.join(retro_versions) or 'n/a'}`",
-        f"- **Модель оптимизации:** `{', '.join(opt_versions) or 'n/a'}`",
+        f"- **Дата прогона (UTC):** `{timestamp_utc}`",
+        f"- **Модель ретро-теста:** `{', '.join(retro_versions) or 'n/a'}` "
+        f"(actual_engine: `{retro_engine_str}`)",
+        f"- **Модель оптимизации:** `{', '.join(opt_versions) or 'n/a'}` "
+        f"(actual_engine: `{opt_engine_str}`)",
         "",
-        "### 5.1. Слепой ретро-тест на GPU (`TabPFN v2 + CatBoost + MAPIE v1`)",
+        f"### 5.1. Слепой ретро-тест (`{retro_engine_str}`)",
         "",
     ]
 
@@ -1094,7 +1108,7 @@ def render_gpu_comparison_section(
     lines.extend(
         [
             "",
-            "### 5.2. Парето-оптимизация на GPU (`BoTorch qNEHVI + TabPFN v2`)",
+            f"### 5.2. Парето-оптимизация (`{opt_engine_str}`)",
             "",
             "| Датасет | N train | База, ₽/т | Лучший GPU (₽/т) | Экономия GPU | "
             "ГОСТ PASS | max \\|Σxᵢ−100%\\| | Запр. пары | Время GPU, с |",

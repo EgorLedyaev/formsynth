@@ -34,7 +34,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="/app:/app/backend" \
     STORAGE_DIR="/data/uploads"
 
-RUN groupadd --gid 10001 formsynth \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 formsynth \
     && useradd --uid 10001 --gid formsynth --shell /usr/sbin/nologin --create-home formsynth \
     && mkdir -p /app /data/uploads \
     && chown -R formsynth:formsynth /app /data/uploads

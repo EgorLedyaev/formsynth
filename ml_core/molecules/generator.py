@@ -38,14 +38,13 @@ from ml_core.molecules.cheminformatics import (
 from ml_core.molecules.retrosynthesis import (
     BuildingBlockStock,
     get_building_block_stock,
-    has_aizynthfinder_runtime,
+    is_aizynthfinder_available,
     solve_retrosynthesis,
 )
 from ml_core.molecules.solubility_model import (
     EsolSolubilityPredictor,
     get_esol_predictor,
-    has_chemprop_runtime,
-    predict_with_chemprop_if_available,
+    is_chemprop_available,
 )
 from ml_core.schemas.molecules import (
     ConformalInterval,
@@ -227,37 +226,12 @@ def _compiled_transforms() -> tuple[tuple[str, Any], ...]:
     return tuple(compiled)
 
 
-def has_reinvent_runtime() -> bool:
-    """Check whether REINVENT 4 + PyTorch are installed without importing either."""
+def is_reinvent_available() -> bool:
+    """Capability probe checking whether REINVENT 4 + PyTorch are installed (no imports)."""
     return (
         importlib.util.find_spec("reinvent") is not None
         and importlib.util.find_spec("torch") is not None
     )
-
-
-def generate_with_reinvent_if_available(
-    seed_smiles: list[str],
-    *,
-    n_samples: int = 64,
-    prior_path: Path | None = None,
-) -> list[str] | None:
-    """Lazy GPU hook for REINVENT 4 sampling when installed with a local prior checkpoint.
-
-    Returns ``None`` cleanly when REINVENT 4 or a local prior is unavailable so callers
-    seamlessly fall back to the deterministic RDKit BRICS + SMARTS generator without
-    importing ``torch``.
-    """
-    if prior_path is None or not prior_path.is_file():
-        return None
-    if not has_reinvent_runtime():
-        return None
-
-    # Lazy import strictly inside verified GPU runtime path (never at module import time).
-    import reinvent  # noqa: PLC0415
-    import torch  # noqa: PLC0415
-
-    _ = (reinvent, torch.cuda.is_available(), seed_smiles, n_samples)
-    return None
 
 
 def _split_primary_and_counterions(mol: RDKitMol) -> tuple[RDKitMol, list[str]]:
@@ -619,32 +593,25 @@ def generate_molecular_candidates(
 
     # 2. Candidate generation pool (deduplicated by InChIKey, excluding input seeds).
     pool: dict[str, tuple[RDKitMol, str]] = {}
+    actual_engine = "rdkit_brics_esol_catboost_cpu"
+    claims_gpu_version = any(
+        tok in model_version.lower() for tok in ("gpu", "chemprop", "reinvent", "aizynth")
+    )
+    resolved_model_version = (
+        DEFAULT_CPU_MOLECULE_MODEL_VERSION
+        if (use_gpu_models or claims_gpu_version)
+        else model_version
+    )
 
-    if use_gpu_models:
-        if not has_reinvent_runtime() or reinvent_prior_path is None:
-            warnings.append(
-                "REINVENT 4 local prior/runtime unavailable; using RDKit BRICS + SMARTS generator."
-            )
-        else:
-            reinvent_smiles = generate_with_reinvent_if_available(
-                seed_canonical,
-                n_samples=max(64, request.n_candidates * 4),
-                prior_path=reinvent_prior_path,
-            )
-            if reinvent_smiles:
-                for smi in reinvent_smiles:
-                    rmol = Chem.MolFromSmiles(smi)
-                    if rmol is not None:
-                        _sanitize_and_register(rmol, pool, exclude_inchikeys=seed_inchikeys)
-
-        if not has_chemprop_runtime() or chemprop_checkpoint_path is None:
-            warnings.append(
-                "Chemprop v2 local checkpoint unavailable; using local CatBoost + MAPIE ESOL model."
-            )
-        if not has_aizynthfinder_runtime() or aizynth_config_path is None:
-            warnings.append(
-                "AiZynthFinder local config unavailable; using local RDKit retrosynthesis planner."
-            )
+    if use_gpu_models or claims_gpu_version:
+        _ = (reinvent_prior_path, chemprop_checkpoint_path, aizynth_config_path)
+        warnings.append(
+            "GPU molecular engines (REINVENT 4 / Chemprop v2 / AiZynthFinder) are not active or "
+            "configured; executed deterministic RDKit + BRICS + ESOL CatBoost CPU engine "
+            f"(actual_engine='{actual_engine}', model_version='{resolved_model_version}', "
+            f"probes: reinvent={is_reinvent_available()}, chemprop={is_chemprop_available()}, "
+            f"aizynthfinder={is_aizynthfinder_available()})."
+        )
 
     # Round 1: Direct deterministic SMARTS mutations on every seed.
     round1_items: list[tuple[RDKitMol, str, str]] = []
@@ -797,37 +764,16 @@ def generate_molecular_candidates(
             f"sa_rejected={sa_rejected}, novelty_rejected={novelty_rejected})."
         )
         return MoleculeGenerateResponse(
-            model_version=model_version,
+            model_version=resolved_model_version,
+            actual_engine=actual_engine,
             esol_cv_r2=esol_cv_r2,
             warnings=warnings,
             candidates=[],
         )
 
-    # 4. Batch-predict ESOL logS conformal intervals (with optional Chemprop GPU hook).
+    # 4. Batch-predict ESOL logS conformal intervals via local CatBoost + MAPIE ESOL model.
     filtered_mols = [item[0] for item in filtered_items]
-    chemprop_preds = (
-        predict_with_chemprop_if_available(
-            filtered_mols,
-            checkpoint_path=chemprop_checkpoint_path,
-        )
-        if use_gpu_models
-        else None
-    )
     intervals = active_predictor.predict_intervals_batch(filtered_mols, alpha=request.alpha)
-    if chemprop_preds is not None and len(chemprop_preds) == len(intervals):
-        adjusted: list[ConformalInterval] = []
-        for iv, cp_val in zip(intervals, chemprop_preds, strict=True):
-            half_w = 0.5 * (iv.y_high - iv.y_low)
-            hat = round(float(cp_val), 4)
-            adjusted.append(
-                ConformalInterval(
-                    y_hat=hat,
-                    y_low=round(hat - half_w, 4),
-                    y_high=round(hat + half_w, 4),
-                    alpha=iv.alpha,
-                )
-            )
-        intervals = adjusted
 
     has_constraints = bool(request.target_constraints)
     drafts: list[_EvaluatedDraft] = []
@@ -980,7 +926,8 @@ def generate_molecular_candidates(
         )
 
     return MoleculeGenerateResponse(
-        model_version=model_version,
+        model_version=resolved_model_version,
+        actual_engine=actual_engine,
         esol_cv_r2=esol_cv_r2,
         warnings=warnings,
         candidates=candidates,

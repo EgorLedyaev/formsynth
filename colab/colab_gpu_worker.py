@@ -29,7 +29,6 @@ from ml_core.formulation.optimizer import run_multi_objective_optimization
 from ml_core.formulation.retrotest import run_blind_retrotest
 from ml_core.molecules.generator import (
     DEFAULT_CPU_MOLECULE_MODEL_VERSION,
-    DEFAULT_GPU_MOLECULE_MODEL_VERSION,
     generate_molecular_candidates,
 )
 from ml_core.schemas.common import ComputeBackendType, WorkerHealthResponse
@@ -105,7 +104,7 @@ def _resolve_retrotest_runtime() -> tuple[bool, str, str]:
     return False, "cpu", COLAB_CPU_MODEL_VERSION
 
 
-def _resolve_optimize_runtime() -> tuple[bool, bool, str, str]:
+def _resolve_optimize_runtime() -> tuple[bool, bool, str, str | None]:
     """Resolve Stage 3 optimization runtime lazily without top-level ML/GPU imports.
 
     Returns ``(use_botorch, use_tabpfn, device, model_version)``:
@@ -128,7 +127,10 @@ def _resolve_optimize_runtime() -> tuple[bool, bool, str, str]:
         )
         return True, has_tabpfn, "cuda", model_version
 
-    return False, has_cuda and has_tabpfn, device, COLAB_OPT_CPU_MODEL_VERSION
+    if has_cuda and has_tabpfn:
+        return False, True, "cuda", None
+
+    return False, False, "cpu", COLAB_OPT_CPU_MODEL_VERSION
 
 
 def _detect_molecular_packages() -> dict[str, bool]:
@@ -153,21 +155,12 @@ def _optional_env_path(env_var: str) -> Path | None:
 def _resolve_molecules_runtime() -> tuple[bool, str, str]:
     """Resolve Stage 4 molecular design runtime lazily without top-level GPU/ML imports.
 
-    Returns ``(has_cuda, device, model_version)``:
-    - Uses ``DEFAULT_GPU_MOLECULE_MODEL_VERSION`` when CUDA and at least one optional GPU
-      molecular package (``chemprop``, ``reinvent``, or ``aizynthfinder``) are installed.
-    - Uses ``DEFAULT_CPU_MOLECULE_MODEL_VERSION`` otherwise, while passing
-      ``use_gpu_models=has_cuda`` into ``generate_molecular_candidates`` so both GPU
-      (Colab T4/L4) and CPU (local TestClient) run the real RDKit + ESOL + retrosynthesis stack.
+    Returns ``(has_cuda, device, model_version)`` without ever overstating inactive GPU
+    molecular engines: always passes ``DEFAULT_CPU_MOLECULE_MODEL_VERSION`` so
+    ``generate_molecular_candidates`` accurately reports ``rdkit_brics_esol_catboost_cpu``.
     """
     device, _, _ = _detect_runtime_device()
     has_cuda = device == "cuda"
-    mol_packages = _detect_molecular_packages()
-    has_gpu_mol_pkg = (
-        mol_packages["chemprop"] or mol_packages["reinvent"] or mol_packages["aizynthfinder"]
-    )
-    if has_cuda and has_gpu_mol_pkg:
-        return True, "cuda", DEFAULT_GPU_MOLECULE_MODEL_VERSION
     return has_cuda, device, DEFAULT_CPU_MOLECULE_MODEL_VERSION
 
 

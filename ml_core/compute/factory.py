@@ -40,21 +40,21 @@ def get_compute_backend(
     )
     resolved_str = (raw_backend or DEFAULT_COMPUTE_BACKEND.value).strip().lower()
 
-    if resolved_str == "colab_api":
+    try:
+        resolved = ComputeBackendType(resolved_str)
+    except ValueError as exc:
+        valid_values = ", ".join(item.value for item in ComputeBackendType)
+        raise ComputeBackendError(
+            f"Unsupported COMPUTE_BACKEND '{resolved_str}'. Expected one of: {valid_values}."
+        ) from exc
+
+    if resolved == ComputeBackendType.COLAB_API:
         return ColabApiComputeBackend(
             spec=ColabRuntimeSpec(
                 variant="VARIANT_GPU",
                 accelerator=colab_gpu_accelerator,
             )
         )
-
-    try:
-        resolved = ComputeBackendType(resolved_str)
-    except ValueError as exc:
-        valid_values = ", ".join([*(item.value for item in ComputeBackendType), "colab_api"])
-        raise ComputeBackendError(
-            f"Unsupported COMPUTE_BACKEND '{resolved_str}'. Expected one of: {valid_values}."
-        ) from exc
 
     if resolved == ComputeBackendType.LOCAL_CPU:
         return LocalCPUBackend()

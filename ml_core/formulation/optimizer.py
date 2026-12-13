@@ -18,7 +18,7 @@ from ml_core.contracts.errors import ComputeBackendError, ComputeBackendUnavaila
 from ml_core.formulation.conformal import MapieConformalPredictor
 from ml_core.formulation.constraints import (
     resolve_process_param_bounds,
-    sample_feasible_formulations,
+    sample_feasible_formulations_with_anchors,
     sample_process_params,
     validate_candidate_constraints,
 )
@@ -37,6 +37,8 @@ from ml_core.schemas.passport import ParetoPoint
 
 DEFAULT_CPU_OPT_MODEL_VERSION = "local-cpu-catboost-et-hgb-mapie-pareto-v1"
 DEFAULT_GPU_OPT_MODEL_VERSION = "gpu-tabpfn-botorch-qnehvi-mapie-v1"
+_GPU_CATBOOST_BOTORCH_MODEL_VERSION = "gpu-catboost-botorch-qnehvi-mapie-v1"
+_GPU_TABPFN_PARETO_MODEL_VERSION = "gpu-tabpfn-pareto-mapie-v1"
 
 _MIN_OPT_SAMPLES = 3
 _DEFAULT_CPU_POOL_SIZE = 1200
@@ -63,9 +65,10 @@ class _EvaluatedCandidate:
     cost_per_ton_rub: float
     ood_status: OODStatus
     ood_distance: float
-    total_violation: float
+    hard_violation: float
     interval_risk_margin: float
     pass_count: int
+    all_pass: bool
     branch_signature: tuple[str, ...]
     objective_vector: NDArray[np.float64]
 
@@ -291,25 +294,42 @@ def _select_diverse_pareto_batch(
     div_std = np.where(div_std > 1e-9, div_std, 1.0)
     div_feat = (div_raw - div_mean) / div_std
 
-    # Group pool into feasibility x OOD preference tiers and sort each into Pareto fronts.
-    tier_indices: list[list[int]] = [[], [], [], []]
+    # 3-tier GOST compliance hierarchy (with OOD preference inside each tier):
+    #   Tier 0 (0a/0b): all_pass == True (entire 90% MAPIE interval inside all hard GOST limits)
+    #   Tier 1 (1a/1b): hard_violation <= 1e-9 (point y_hat meets all hard limits; ranked by
+    #                   pass_count + interval_risk_margin)
+    #   Tier 2 (2a/2b): remaining candidates ranked by minimal hard_violation
+    tier_indices: list[list[int]] = [[], [], [], [], [], []]
     for idx, cand in enumerate(evaluated):
-        point_feasible = cand.total_violation <= _LIMIT_TOL
         in_or_border = cand.ood_status != OODStatus.OOD_HIGH_RISK
-        if point_feasible and in_or_border:
-            tier_indices[0].append(idx)
-        elif point_feasible:
-            tier_indices[1].append(idx)
-        elif in_or_border:
-            tier_indices[2].append(idx)
+        if cand.all_pass:
+            tier_indices[0 if in_or_border else 1].append(idx)
+        elif cand.hard_violation <= _LIMIT_TOL:
+            tier_indices[2 if in_or_border else 3].append(idx)
         else:
-            tier_indices[3].append(idx)
+            tier_indices[4 if in_or_border else 5].append(idx)
 
     ordered_fronts: list[list[int]] = []
-    for t_idxs in tier_indices:
+    for tier_pos, t_idxs in enumerate(tier_indices):
         if not t_idxs:
             continue
         sub_obj = obj_all[t_idxs]
+        if tier_pos in (2, 3):
+            # Inside Tier 1, prioritize higher hard pass_count and lower interval_risk_margin.
+            tier1_extra = np.array(
+                [
+                    [-float(evaluated[i].pass_count), evaluated[i].interval_risk_margin]
+                    for i in t_idxs
+                ],
+                dtype=np.float64,
+            )
+            sub_obj = np.hstack([sub_obj, tier1_extra])
+        elif tier_pos in (4, 5):
+            tier2_extra = np.array(
+                [[evaluated[i].hard_violation, evaluated[i].interval_risk_margin] for i in t_idxs],
+                dtype=np.float64,
+            )
+            sub_obj = np.hstack([sub_obj, tier2_extra])
         local_fronts = _nondominated_fronts(sub_obj)
         for lf in local_fronts:
             ordered_fronts.append([t_idxs[pos] for pos in lf])
@@ -329,7 +349,9 @@ def _select_diverse_pareto_batch(
         top_front,
         key=lambda i: (
             evaluated[i].cost_per_ton_rub,
-            evaluated[i].total_violation,
+            -evaluated[i].pass_count,
+            evaluated[i].hard_violation,
+            evaluated[i].interval_risk_margin,
             evaluated[i].ood_distance,
         ),
     )
@@ -374,8 +396,11 @@ def _select_diverse_pareto_batch(
             best_branch_idx = min(
                 branch_idxs,
                 key=lambda i: (
-                    evaluated[i].total_violation > _LIMIT_TOL,
-                    round(evaluated[i].total_violation, 6),
+                    not evaluated[i].all_pass,
+                    evaluated[i].hard_violation > _LIMIT_TOL,
+                    -evaluated[i].pass_count,
+                    round(evaluated[i].hard_violation, 6),
+                    round(evaluated[i].interval_risk_margin, 6),
                     evaluated[i].cost_per_ton_rub,
                     _OOD_RANK[evaluated[i].ood_status],
                     evaluated[i].ood_distance,
@@ -569,8 +594,9 @@ def run_multi_objective_optimization(
     ood_detector = LedoitWolfKnnOODDetector()
     ood_detector.fit(x_hist)
 
-    # 4. Generate strictly feasible candidate pool inside the constrained simplex polytope.
-    candidate_shares_list = sample_feasible_formulations(
+    # 4. Generate strictly feasible candidate pool paired with historical anchor indices
+    #    so anchor-perturbed recipes preserve paired (composition, process_params) regimes.
+    paired_candidates = sample_feasible_formulations_with_anchors(
         request.ingredients,
         request.forbidden_pairs,
         request.group_constraints,
@@ -578,11 +604,14 @@ def run_multi_objective_optimization(
         n_samples=_DEFAULT_CPU_POOL_SIZE,
         random_seed=request.random_seed,
     )
+    candidate_shares_list = [shares for shares, _ in paired_candidates]
+    candidate_anchor_indices = [anchor_idx for _, anchor_idx in paired_candidates]
     candidate_proc_list = sample_process_params(
         resolved_proc_bounds,
         historical_samples=request.historical_samples,
         n_samples=len(candidate_shares_list),
         random_seed=request.random_seed + 1009,
+        anchor_indices=candidate_anchor_indices,
     )
 
     n_pool = len(candidate_shares_list)
@@ -629,8 +658,9 @@ def run_multi_objective_optimization(
         preds_dict: dict[str, PropertyPredictionInterval] = {}
         comp_dict: dict[str, GoalComplianceStatus] = {}
         obj_vals: list[float] = [cost_val]
-        total_viol = 0.0
-        interval_risk = 0.0
+        hard_viol = 0.0
+        hard_interval_risk = 0.0
+        hard_pass_count = 0
 
         for spec in non_cost_targets:
             y_hat_arr, y_low_arr, y_high_arr = pred_arrays[spec.property_name]
@@ -647,26 +677,28 @@ def run_multi_objective_optimization(
             )
             obj_v, point_viol = _evaluate_target_objective(spec, y_hat, y_scale)
             obj_vals.append(obj_v)
-            total_viol += point_viol
+            hard_viol += point_viol
 
             c_status, c_margin = _evaluate_interval_compliance(spec, y_hat, y_low, y_high, y_scale)
             comp_dict[spec.property_name] = c_status
-            interval_risk += c_margin
+            hard_interval_risk += c_margin
+            if c_status == GoalComplianceStatus.PASS:
+                hard_pass_count += 1
 
+        # Soft cost-limit compliance (cost is already minimized directly as objective 0;
+        # soft cost limits must NOT demote ALL_PASS GOST formulations out of Tier 0).
         for c_spec in cost_targets:
             c_viol = 0.0
             if c_spec.min_limit is not None and cost_val < c_spec.min_limit - _COST_LIMIT_TOL:
                 c_viol += (c_spec.min_limit - cost_val) / cost_scale
             if c_spec.max_limit is not None and cost_val > c_spec.max_limit + _COST_LIMIT_TOL:
                 c_viol += (cost_val - c_spec.max_limit) / cost_scale
-            total_viol += c_viol
-            interval_risk += c_viol
             comp_dict[c_spec.property_name] = (
                 GoalComplianceStatus.PASS if c_viol <= _LIMIT_TOL else GoalComplianceStatus.RISK
             )
 
-        obj_vals.append(total_viol)
-        pass_count = sum(1 for st in comp_dict.values() if st == GoalComplianceStatus.PASS)
+        obj_vals.append(hard_viol)
+        all_hard_pass = hard_pass_count == len(non_cost_targets)
         branch_sig = tuple(
             code for code in conflict_codes if shares.get(code, 0.0) > _ACTIVE_SHARE_EPS
         )
@@ -681,9 +713,10 @@ def run_multi_objective_optimization(
                 cost_per_ton_rub=cost_val,
                 ood_status=ood_status,
                 ood_distance=ood_dist,
-                total_violation=total_viol,
-                interval_risk_margin=interval_risk,
-                pass_count=pass_count,
+                hard_violation=hard_viol,
+                interval_risk_margin=hard_interval_risk,
+                pass_count=hard_pass_count,
+                all_pass=all_hard_pass,
                 branch_signature=branch_sig,
                 objective_vector=np.asarray(obj_vals, dtype=np.float64),
             )
@@ -750,12 +783,14 @@ def run_multi_objective_optimization(
         qnehvi_scores=qnehvi_scores,
     )
 
-    # 8. Rank 1..N in recommended lab order: IN_DOMAIN & highest PASS count & best savings first.
+    # 8. Rank 1..N in recommended lab order: non-OOD-high-risk & ALL_PASS & IN_DOMAIN & savings.
     chosen.sort(
         key=lambda c: (
+            c.ood_status == OODStatus.OOD_HIGH_RISK,
+            not c.all_pass,
             _OOD_RANK[c.ood_status],
             -c.pass_count,
-            round(c.total_violation, 6),
+            round(c.hard_violation, 6),
             round(c.interval_risk_margin, 6),
             round(c.cost_per_ton_rub, 2),
             c.ood_distance,
@@ -809,14 +844,55 @@ def run_multi_objective_optimization(
         )
 
     warnings = _build_technologist_warnings(final_candidates, request)
-    resolved_version = model_version or (
-        DEFAULT_GPU_OPT_MODEL_VERSION
-        if (use_botorch or use_tabpfn)
-        else DEFAULT_CPU_OPT_MODEL_VERSION
-    )
+
+    used_tabpfn = any(pred.used_tabpfn for pred in predictors.values())
+    used_botorch = qnehvi_scores is not None
+
+    if used_botorch and used_tabpfn:
+        actual_engine = "tabpfn_v2_botorch_qnehvi_gpu"
+        resolved_version = model_version or DEFAULT_GPU_OPT_MODEL_VERSION
+    elif used_botorch and not used_tabpfn:
+        actual_engine = "catboost_botorch_qnehvi_gpu"
+        claims_tabpfn = model_version is not None and "tabpfn" in model_version.lower()
+        if use_tabpfn or claims_tabpfn:
+            resolved_version = _GPU_CATBOOST_BOTORCH_MODEL_VERSION
+            warnings.append(
+                "TabPFN v2 did not execute during optimization (CatBoost surrogate + BoTorch "
+                f"qNEHVI ran); actual_engine='{actual_engine}', model_version='{resolved_version}'."
+            )
+        else:
+            resolved_version = model_version or _GPU_CATBOOST_BOTORCH_MODEL_VERSION
+    elif not used_botorch and used_tabpfn:
+        actual_engine = "tabpfn_v2_pareto_gpu"
+        claims_botorch = model_version is not None and any(
+            tok in model_version.lower() for tok in ("botorch", "qnehvi")
+        )
+        if use_botorch or claims_botorch:
+            resolved_version = _GPU_TABPFN_PARETO_MODEL_VERSION
+            warnings.append(
+                "BoTorch qNEHVI did not execute during optimization (TabPFN v2 + Pareto ran); "
+                f"actual_engine='{actual_engine}', model_version='{resolved_version}'."
+            )
+        else:
+            resolved_version = model_version or _GPU_TABPFN_PARETO_MODEL_VERSION
+    else:
+        actual_engine = "catboost_pareto_cpu"
+        claims_gpu = model_version is not None and any(
+            tok in model_version.lower() for tok in ("gpu", "tabpfn", "botorch", "qnehvi")
+        )
+        if use_botorch or use_tabpfn or claims_gpu:
+            resolved_version = DEFAULT_CPU_OPT_MODEL_VERSION
+            warnings.append(
+                "GPU optimization engines (TabPFN v2 / BoTorch qNEHVI) did not execute; "
+                f"CPU fallback ran with actual_engine='{actual_engine}' and "
+                f"model_version='{resolved_version}'."
+            )
+        else:
+            resolved_version = model_version or DEFAULT_CPU_OPT_MODEL_VERSION
 
     return OptimizeResponse(
         model_version=resolved_version,
+        actual_engine=actual_engine,
         n_training_samples=n_hist,
         candidates=final_candidates,
         warnings=warnings,

@@ -167,7 +167,11 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
   const detailReqSeqRef = useRef<number>(0);
 
   const loadRunDetail = useCallback(
-    async (runId: string, silent = false): Promise<RetrotestRunDetailOut | null> => {
+    async (
+      runId: string,
+      silent = false,
+      rethrow = false,
+    ): Promise<RetrotestRunDetailOut | null> => {
       const seq = detailReqSeqRef.current + 1;
       detailReqSeqRef.current = seq;
       if (!silent) {
@@ -190,6 +194,7 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
                   alpha: detail.alpha,
                   n_splits: detail.n_splits,
                   compute_backend: detail.compute_backend,
+                  actual_engine: detail.actual_engine,
                   model_version: detail.model_version,
                   status: detail.status,
                   n_batches_used: detail.n_batches_used,
@@ -205,6 +210,9 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
         );
         return detail;
       } catch (err: unknown) {
+        if (rethrow) {
+          throw err;
+        }
         if (!silent) {
           if (err instanceof ApiError) {
             setErrorMessage(err.detail);
@@ -277,34 +285,69 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
     setHighlightedRowIndex(null);
   }, [propertyNames]);
 
+  const activeRunId = activeRun?.id ?? null;
+  const activeRunStatus = activeRun?.status ?? null;
+
   useEffect(() => {
     if (
-      activeRun === null ||
-      (activeRun.status !== "PENDING" && activeRun.status !== "RUNNING")
+      activeRunId === null ||
+      (activeRunStatus !== "PENDING" && activeRunStatus !== "RUNNING")
     ) {
       return;
     }
 
-    const runId = activeRun.id;
+    let cancelled = false;
+    let consecutiveFailures = 0;
+
     const timerId = window.setInterval(() => {
       void (async () => {
-        const updated = await loadRunDetail(runId, true);
-        void onJobsUpdated();
-        if (updated !== null && (updated.status === "SUCCEEDED" || updated.status === "FAILED")) {
-          try {
-            const refreshedList = await apiClient.listRetrotests(project.id);
-            setRuns(refreshedList);
-          } catch {
-            // Keep existing list on transient error
+        try {
+          const updated = await loadRunDetail(activeRunId, true, true);
+          if (cancelled) {
+            return;
           }
-          if (updated.status === "SUCCEEDED") {
-            setInfoMessage(
-              `Слепой ретро-тест завершён (${updated.n_batches_used} замесов, ${updated.metrics.length} свойств).`,
-            );
-            setErrorMessage(null);
-          } else {
+          consecutiveFailures = 0;
+          void onJobsUpdated();
+          if (
+            updated !== null &&
+            (updated.status === "SUCCEEDED" || updated.status === "FAILED")
+          ) {
+            window.clearInterval(timerId);
+            try {
+              const refreshedList = await apiClient.listRetrotests(project.id);
+              if (!cancelled) {
+                setRuns(refreshedList);
+              }
+            } catch {
+              // Keep existing list on transient error
+            }
+            if (!cancelled) {
+              if (updated.status === "SUCCEEDED") {
+                setInfoMessage(
+                  `Слепой ретро-тест завершён (${updated.n_batches_used} замесов, ${updated.metrics.length} свойств).`,
+                );
+                setErrorMessage(null);
+              } else {
+                setErrorMessage(
+                  updated.error_message ??
+                    "Выполнение слепого ретро-теста завершилось ошибкой.",
+                );
+              }
+            }
+          }
+        } catch (err: unknown) {
+          if (cancelled) {
+            return;
+          }
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 5) {
+            window.clearInterval(timerId);
+            const detail =
+              err instanceof ApiError
+                ? err.detail
+                : "Нет ответа от сервера при опросе статуса ретро-теста.";
             setErrorMessage(
-              updated.error_message ?? "Выполнение слепого ретро-теста завершилось ошибкой.",
+              `Опрос статуса ретро-теста остановлен после 5 ошибок подряд: ${detail}`,
             );
           }
         }
@@ -312,9 +355,10 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
     }, 1800);
 
     return () => {
+      cancelled = true;
       window.clearInterval(timerId);
     };
-  }, [activeRun, loadRunDetail, onJobsUpdated, project.id]);
+  }, [activeRunId, activeRunStatus, loadRunDetail, onJobsUpdated, project.id]);
 
   async function handleStartRetrotest(): Promise<void> {
     setErrorMessage(null);
@@ -324,7 +368,7 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
       const accepted = await apiClient.startRetrotest(project.id, {
         mode,
         alpha,
-        n_splits: mode === "kfold" ? 5 : 5,
+        n_splits: 5,
         exclude_mass_balance_errors: excludeMassBalanceErrors,
       });
       setInfoMessage(
@@ -657,6 +701,16 @@ export function RetrotestPage({ project, onJobsUpdated }: RetrotestPageProps) {
 
               <div className="chip-group">
                 <ComputeBackendBadge mode={activeRun.compute_backend} />
+                <span
+                  className={`chip chip-mono ${
+                    (activeRun.actual_engine ?? "").toLowerCase().includes("gpu")
+                      ? "chip-pass"
+                      : "chip-accent"
+                  }`}
+                  title="Фактически выполненный вычислительный движок"
+                >
+                  Фактический движок: {activeRun.actual_engine ?? activeRun.model_version ?? "—"}
+                </span>
                 <span className="chip chip-mono" title="Версия ансамбля моделей">
                   Модель: {activeRun.model_version ?? "н/д"}
                 </span>

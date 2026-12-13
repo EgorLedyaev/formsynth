@@ -82,6 +82,7 @@ _MIN_TRAINING_BATCHES = 5
 _MIN_TARGET_OBSERVATIONS = 3
 _FOUR_DP = Decimal("0.0001")
 _TWO_DP = Decimal("0.01")
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
 async def _ensure_project(
@@ -169,9 +170,56 @@ def _serialize_candidate(cand: OptimizationCandidate) -> OptimizationCandidateOu
     )
 
 
-def _serialize_summary(run: OptimizationRun) -> OptimizationRunSummaryOut:
+def _infer_actual_engine(model_version: str | None) -> str | None:
+    """Deterministically infer actual_engine for older runs lacking BackgroundJob metadata."""
+    if not model_version:
+        return None
+    lowered = model_version.lower()
+    has_tabpfn = "tabpfn" in lowered
+    has_botorch = "botorch" in lowered or "qnehvi" in lowered
+    if has_tabpfn and has_botorch:
+        return "tabpfn_v2_botorch_qnehvi_gpu"
+    if has_botorch:
+        return "catboost_botorch_qnehvi_gpu"
+    if has_tabpfn:
+        return "tabpfn_v2_pareto_gpu"
+    return "catboost_pareto_cpu"
+
+
+async def _load_actual_engines_by_job_id(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    job_ids: list[UUID],
+) -> dict[UUID, str]:
+    """Read persisted actual_engine values from linked BackgroundJob.result_json records."""
+    if not job_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(BackgroundJob.id, BackgroundJob.result_json).where(
+                BackgroundJob.tenant_id == tenant_id,
+                BackgroundJob.id.in_(job_ids),
+            )
+        )
+    ).all()
+    resolved: dict[UUID, str] = {}
+    for jid, result_json in rows:
+        if isinstance(result_json, dict):
+            raw_engine = result_json.get("actual_engine")
+            if isinstance(raw_engine, str) and raw_engine.strip():
+                resolved[jid] = raw_engine.strip()
+    return resolved
+
+
+def _serialize_summary(
+    run: OptimizationRun,
+    *,
+    actual_engine: str | None = None,
+) -> OptimizationRunSummaryOut:
     candidates = list(run.candidates)
     feedback_count = sum(1 for c in candidates if c.feedback_batch_id is not None)
+    resolved_engine = actual_engine or _infer_actual_engine(run.model_version)
     return OptimizationRunSummaryOut(
         id=run.id,
         project_id=run.project_id,
@@ -188,6 +236,7 @@ def _serialize_summary(run: OptimizationRun) -> OptimizationRunSummaryOut:
         n_candidates=int(run.n_candidates),
         alpha=float(run.alpha),
         compute_backend=cast(ComputeBackendMode, run.compute_backend),
+        actual_engine=resolved_engine,
         model_version=run.model_version,
         status=cast(JobStatus, run.status),
         n_training_samples=int(run.n_training_samples),
@@ -203,8 +252,9 @@ def _serialize_detail(
     run: OptimizationRun,
     *,
     retrotest_run: RetrotestRun | None,
+    actual_engine: str | None = None,
 ) -> OptimizationRunDetailOut:
-    summary = _serialize_summary(run)
+    summary = _serialize_summary(run, actual_engine=actual_engine)
     sorted_cands = sorted(run.candidates, key=lambda c: c.rank)
     candidates_out = [_serialize_candidate(c) for c in sorted_cands]
 
@@ -267,7 +317,11 @@ def _extract_batch_property_value(
         return None
     for prop in batch.properties:
         if prop.property_name == property_name and _is_finite_prop(prop):
-            assert prop.value is not None
+            if prop.value is None:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Unexpected null property value for '{property_name}'.",
+                )
             return float(prop.value)
     return None
 
@@ -677,7 +731,11 @@ async def _launch_optimization_run(
         for prop in batch.properties:
             if prop.property_name in non_cost_set:
                 if _is_finite_prop(prop):
-                    assert prop.value is not None
+                    if prop.value is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail=f"Unexpected null property value for '{prop.property_name}'.",
+                        )
                     targets_map[prop.property_name] = float(prop.value)
                 else:
                     targets_map[prop.property_name] = None
@@ -768,18 +826,49 @@ async def _launch_optimization_run(
     run_id = run.id
     await session.commit()
 
-    async_result = run_optimization_task.apply_async(
-        kwargs={
-            "tenant_id": str(tenant_id),
-            "project_id": str(project_id),
-            "job_id": str(job_id),
-            "run_id": str(run_id),
-            "optimize_payload": optimize_req.model_dump(mode="json"),
-            "primary_property_name": resolved_primary,
-            "baseline_property_value": resolved_baseline_prop,
-        },
-        queue="gpu_compute",
-    )
+    try:
+        async_result = run_optimization_task.apply_async(
+            kwargs={
+                "tenant_id": str(tenant_id),
+                "project_id": str(project_id),
+                "job_id": str(job_id),
+                "run_id": str(run_id),
+                "optimize_payload": optimize_req.model_dump(mode="json"),
+                "primary_property_name": resolved_primary,
+                "baseline_property_value": resolved_baseline_prop,
+            },
+            queue="gpu_compute",
+        )
+    except Exception as exc:
+        session.expire_all()
+        await set_tenant_context(session, tenant_id)
+        failed_job = (
+            await session.execute(
+                select(BackgroundJob).where(
+                    BackgroundJob.id == job_id,
+                    BackgroundJob.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_job is not None:
+            failed_job.status = "FAILED"
+            failed_job.error_message = str(exc)
+        failed_run = (
+            await session.execute(
+                select(OptimizationRun).where(
+                    OptimizationRun.id == run_id,
+                    OptimizationRun.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if failed_run is not None:
+            failed_run.status = "FAILED"
+            failed_run.error_message = str(exc)
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Task queue unavailable: {exc}",
+        ) from exc
     task_id = str(async_result.id) if async_result.id is not None else None
 
     # Re-bind PG RLS context and expire identity map after commit / eager execution
@@ -864,7 +953,19 @@ async def list_optimization_runs(
             )
         ).scalars()
     )
-    return [_serialize_summary(r) for r in runs]
+    job_ids = [r.job_id for r in runs if r.job_id is not None]
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=job_ids,
+    )
+    return [
+        _serialize_summary(
+            r,
+            actual_engine=engine_by_job.get(r.job_id) if r.job_id is not None else None,
+        )
+        for r in runs
+    ]
 
 
 @router.get("/optimizations/{run_id}", response_model=OptimizationRunDetailOut)
@@ -892,7 +993,13 @@ async def get_optimization_run(
                 )
             )
         ).scalar_one_or_none()
-    return _serialize_detail(run, retrotest_run=retrotest_run)
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=[run.job_id] if run.job_id is not None else [],
+    )
+    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
+    return _serialize_detail(run, retrotest_run=retrotest_run, actual_engine=actual_engine)
 
 
 @router.get("/optimizations/{run_id}/passport")
@@ -933,7 +1040,13 @@ async def export_candidate_passport(
             )
         ).scalar_one_or_none()
 
-    detail = _serialize_detail(run, retrotest_run=retrotest_run)
+    engine_by_job = await _load_actual_engines_by_job_id(
+        session,
+        tenant_id=current_user.tenant_id,
+        job_ids=[run.job_id] if run.job_id is not None else [],
+    )
+    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
+    detail = _serialize_detail(run, retrotest_run=retrotest_run, actual_engine=actual_engine)
 
     ingredients_db = list(
         (
@@ -1365,6 +1478,11 @@ async def upload_active_learning_feedback_xlsx(
     )
 
     raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded file exceeds the 25 MB limit.",
+        )
     if not raw_bytes:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1384,7 +1502,11 @@ async def upload_active_learning_feedback_xlsx(
         ws = wb[lab_sheet_name]
     else:
         ws = wb.active
-        assert ws is not None
+        if ws is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Загруженный XLSX файл не содержит активного листа.",
+            )
 
     # Locate header row containing "Candidate ID" within top 10 rows
     header_row_idx: int | None = None
@@ -1448,7 +1570,11 @@ async def upload_active_learning_feedback_xlsx(
             else:
                 prop_cols.append((col_idx, suffix_name))
 
-    assert cid_col is not None
+    if cid_col is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to resolve 'Candidate ID' column index on lab sheet.",
+        )
     if not prop_cols:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

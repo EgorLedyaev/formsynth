@@ -1,4 +1,8 @@
-export type ComputeBackendMode = "local_cpu" | "colab_remote" | "gpu_worker";
+export type ComputeBackendMode =
+  | "local_cpu"
+  | "colab_remote"
+  | "colab_api"
+  | "gpu_worker";
 
 export type ComputeBackendType = ComputeBackendMode;
 
@@ -206,6 +210,8 @@ export interface UploadPreviewOut {
   detected_targets: DetectedTargetOut[];
 }
 
+export type EtlUploadResponse = UploadPreviewOut;
+
 export interface UploadCommitRequest {
   sheet_name?: string | null;
   header_row_index: number;
@@ -386,6 +392,7 @@ export interface RetrotestRunSummaryOut {
   alpha: number;
   n_splits: number;
   compute_backend: ComputeBackendMode;
+  actual_engine: string | null;
   model_version: string | null;
   status: JobStatus;
   n_batches_used: number;
@@ -471,6 +478,7 @@ export interface OptimizationRunSummaryOut {
   n_candidates: number;
   alpha: number;
   compute_backend: ComputeBackendMode;
+  actual_engine: string | null;
   model_version: string | null;
   status: JobStatus;
   n_training_samples: number;
@@ -662,6 +670,7 @@ export interface MolecularDesignRunSummaryOut {
   job_id: string | null;
   status: JobStatus;
   compute_backend: ComputeBackendType;
+  actual_engine: string | null;
   model_version: string | null;
   seed_smiles: string[];
   n_candidates: number;

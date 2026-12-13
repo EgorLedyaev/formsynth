@@ -78,6 +78,8 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
             self.base_linear_: Any = base_ridge
             self.estimators_: list[Any] = []
             self.weights_: list[float] = []
+            self.used_tabpfn_: bool = False
+            self.actual_engine_: str = "catboost_et_hgb_cpu"
             self.is_fitted_: bool = True
             return self
 
@@ -102,6 +104,12 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
                 self.base_linear_ = None
                 self.estimators_ = [tabpfn_model, catboost_model]
                 self.weights_ = [0.55, 0.45]
+                self.used_tabpfn_ = True
+                self.actual_engine_ = (
+                    "tabpfn_v2_gpu"
+                    if str(self.device).strip().lower().startswith("cuda")
+                    else "tabpfn_v2_cpu"
+                )
                 self.is_fitted_ = True
                 return self
 
@@ -122,6 +130,8 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         if float(np.ptp(residuals)) <= _CONSTANT_TARGET_TOL:
             self.estimators_ = []
             self.weights_ = []
+            self.used_tabpfn_ = False
+            self.actual_engine_ = "catboost_et_hgb_cpu"
             self.is_fitted_ = True
             return self
 
@@ -136,6 +146,8 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
             tiny_et.fit(x_arr, residuals)
             self.estimators_ = [tiny_et]
             self.weights_ = [1.0]
+            self.used_tabpfn_ = False
+            self.actual_engine_ = "catboost_et_hgb_cpu"
             self.is_fitted_ = True
             return self
 
@@ -185,6 +197,8 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
 
         self.estimators_ = [cb_model, et_model, third_model]
         self.weights_ = [0.45, 0.30, 0.25]
+        self.used_tabpfn_ = False
+        self.actual_engine_ = "catboost_et_hgb_cpu"
         self.is_fitted_ = True
         return self
 

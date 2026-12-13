@@ -21,7 +21,7 @@ from app.api.v1.passport_export import (
     _VERTICAL_LABELS,
     _transliterate_ascii_extended,
 )
-from app.api.v1.retrotest_export import _discover_local_unicode_font
+from app.api.v1.retrotest_export import _discover_local_unicode_font, _safe_excel_text
 
 MOLECULAR_XLSX_SHEETS: tuple[str, str] = (
     "1_Кандидаты_молекулы",
@@ -191,9 +191,9 @@ def build_molecular_report_xlsx(
 
         row_values: list[str | int | float | None] = [
             cand.rank,
-            cand.candidate_code,
-            cand.canonical_smiles,
-            cand.inchikey,
+            _safe_excel_text(cand.candidate_code),
+            _safe_excel_text(cand.canonical_smiles),
+            _safe_excel_text(cand.inchikey),
             round(desc.mw, 2) if desc is not None else None,
             round(desc.logp, 3) if desc is not None else None,
             round(desc.tpsa, 2) if desc is not None else None,
@@ -205,8 +205,8 @@ def build_molecular_report_xlsx(
             round(logs_iv.y_hat, 3) if logs_iv is not None else None,
             round(logs_iv.y_low, 3) if logs_iv is not None else None,
             round(logs_iv.y_high, 3) if logs_iv is not None else None,
-            pains_str,
-            brenk_str,
+            _safe_excel_text(pains_str),
+            _safe_excel_text(brenk_str),
             round(cand.tanimoto_to_seed, 4) if cand.tanimoto_to_seed is not None else None,
             (
                 round(cand.max_tanimoto_excluded, 4)
@@ -297,13 +297,13 @@ def build_molecular_report_xlsx(
         tree_summary = _summarize_route_tree(cand.route_tree)
         r_vals: list[str | int | None] = [
             cand.rank,
-            cand.candidate_code,
-            cand.canonical_smiles,
+            _safe_excel_text(cand.candidate_code),
+            _safe_excel_text(cand.canonical_smiles),
             "Да" if cand.is_solved else "Нет",
             cand.synthesis_steps,
             len(cand.precursors),
-            precursors_txt,
-            tree_summary,
+            _safe_excel_text(precursors_txt),
+            _safe_excel_text(tree_summary),
         ]
         for col_idx, val in enumerate(r_vals, start=1):
             cell = ws_routes.cell(row=row_idx, column=col_idx, value=val)

@@ -75,6 +75,7 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
 
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [uploading, setUploading] = useState<boolean>(false);
+  const [refreshingPreview, setRefreshingPreview] = useState<boolean>(false);
   const [preview, setPreview] = useState<UploadPreviewOut | null>(null);
   const [selectedSheet, setSelectedSheet] = useState<string>("");
   const [headerRowIndex, setHeaderRowIndex] = useState<number>(0);
@@ -84,6 +85,8 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
     String(project.mass_balance_epsilon),
   );
   const [gtMultiplier, setGtMultiplier] = useState<string>("1.1");
+
+  const previewReqSeqRef = useRef<number>(0);
 
   const [committing, setCommitting] = useState<boolean>(false);
   const [activeEtlJob, setActiveEtlJob] = useState<BackgroundJobOut | null>(null);
@@ -120,7 +123,9 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
   }, [project.id]);
 
   useEffect(() => {
+    previewReqSeqRef.current += 1;
     setPreview(null);
+    setRefreshingPreview(false);
     setActiveEtlJob(null);
     setErrorMessage(null);
     setInfoMessage(null);
@@ -128,37 +133,104 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
     void loadWorkspaceData();
   }, [project.id, project.mass_balance_epsilon, loadWorkspaceData]);
 
+  const activeEtlJobId = activeEtlJob?.id ?? null;
+  const activeEtlJobStatus = activeEtlJob?.status ?? null;
+
   useEffect(() => {
     if (
-      activeEtlJob === null ||
-      (activeEtlJob.status !== "PENDING" && activeEtlJob.status !== "RUNNING")
+      activeEtlJobId === null ||
+      (activeEtlJobStatus !== "PENDING" && activeEtlJobStatus !== "RUNNING")
     ) {
       return;
     }
 
-    const jobId = activeEtlJob.id;
+    let cancelled = false;
+    let consecutiveFailures = 0;
+
     const timerId = window.setInterval(() => {
       void (async () => {
         try {
-          const updated = await apiClient.getJob(jobId);
+          const updated = await apiClient.getJob(activeEtlJobId);
+          if (cancelled) {
+            return;
+          }
+          consecutiveFailures = 0;
           setActiveEtlJob(updated);
           if (updated.status === "SUCCEEDED" || updated.status === "FAILED") {
+            window.clearInterval(timerId);
             await loadWorkspaceData();
             await onJobsUpdated();
-            if (updated.status === "SUCCEEDED") {
+            if (!cancelled && updated.status === "SUCCEEDED") {
               setInfoMessage("ETL-импорт завершён. Таблица замесов и диагностика обновлены.");
             }
           }
-        } catch {
-          // Ignore transient polling failures
+        } catch (err: unknown) {
+          if (cancelled) {
+            return;
+          }
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 5) {
+            window.clearInterval(timerId);
+            const detail =
+              err instanceof ApiError
+                ? err.detail
+                : "Нет ответа от сервера при проверке статуса ETL.";
+            setErrorMessage(
+              `Опрос статуса ETL остановлен после 5 ошибок подряд: ${detail}`,
+            );
+          }
         }
       })();
     }, 1800);
 
     return () => {
+      cancelled = true;
       window.clearInterval(timerId);
     };
-  }, [activeEtlJob, loadWorkspaceData, onJobsUpdated]);
+  }, [activeEtlJobId, activeEtlJobStatus, loadWorkspaceData, onJobsUpdated]);
+
+  async function refreshUploadPreview(
+    uploadId: string,
+    nextSheet: string | null,
+    nextHeaderRow: number | null,
+  ): Promise<void> {
+    const seq = previewReqSeqRef.current + 1;
+    previewReqSeqRef.current = seq;
+    setRefreshingPreview(true);
+    setErrorMessage(null);
+    try {
+      const updated = await apiClient.previewUpload(
+        project.id,
+        uploadId,
+        nextSheet,
+        nextHeaderRow,
+      );
+      if (previewReqSeqRef.current !== seq) {
+        return;
+      }
+      setPreview(updated);
+      setSelectedSheet(updated.selected_sheet ?? nextSheet ?? updated.sheets[0] ?? "");
+      setHeaderRowIndex(updated.detected_header_row);
+      setMapping(updated.suggested_mapping);
+      setImportDetectedTargets(updated.detected_targets.length > 0);
+      setInfoMessage(
+        `Предпросмотр обновлён: лист «${updated.selected_sheet ?? "по умолчанию"}», строка заголовков ${updated.detected_header_row} (${updated.columns.length} колонок).`,
+      );
+    } catch (err: unknown) {
+      if (previewReqSeqRef.current !== seq) {
+        return;
+      }
+      if (err instanceof ApiError) {
+        setErrorMessage(err.detail);
+      } else {
+        setErrorMessage("Не удалось обновить предпросмотр листа и заголовков.");
+      }
+    } finally {
+      if (previewReqSeqRef.current === seq) {
+        setRefreshingPreview(false);
+      }
+    }
+  }
 
   async function processSelectedFile(file: File): Promise<void> {
     setErrorMessage(null);
@@ -256,14 +328,27 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
   }
 
   async function handleCommitUpload(): Promise<void> {
-    if (preview === null) {
+    if (preview === null || refreshingPreview) {
       return;
     }
     setErrorMessage(null);
     setInfoMessage(null);
 
-    const parsedEps = Number.parseFloat(epsilonOverride.replace(",", "."));
-    const parsedGt = Number.parseFloat(gtMultiplier.replace(",", "."));
+    const trimmedEps = epsilonOverride.trim();
+    const parsedEps =
+      trimmedEps.length > 0 ? Number(trimmedEps.replace(/\s+/g, "").replace(",", ".")) : Number.NaN;
+    if (trimmedEps.length > 0 && (Number.isNaN(parsedEps) || !Number.isFinite(parsedEps) || parsedEps <= 0 || parsedEps > 5)) {
+      setErrorMessage("Допуск баланса масс ε должен быть в диапазоне (0; 5] %.");
+      return;
+    }
+
+    const trimmedGt = gtMultiplier.trim();
+    const parsedGt =
+      trimmedGt.length > 0 ? Number(trimmedGt.replace(/\s+/g, "").replace(",", ".")) : Number.NaN;
+    if (trimmedGt.length > 0 && (Number.isNaN(parsedGt) || !Number.isFinite(parsedGt) || parsedGt < 1.0)) {
+      setErrorMessage("Множитель для «>предела» должен быть не меньше 1.0.");
+      return;
+    }
 
     setCommitting(true);
     try {
@@ -275,7 +360,7 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
         mass_balance_epsilon:
           !Number.isNaN(parsedEps) && parsedEps > 0 ? parsedEps : undefined,
         gt_multiplier:
-          !Number.isNaN(parsedGt) && parsedGt > 1 ? parsedGt : undefined,
+          !Number.isNaN(parsedGt) && parsedGt >= 1.0 ? parsedGt : undefined,
       });
 
       const job = await apiClient.getJob(resp.job_id);
@@ -546,12 +631,19 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
                   <span className="chip chip-mono">
                     Предпросмотр: {preview.preview_rows.length} строк
                   </span>
+                  {refreshingPreview && (
+                    <span className="chip chip-warn">Обновление колонок...</span>
+                  )}
                 </div>
 
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => setPreview(null)}
+                  onClick={() => {
+                    previewReqSeqRef.current += 1;
+                    setRefreshingPreview(false);
+                    setPreview(null);
+                  }}
                 >
                   Сбросить предпросмотр
                 </button>
@@ -567,7 +659,12 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
                       id="etl-sheet"
                       className="select select-sm"
                       value={selectedSheet}
-                      onChange={(e) => setSelectedSheet(e.target.value)}
+                      disabled={committing}
+                      onChange={(e) => {
+                        const nextSheet = e.target.value;
+                        setSelectedSheet(nextSheet);
+                        void refreshUploadPreview(preview.upload_id, nextSheet, null);
+                      }}
                     >
                       {preview.sheets.map((sheet) => (
                         <option key={sheet} value={sheet}>
@@ -588,9 +685,16 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
                     min={0}
                     className="input input-sm input-num"
                     value={headerRowIndex}
-                    onChange={(e) =>
-                      setHeaderRowIndex(Math.max(0, Number.parseInt(e.target.value, 10) || 0))
-                    }
+                    disabled={committing}
+                    onChange={(e) => {
+                      const nextRow = Math.max(0, Number.parseInt(e.target.value, 10) || 0);
+                      setHeaderRowIndex(nextRow);
+                      void refreshUploadPreview(
+                        preview.upload_id,
+                        selectedSheet.length > 0 ? selectedSheet : null,
+                        nextRow,
+                      );
+                    }}
                   />
                 </div>
 
@@ -603,6 +707,7 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
                     type="number"
                     step="0.05"
                     min="0.01"
+                    max="5"
                     className="input input-sm input-num"
                     value={epsilonOverride}
                     onChange={(e) => setEpsilonOverride(e.target.value)}
@@ -617,7 +722,7 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
                     id="etl-gt-mult"
                     type="number"
                     step="0.05"
-                    min="1.01"
+                    min="1.0"
                     className="input input-sm input-num"
                     value={gtMultiplier}
                     onChange={(e) => setGtMultiplier(e.target.value)}
@@ -826,13 +931,15 @@ export function EtlMappingPage({ project, onJobsUpdated }: EtlMappingPageProps) 
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={committing}
-                  aria-busy={committing}
+                  disabled={committing || refreshingPreview}
+                  aria-busy={committing || refreshingPreview}
                   onClick={() => void handleCommitUpload()}
                 >
-                  {committing
-                    ? "Отправка в cpu_etl..."
-                    : "Подтвердить маппинг и запустить ETL"}
+                  {refreshingPreview
+                    ? "Обновление предпросмотра..."
+                    : committing
+                      ? "Отправка в cpu_etl..."
+                      : "Подтвердить маппинг и запустить ETL"}
                 </button>
               </div>
             </div>

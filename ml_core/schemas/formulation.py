@@ -365,9 +365,11 @@ class RetrotestResponse(BaseModel):
     mode: SplitMode
     alpha: float = Field(gt=0.0, lt=1.0)
     model_version: str = Field(min_length=1)
+    actual_engine: str = Field(default="catboost_et_hgb_cpu", min_length=1)
     metrics: list[RetrotestMetricRow]
     predictions: dict[str, list[RetrotestPredictionPoint]]
     ood_summary: OODSummarySchema | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class OptimizeRequest(BaseModel):
@@ -463,6 +465,7 @@ class OptimizeResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_version: str = Field(min_length=1)
+    actual_engine: str = Field(default="catboost_pareto_cpu", min_length=1)
     n_training_samples: int = Field(ge=1)
     candidates: list[CandidateFormulation]
     warnings: list[str] = Field(default_factory=list)

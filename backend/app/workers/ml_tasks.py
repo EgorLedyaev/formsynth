@@ -107,6 +107,7 @@ async def _execute_retrotest(
                         "mode": result_dict["mode"],
                         "alpha": result_dict["alpha"],
                         "model_version": result_dict["model_version"],
+                        "actual_engine": response.actual_engine,
                         "metrics": result_dict["metrics"],
                         "ood_summary": result_dict["ood_summary"],
                     }
@@ -325,6 +326,7 @@ async def _execute_optimization(
                     job.result_json = {
                         "run_id": str(run_id),
                         "model_version": response.model_version,
+                        "actual_engine": response.actual_engine,
                         "n_training_samples": response.n_training_samples,
                         "candidate_count": len(response.candidates),
                         "primary_property_name": resolved_primary,
@@ -515,6 +517,7 @@ async def _execute_molecular_design(
                     job.result_json = {
                         "run_id": str(run_id),
                         "model_version": response.model_version,
+                        "actual_engine": response.actual_engine,
                         "candidate_count": len(response.candidates),
                         "solved_count": solved_count,
                         "esol_cv_r2": response.esol_cv_r2,

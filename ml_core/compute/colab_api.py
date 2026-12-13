@@ -71,7 +71,7 @@ DEFAULT_COLAB_TOKEN_PATH: Path = Path.home() / ".config" / "formsynth-colab" / "
 
 COLAB_API_RETROTEST_MODEL_VERSION = "colab-api-tabpfn-catboost-mapie-v1"
 COLAB_API_OPT_MODEL_VERSION = "colab-api-botorch-qnehvi-tabpfn-mapie-v1"
-COLAB_API_MOLECULES_MODEL_VERSION = "colab-api-chemprop-reinvent-aizynth-rdkit-v1"
+COLAB_API_MOLECULES_MODEL_VERSION = "local-cpu-rdkit-brics-esol-catboost-mapie-v1"
 
 _JSON_RESULT_BEGIN = "__FORMSYNTH_COLAB_JSON_BEGIN__"
 _JSON_RESULT_END = "__FORMSYNTH_COLAB_JSON_END__"
@@ -1215,7 +1215,7 @@ class ColabApiComputeBackend(ComputeBackend):
 
     @property
     def backend_type(self) -> ComputeBackendType:
-        return ComputeBackendType.COLAB_REMOTE
+        return ComputeBackendType.COLAB_API
 
     @property
     def runtime_spec(self) -> ColabRuntimeSpec:
@@ -1281,6 +1281,7 @@ if work_dir not in sys.path:
 required = [
     ("tabpfn", "tabpfn>=2.0,<2.2"),
     ("catboost", "catboost>=1.2"),
+    ("xgboost", "xgboost>=2.0"),
     ("mapie", "mapie>=1.0"),
     ("botorch", "botorch>=0.12"),
     ("gpytorch", "gpytorch>=1.13"),
@@ -1334,7 +1335,7 @@ vram_gb = (
 print({_JSON_RESULT_BEGIN!r})
 print(json.dumps({{
     "status": "ok",
-    "backend": "colab_remote",
+    "backend": "colab_api",
     "device": "cuda" if has_cuda else "cpu",
     "gpu_name": gpu_name,
     "vram_gb": vram_gb,
@@ -1378,7 +1379,8 @@ resp = run_blind_retrotest(
     req,
     use_tabpfn=has_cuda and has_tabpfn,
     device="cuda" if has_cuda else "cpu",
-    model_version={COLAB_API_RETROTEST_MODEL_VERSION!r},
+    model_version={COLAB_API_RETROTEST_MODEL_VERSION!r} if (has_cuda and has_tabpfn) else None,
+    allow_cpu_fallback=True,
 )
 print({_JSON_RESULT_BEGIN!r})
 print(json.dumps(resp.model_dump(mode="json"), separators=(",", ":")))
@@ -1418,12 +1420,17 @@ req = OptimizeRequest.model_validate(req_dict)
 has_cuda = bool(torch.cuda.is_available())
 has_tabpfn = importlib.util.find_spec("tabpfn") is not None
 has_botorch = importlib.util.find_spec("botorch") is not None
+model_ver = (
+    {COLAB_API_OPT_MODEL_VERSION!r}
+    if (has_cuda and has_botorch and has_tabpfn)
+    else None
+)
 resp = run_multi_objective_optimization(
     req,
     use_botorch=has_cuda and has_botorch,
     use_tabpfn=has_cuda and has_tabpfn,
     device="cuda" if has_cuda else "cpu",
-    model_version={COLAB_API_OPT_MODEL_VERSION!r},
+    model_version=model_ver,
     allow_cpu_fallback=True,
 )
 print({_JSON_RESULT_BEGIN!r})

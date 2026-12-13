@@ -28,6 +28,7 @@ from app.api.schemas import OptimizationRunDetailOut, ParetoPointOut
 from app.api.v1.retrotest_export import (
     _CYRILLIC_TRANSLIT,
     _discover_local_unicode_font,
+    _safe_excel_text,
 )
 
 # --- OpenPyXL Styles ---
@@ -222,11 +223,11 @@ def build_passport_xlsx(
 
     vertical_display = _VERTICAL_LABELS.get(vertical, vertical)
     meta_rows: list[tuple[str, str | int | float]] = [
-        ("Проект", project_name),
-        ("Вертикаль", vertical_display),
+        ("Проект", _safe_excel_text(project_name)),
+        ("Вертикаль", _safe_excel_text(vertical_display)),
         ("ID запуска оптимизации", str(detail.id)),
         ("Итерация оптимизации", detail.iteration_number),
-        ("Версия модели", detail.model_version or "—"),
+        ("Версия модели", _safe_excel_text(detail.model_version or "—")),
         ("Вычислительный бэкенд", detail.compute_backend),
         ("Исторических замесов в обучении", detail.n_training_samples),
         ("Доверительный уровень MAPIE", f"{(1.0 - detail.alpha) * 100.0:.0f}%"),
@@ -268,9 +269,9 @@ def build_passport_xlsx(
     for code in ing_codes:
         spec = ing_spec_by_code.get(code)
         row_vals: list[str | float] = [
-            code,
-            spec.canonical_name if spec is not None else code,
-            (spec.category or "—") if spec is not None else "—",
+            _safe_excel_text(code),
+            _safe_excel_text(spec.canonical_name if spec is not None else code),
+            _safe_excel_text((spec.category or "—") if spec is not None else "—"),
             float(spec.price_rub_per_kg) if spec is not None else 0.0,
             float(spec.min_pct) if spec is not None else 0.0,
             float(spec.max_pct) if spec is not None else 100.0,
@@ -313,7 +314,7 @@ def build_passport_xlsx(
     if detail.retrotest_metrics:
         for m in detail.retrotest_metrics:
             r_vals: list[str | int | float] = [
-                m.property_name,
+                _safe_excel_text(m.property_name),
                 m.r2,
                 m.baseline_r2,
                 m.mae,
@@ -396,7 +397,7 @@ def build_passport_xlsx(
     headers_s1.append("OOD статус")
 
     for col_idx, header in enumerate(headers_s1, start=1):
-        ws_passport.cell(row=header_row, column=col_idx, value=header)
+        ws_passport.cell(row=header_row, column=col_idx, value=_safe_excel_text(header))
     _style_header_row(ws_passport, header_row, len(headers_s1))
 
     cost_col_letter = get_column_letter(cost_col_idx)
@@ -409,7 +410,9 @@ def build_passport_xlsx(
         c_rank.alignment = Alignment(horizontal="center")
         c_rank.border = _CELL_BORDER
 
-        c_code = ws_passport.cell(row=row_offset, column=2, value=cand.candidate_code)
+        c_code = ws_passport.cell(
+            row=row_offset, column=2, value=_safe_excel_text(cand.candidate_code)
+        )
         c_code.font = _BOLD_BODY_FONT
         c_code.border = _CELL_BORDER
 
@@ -524,12 +527,12 @@ def build_passport_xlsx(
     lab_headers.append("Примечание")
 
     for col_idx, header in enumerate(lab_headers, start=1):
-        ws_lab.cell(row=1, column=col_idx, value=header)
+        ws_lab.cell(row=1, column=col_idx, value=_safe_excel_text(header))
     _style_header_row(ws_lab, 1, len(lab_headers))
 
     for row_idx, cand in enumerate(detail.candidates, start=2):
         col = 1
-        c_cid = ws_lab.cell(row=row_idx, column=col, value=cand.candidate_code)
+        c_cid = ws_lab.cell(row=row_idx, column=col, value=_safe_excel_text(cand.candidate_code))
         c_cid.font = _BOLD_BODY_FONT
         c_cid.border = _CELL_BORDER
         col += 1
@@ -1001,6 +1004,9 @@ def build_passport_pdf(
 
         # Vector mini-charts "Факт против Прогноза" if retrotest predictions are present
         if retrotest_points:
+            mini_chart_h = 34.0
+            if pdf.get_y() + 2.5 + mini_chart_h > pdf.h - pdf.b_margin:
+                pdf.add_page()
             next_y = _draw_mini_actual_vs_pred_charts(
                 pdf,
                 font_family=font_family,
@@ -1009,7 +1015,7 @@ def build_passport_pdf(
                 start_x=10.0,
                 start_y=pdf.get_y() + 2.5,
                 total_width=usable_w,
-                chart_height=34.0,
+                chart_height=mini_chart_h,
             )
             pdf.set_y(next_y)
         else:

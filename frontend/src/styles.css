@@ -56,6 +56,8 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 body {
@@ -93,6 +95,7 @@ a:focus-visible {
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
   min-height: 100vh;
+  max-width: 100%;
 }
 
 .app-rail {
@@ -279,6 +282,9 @@ a:focus-visible {
   font-weight: 600;
   color: var(--ink-primary);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar-context {
@@ -309,6 +315,8 @@ a:focus-visible {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .panel-header {
@@ -662,6 +670,9 @@ a:focus-visible {
   display: flex;
   gap: 2px;
   border-bottom: 1px solid var(--border-default);
+  overflow-x: auto;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .tab-btn {
@@ -956,6 +967,8 @@ a:focus-visible {
   padding: 6px 16px 0;
   background-color: #fafbfc;
   border-bottom: 1px solid var(--border-default);
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .property-tabs-header .tabs-bar {
@@ -1012,6 +1025,7 @@ a:focus-visible {
   width: 100%;
   max-width: 580px;
   margin: 0 auto;
+  overflow: hidden;
 }
 
 .parity-chart-svg {
@@ -1205,6 +1219,7 @@ a:focus-visible {
   width: 100%;
   max-width: 780px;
   margin: 0 auto;
+  overflow: hidden;
 }
 
 .pareto-chart-svg {
@@ -1394,6 +1409,8 @@ a:focus-visible {
   padding: 4px 16px 0;
   background-color: #fafbfc;
   border-bottom: 1px solid var(--border-default);
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .demo-vertical-tabs {
@@ -1981,11 +1998,14 @@ a:focus-visible {
   height: 152px;
 }
 
-.mol-svg-canvas svg {
+.mol-svg-canvas svg,
+.mol-svg-canvas img,
+.mol-svg-img {
   width: 100%;
   height: 100%;
   max-width: 100%;
   max-height: 100%;
+  object-fit: contain;
   display: block;
 }
 
@@ -2369,6 +2389,8 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-x: auto;
+  max-width: 100%;
 }
 
 .retro-tree-toolbar {
@@ -2573,6 +2595,8 @@ a:focus-visible {
 .retro-inchikey {
   font-size: 10.5px;
   color: var(--ink-muted);
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 @media (max-width: 1180px) {
@@ -2593,6 +2617,71 @@ a:focus-visible {
 }
 
 @media (max-width: 640px) {
+  .topbar-title-group {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .topbar-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .segmented-control {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .segmented-btn {
+    white-space: normal;
+    text-align: center;
+    flex: 1 1 auto;
+  }
+
+  .btn {
+    white-space: normal;
+    text-align: center;
+    max-width: 100%;
+  }
+
+  .demo-filter-pill {
+    white-space: normal;
+    text-align: left;
+    max-width: 100%;
+  }
+
+  .demo-search-wrap {
+    min-width: 0;
+  }
+
+  .chip {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+  }
+
+  .alert {
+    flex-wrap: wrap;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .login-page {
+    padding: 16px;
+  }
+
+  .login-card {
+    padding: 20px 18px;
+  }
+
+  .mol-run-selector-head {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+
   .mol-params-grid,
   .mol-bounds-grid,
   .mol-preview-top {

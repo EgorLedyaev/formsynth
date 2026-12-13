@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ComputeBackendMode = Literal["local_cpu", "colab_remote", "gpu_worker"]
+ComputeBackendMode = Literal["local_cpu", "colab_remote", "colab_api", "gpu_worker"]
 
 _DISALLOWED_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "change-me",
@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     colab_timeout_seconds: float = Field(default=180.0, gt=0.0)
 
     # CORS
-    cors_origins: str = Field(default="http://localhost:5173")
+    cors_origins: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
 
     @property
     def cors_origins_list(self) -> list[str]:

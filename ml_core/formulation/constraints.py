@@ -29,6 +29,8 @@ _MAX_INDEPENDENT_SETS = 128
 _ROUND_DECIMALS = 4
 _ROUND_SCALE = 10**_ROUND_DECIMALS
 
+AnchorRef = int | tuple[int, int, float] | None
+
 
 def validate_candidate_constraints(
     shares: Mapping[str, float],
@@ -514,8 +516,8 @@ def _sample_single_active_polytope(
     historical_shares: Sequence[Mapping[str, float]],
     n_target: int,
     rng: np.random.Generator,
-) -> list[NDArray[np.float64]]:
-    """Sample strictly feasible points from a single active-subset polytope P_k."""
+) -> list[tuple[NDArray[np.float64], AnchorRef]]:
+    """Sample strictly feasible points with optional paired historical anchor indices."""
     m = len(active_ingredients)
     active_codes = [ing.canonical_code for ing in active_ingredients]
     lows = np.asarray([float(ing.min_pct) for ing in active_ingredients], dtype=np.float64)
@@ -570,11 +572,11 @@ def _sample_single_active_polytope(
     basis = null_space(np.vstack(eq_rows))
     eff_dim = int(basis.shape[1])
 
-    raw_points: list[NDArray[np.float64]] = list(vertices)
-    raw_points.append(centroid)
+    raw_points: list[tuple[NDArray[np.float64], AnchorRef]] = [(v, None) for v in vertices]
+    raw_points.append((centroid, None))
 
     if eff_dim == 0 or float(np.max(np.ptp(vertex_arr, axis=0))) <= 1e-8:
-        return [_round_active_vector_exact(centroid, lows, highs, group_specs)]
+        return [(_round_active_vector_exact(centroid, lows, highs, group_specs), None)]
 
     # 3. Convex combinations of LP vertices (intensively cover cost & extreme trade-offs).
     n_conv = min(max(24, n_target // 6), len(vertices) * 4)
@@ -583,35 +585,58 @@ def _sample_single_active_polytope(
         if rng.random() < 0.45:
             other = vertices[int(rng.integers(0, len(vertices)))]
             lam = float(rng.uniform(0.05, 0.95))
-            raw_points.append(lam * min_cost_vertex + (1.0 - lam) * other)
+            raw_points.append((lam * min_cost_vertex + (1.0 - lam) * other, None))
         else:
             k_pick = min(len(vertices), int(rng.integers(2, min(5, len(vertices)) + 1)))
             chosen = rng.choice(len(vertices), size=k_pick, replace=False)
             weights = rng.dirichlet(np.ones(k_pick, dtype=np.float64))
-            raw_points.append(weights @ vertex_arr[chosen])
+            raw_points.append((weights @ vertex_arr[chosen], None))
 
-    # 4. Local feasible perturbations around historical batches (direct or L1-projected).
-    hist_anchors: list[NDArray[np.float64]] = []
-    max_hist_anchors = min(len(historical_shares), 35)
+    # 4. Local feasible perturbations & convex interpolations around historical batches
+    #    (preserving paired sample indices for coherent composition+process exploration).
+    hist_anchors: list[tuple[NDArray[np.float64], int]] = []
+    seen_anchor_vecs: set[tuple[float, ...]] = set()
+    max_hist_anchors = min(len(historical_shares), 45)
     if historical_shares:
         indices = np.linspace(0, len(historical_shares) - 1, max_hist_anchors, dtype=int)
         for idx in indices:
-            h = historical_shares[int(idx)]
+            orig_idx = int(idx)
+            h = historical_shares[orig_idx]
             vec = np.asarray([float(h.get(code, 0.0)) for code in active_codes], dtype=np.float64)
+            anchor_vec: NDArray[np.float64] | None = None
             if _is_active_point_feasible(vec, lows, highs, group_specs, tol=1e-5):
-                hist_anchors.append(vec)
+                anchor_vec = vec
             else:
                 proj = _l1_project_onto_polytope(vec, a_eq, b_eq, a_ub, b_ub, bounds)
                 if proj is not None and _is_active_point_feasible(
                     proj, lows, highs, group_specs, tol=1e-5
                 ):
-                    hist_anchors.append(proj)
+                    anchor_vec = proj
+            if anchor_vec is not None:
+                a_key = tuple(round(float(v), 4) for v in anchor_vec)
+                if a_key not in seen_anchor_vecs:
+                    seen_anchor_vecs.add(a_key)
+                    hist_anchors.append((anchor_vec, orig_idx))
+
+    # 4a. Pairwise convex combinations of feasible historical anchors stay strictly inside both
+    #     the polytope and the historical DOE convex hull (preserving IN_DOMAIN subspace).
+    if len(hist_anchors) >= 2:
+        n_hist_conv = min(max(40, n_target // 6), len(hist_anchors) * (len(hist_anchors) - 1) * 2)
+        for _ in range(n_hist_conv):
+            i_a = int(rng.integers(0, len(hist_anchors)))
+            i_b = int(rng.integers(0, len(hist_anchors) - 1))
+            if i_b >= i_a:
+                i_b += 1
+            vec_a, idx_a = hist_anchors[i_a]
+            vec_b, idx_b = hist_anchors[i_b]
+            lam = float(rng.uniform(0.10, 0.90))
+            raw_points.append((lam * vec_a + (1.0 - lam) * vec_b, (idx_a, idx_b, lam)))
 
     n_local_budget = min(max(0, n_target // 4), len(hist_anchors) * 8)
     if hist_anchors and n_local_budget > 0:
         per_anchor = max(1, n_local_budget // len(hist_anchors))
-        for anchor in hist_anchors:
-            raw_points.append(anchor)
+        for anchor, orig_idx in hist_anchors:
+            raw_points.append((anchor, orig_idx))
             cur = anchor.copy()
             for _ in range(per_anchor):
                 w = rng.normal(0.0, 1.0, size=eff_dim)
@@ -629,7 +654,7 @@ def _sample_single_active_polytope(
                     if hi_step > lo_step + 1e-12:
                         step = float(rng.uniform(lo_step, hi_step))
                         cur = cur + step * d
-                        raw_points.append(cur.copy())
+                        raw_points.append((cur.copy(), orig_idx))
 
     # 5. Global Hit-and-Run walk from interior centroid to uniformly fill polytope P_k.
     cur_z = centroid.copy()
@@ -656,12 +681,93 @@ def _sample_single_active_polytope(
             cur_z = 0.999 * cur_z + 0.001 * centroid
 
         if step_idx >= burn_in and (step_idx - burn_in) % thin == 0:
-            raw_points.append(cur_z.copy())
+            raw_points.append((cur_z.copy(), None))
 
     rounded_points = [
-        _round_active_vector_exact(pt, lows, highs, group_specs) for pt in raw_points
+        (_round_active_vector_exact(pt, lows, highs, group_specs), anchor_idx)
+        for pt, anchor_idx in raw_points
     ]
     return rounded_points
+
+
+def sample_feasible_formulations_with_anchors(
+    ingredients: Sequence[IngredientConstraintSchema],
+    forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
+    group_constraints: Sequence[GroupConstraintSchema] = (),
+    *,
+    historical_shares: Sequence[Mapping[str, float]] = (),
+    n_samples: int = 1600,
+    random_seed: int = 42,
+) -> list[tuple[dict[str, float], AnchorRef]]:
+    """Sample strictly feasible formulations paired with their historical anchor reference."""
+    if n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+
+    feasible_subsets = enumerate_feasible_active_subsets(
+        ingredients,
+        forbidden_pairs,
+        group_constraints,
+    )
+    ing_by_code = {ing.canonical_code: ing for ing in ingredients}
+    all_codes = [ing.canonical_code for ing in ingredients]
+    rng = np.random.default_rng(random_seed)
+
+    per_subset = max(16, math.ceil(n_samples / len(feasible_subsets)))
+    subset_buckets: list[list[tuple[dict[str, float], AnchorRef]]] = []
+
+    for active_tuple in feasible_subsets:
+        active_ings = [ing_by_code[code] for code in active_tuple]
+        active_points = _sample_single_active_polytope(
+            active_ings,
+            group_constraints,
+            historical_shares=historical_shares,
+            n_target=per_subset,
+            rng=rng,
+        )
+
+        seen_keys: set[tuple[float, ...]] = set()
+        valid_bucket: list[tuple[dict[str, float], AnchorRef]] = []
+        for vec, anchor_idx in active_points:
+            shares: dict[str, float] = {code: 0.0 for code in all_codes}
+            for code, val in zip(active_tuple, vec, strict=True):
+                shares[code] = float(val)
+
+            violations = validate_candidate_constraints(
+                shares,
+                ingredients=ingredients,
+                forbidden_pairs=forbidden_pairs,
+                group_constraints=group_constraints,
+                simplex_tol=1e-3,
+            )
+            if violations:
+                continue
+
+            key = tuple(round(shares[code], _ROUND_DECIMALS) for code in all_codes)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            valid_bucket.append((shares, anchor_idx))
+            if len(valid_bucket) >= per_subset:
+                break
+
+        if valid_bucket:
+            subset_buckets.append(valid_bucket)
+
+    if not subset_buckets:
+        raise ComputeBackendError(
+            "Unable to sample any strictly feasible formulation satisfying all constraints."
+        )
+
+    # Interleave across all feasible active subsets so every branch is represented.
+    merged: list[tuple[dict[str, float], AnchorRef]] = []
+    max_len = max(len(bucket) for bucket in subset_buckets)
+    for pos in range(max_len):
+        for bucket in subset_buckets:
+            if pos < len(bucket):
+                merged.append(bucket[pos])
+                if len(merged) >= n_samples:
+                    return merged
+    return merged
 
 
 def sample_feasible_formulations(
@@ -681,74 +787,15 @@ def sample_feasible_formulations(
     - ``min_sum_pct <= sum(group) <= max_sum_pct`` for every group constraint
     - no forbidden pair ever has both ingredients active (``> 0``)
     """
-    if n_samples < 1:
-        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
-
-    feasible_subsets = enumerate_feasible_active_subsets(
+    paired = sample_feasible_formulations_with_anchors(
         ingredients,
         forbidden_pairs,
         group_constraints,
+        historical_shares=historical_shares,
+        n_samples=n_samples,
+        random_seed=random_seed,
     )
-    ing_by_code = {ing.canonical_code: ing for ing in ingredients}
-    all_codes = [ing.canonical_code for ing in ingredients]
-    rng = np.random.default_rng(random_seed)
-
-    per_subset = max(16, math.ceil(n_samples / len(feasible_subsets)))
-    subset_buckets: list[list[dict[str, float]]] = []
-
-    for active_tuple in feasible_subsets:
-        active_ings = [ing_by_code[code] for code in active_tuple]
-        active_points = _sample_single_active_polytope(
-            active_ings,
-            group_constraints,
-            historical_shares=historical_shares,
-            n_target=per_subset,
-            rng=rng,
-        )
-
-        seen_keys: set[tuple[float, ...]] = set()
-        valid_bucket: list[dict[str, float]] = []
-        for vec in active_points:
-            shares: dict[str, float] = {code: 0.0 for code in all_codes}
-            for code, val in zip(active_tuple, vec, strict=True):
-                shares[code] = float(val)
-
-            violations = validate_candidate_constraints(
-                shares,
-                ingredients=ingredients,
-                forbidden_pairs=forbidden_pairs,
-                group_constraints=group_constraints,
-                simplex_tol=1e-3,
-            )
-            if violations:
-                continue
-
-            key = tuple(round(shares[code], _ROUND_DECIMALS) for code in all_codes)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            valid_bucket.append(shares)
-            if len(valid_bucket) >= per_subset:
-                break
-
-        if valid_bucket:
-            subset_buckets.append(valid_bucket)
-
-    if not subset_buckets:
-        raise ComputeBackendError(
-            "Unable to sample any strictly feasible formulation satisfying all constraints."
-        )
-
-    # Interleave across all feasible active subsets so every branch is represented.
-    merged: list[dict[str, float]] = []
-    max_len = max(len(bucket) for bucket in subset_buckets)
-    for pos in range(max_len):
-        for bucket in subset_buckets:
-            if pos < len(bucket):
-                merged.append(bucket[pos])
-                if len(merged) >= n_samples:
-                    return merged
-    return merged
+    return [shares for shares, _ in paired]
 
 
 def resolve_process_param_bounds(
@@ -805,8 +852,14 @@ def sample_process_params(
     historical_samples: Sequence[FormulationSampleSchema],
     n_samples: int,
     random_seed: int = 42,
+    anchor_indices: Sequence[AnchorRef] | None = None,
 ) -> list[dict[str, float]]:
-    """Sample process parameter dictionaries strictly within resolved ``[min, max]`` bounds."""
+    """Sample process parameter dictionaries strictly within resolved ``[min, max]`` bounds.
+
+    When ``anchor_indices`` is provided, candidates anchored around a specific historical
+    formulation perturb that paired historical sample's ``process_params`` locally instead
+    of pairing with uncorrelated process vectors.
+    """
     if not resolved_bounds:
         return [{} for _ in range(n_samples)]
 
@@ -820,26 +873,99 @@ def sample_process_params(
         ]
         for name in names
     }
+    medians_by_name: dict[str, float] = {
+        name: (
+            float(np.median(observed_by_name[name]))
+            if observed_by_name[name]
+            else 0.5 * (resolved_bounds[name][0] + resolved_bounds[name][1])
+        )
+        for name in names
+    }
 
     samples: list[dict[str, float]] = []
+    n_hist = len(historical_samples)
+    seen_anchors: set[int] = set()
+
     for i in range(n_samples):
+        anchor_ref: AnchorRef = (
+            anchor_indices[i]
+            if (anchor_indices is not None and i < len(anchor_indices))
+            else None
+        )
         row: dict[str, float] = {}
-        for name in names:
-            lo, hi = resolved_bounds[name]
-            if hi - lo <= _EQ_TOL:
-                val = lo
-            elif i == 0 and observed_by_name[name]:
-                val = float(np.median(observed_by_name[name]))
-            elif observed_by_name[name] and rng.random() < 0.45:
-                anchor = float(
-                    observed_by_name[name][int(rng.integers(0, len(observed_by_name[name])))]
-                )
-                spread = 0.12 * (hi - lo)
-                val = anchor + float(rng.normal(0.0, spread))
-            else:
-                val = float(rng.uniform(lo, hi))
-            val = float(np.clip(round(val, 2), lo, hi))
-            row[name] = val
+
+        if isinstance(anchor_ref, tuple):
+            idx_a, idx_b, lam = anchor_ref
+            proc_a = historical_samples[idx_a].process_params if 0 <= idx_a < n_hist else {}
+            proc_b = historical_samples[idx_b].process_params if 0 <= idx_b < n_hist else {}
+            for name in names:
+                lo, hi = resolved_bounds[name]
+                if hi - lo <= _EQ_TOL:
+                    val = lo
+                else:
+                    raw_a = proc_a.get(name)
+                    raw_b = proc_b.get(name)
+                    val_a = (
+                        float(raw_a)
+                        if (raw_a is not None and math.isfinite(raw_a))
+                        else medians_by_name[name]
+                    )
+                    val_b = (
+                        float(raw_b)
+                        if (raw_b is not None and math.isfinite(raw_b))
+                        else medians_by_name[name]
+                    )
+                    val = lam * val_a + (1.0 - lam) * val_b
+                row[name] = float(np.clip(round(val, 2), lo, hi))
+        elif isinstance(anchor_ref, int) and 0 <= anchor_ref < n_hist:
+            paired_proc = historical_samples[anchor_ref].process_params
+            is_first_for_anchor = anchor_ref not in seen_anchors
+            seen_anchors.add(anchor_ref)
+            for name in names:
+                lo, hi = resolved_bounds[name]
+                if hi - lo <= _EQ_TOL:
+                    val = lo
+                else:
+                    raw_paired = paired_proc.get(name)
+                    base_val = (
+                        float(raw_paired)
+                        if (raw_paired is not None and math.isfinite(raw_paired))
+                        else medians_by_name[name]
+                    )
+                    if is_first_for_anchor:
+                        # Keep the exact paired historical process regime on the unperturbed anchor.
+                        val = base_val
+                    else:
+                        spread = 0.08 * (hi - lo)
+                        val = base_val + float(rng.normal(0.0, spread))
+                row[name] = float(np.clip(round(val, 2), lo, hi))
+        else:
+            # Global candidate: jointly draw a coherent historical process vector (50%) or uniform.
+            use_joint_hist = n_hist > 0 and (i == 0 or rng.random() < 0.50)
+            chosen_hist_proc = (
+                historical_samples[int(rng.integers(0, n_hist))].process_params
+                if (use_joint_hist and i > 0)
+                else None
+            )
+            for name in names:
+                lo, hi = resolved_bounds[name]
+                if hi - lo <= _EQ_TOL:
+                    val = lo
+                elif i == 0 and observed_by_name[name]:
+                    val = medians_by_name[name]
+                elif chosen_hist_proc is not None:
+                    raw_v = chosen_hist_proc.get(name)
+                    anchor = (
+                        float(raw_v)
+                        if (raw_v is not None and math.isfinite(raw_v))
+                        else medians_by_name[name]
+                    )
+                    spread = 0.10 * (hi - lo)
+                    val = anchor + float(rng.normal(0.0, spread))
+                else:
+                    val = float(rng.uniform(lo, hi))
+                row[name] = float(np.clip(round(val, 2), lo, hi))
+
         samples.append(row)
 
     return samples

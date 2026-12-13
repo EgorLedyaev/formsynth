@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ApiError,
   apiClient,
   clearTokens,
   getStoredAccessToken,
@@ -31,6 +32,8 @@ export function App() {
   const [route, setRoute] = useState<AppRoute>("projects");
   const [projects, setProjects] = useState<ProjectOut[]>([]);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [sessionWarning, setSessionWarning] = useState<string | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() =>
     window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY),
   );
@@ -40,6 +43,8 @@ export function App() {
     clearTokens();
     setUser(null);
     setProjects([]);
+    setProjectsError(null);
+    setSessionWarning(null);
     setJobs([]);
     setRoute("projects");
   }, []);
@@ -64,6 +69,7 @@ export function App() {
 
   const loadProjects = useCallback(async (): Promise<void> => {
     setLoadingProjects(true);
+    setProjectsError(null);
     try {
       const list = await apiClient.listProjects();
       setProjects(list);
@@ -79,10 +85,43 @@ export function App() {
         }
         return firstId;
       });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        setProjectsError(err.detail);
+      } else {
+        setProjectsError("Не удалось загрузить список проектов предприятия.");
+      }
     } finally {
       setLoadingProjects(false);
     }
   }, []);
+
+  const restoreSession = useCallback(async (): Promise<void> => {
+    await refreshHealth();
+    const token = getStoredAccessToken();
+    if (token) {
+      try {
+        const me = await apiClient.getMe();
+        setUser(me);
+        setSessionWarning(null);
+      } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearTokens();
+          setUser(null);
+          setSessionWarning(null);
+        } else {
+          const detail =
+            err instanceof ApiError
+              ? err.detail
+              : "Временная ошибка связи с сервером.";
+          setSessionWarning(
+            `Не удалось проверить сохранённую сессию (${detail}). Токен сохранён — повторите подключение, когда API восстановится.`,
+          );
+        }
+      }
+    }
+    setInitializing(false);
+  }, [refreshHealth]);
 
   useEffect(() => {
     setUnauthorizedHandler(handleLogout);
@@ -92,21 +131,8 @@ export function App() {
   }, [handleLogout]);
 
   useEffect(() => {
-    void (async () => {
-      await refreshHealth();
-      const token = getStoredAccessToken();
-      if (token) {
-        try {
-          const me = await apiClient.getMe();
-          setUser(me);
-        } catch {
-          clearTokens();
-          setUser(null);
-        }
-      }
-      setInitializing(false);
-    })();
-  }, [refreshHealth]);
+    void restoreSession();
+  }, [restoreSession]);
 
   useEffect(() => {
     if (user === null) {
@@ -140,7 +166,10 @@ export function App() {
     return (
       <LoginPage
         health={health}
+        sessionWarning={sessionWarning}
+        onRetrySession={restoreSession}
         onLoginSuccess={(loggedInUser) => {
+          setSessionWarning(null);
           setUser(loggedInUser);
           void refreshHealth();
         }}
@@ -163,11 +192,26 @@ export function App() {
       onRefreshJobs={refreshJobs}
       onLogout={handleLogout}
     >
+      {projectsError !== null && route !== "projects" && (
+        <div className="alert alert-err" role="alert">
+          <span>Ошибка загрузки проектов: {projectsError}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void loadProjects()}
+          >
+            Повторить
+          </button>
+        </div>
+      )}
+
       {route === "projects" && (
         <ProjectsPage
           projects={projects}
           activeProjectId={activeProjectId}
           loading={loadingProjects}
+          projectsError={projectsError}
+          onRetryProjects={loadProjects}
           onSelectProject={handleSelectProject}
           onProjectCreated={handleProjectCreated}
           onJobsUpdated={refreshJobs}

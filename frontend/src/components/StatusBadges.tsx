@@ -14,9 +14,10 @@ export function ComputeBackendBadge({ mode }: { mode: ComputeBackendMode | null 
   const labels: Record<ComputeBackendMode, { text: string; tone: string }> = {
     local_cpu: { text: "local_cpu", tone: "chip-accent" },
     colab_remote: { text: "colab_remote (GPU)", tone: "chip-warn" },
+    colab_api: { text: "colab_api (GPU)", tone: "chip-warn" },
     gpu_worker: { text: "gpu_worker (On-Prem)", tone: "chip-pass" },
   };
-  const cfg = labels[mode];
+  const cfg = labels[mode] ?? { text: String(mode), tone: "" };
   return <span className={`chip chip-mono ${cfg.tone}`}>{cfg.text}</span>;
 }
 
