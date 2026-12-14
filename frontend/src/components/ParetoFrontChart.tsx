@@ -13,6 +13,7 @@ export interface ParetoFrontChartProps {
   primaryUnit?: string | null;
   primaryDirection?: TargetDirection | null;
   highlightedCandidateCode?: string | null;
+  hideTooltip?: boolean;
   onHoverCandidate?: (candidateCode: string | null) => void;
   onSelectCandidate?: (candidateCode: string) => void;
 }
@@ -127,6 +128,20 @@ function formatPropTick(value: number, step: number): string {
   });
 }
 
+function propertyContainsUnit(
+  propertyName: string,
+  unit: string | null | undefined,
+): boolean {
+  if (!unit) {
+    return false;
+  }
+  const cleanUnit = unit.trim().toLowerCase();
+  if (cleanUnit.length === 0) {
+    return false;
+  }
+  return propertyName.toLowerCase().includes(cleanUnit);
+}
+
 function formatNum(value: number | null, digits = 2): string {
   if (value === null || !Number.isFinite(value)) {
     return "—";
@@ -182,6 +197,7 @@ export function ParetoFrontChart({
   primaryUnit = null,
   primaryDirection = null,
   highlightedCandidateCode = null,
+  hideTooltip = false,
   onHoverCandidate,
   onSelectCandidate,
 }: ParetoFrontChartProps) {
@@ -360,9 +376,10 @@ export function ParetoFrontChart({
         }
       : null;
 
-  const yAxisTitle = primaryUnit
-    ? `${effectivePropertyName} (${primaryUnit})`
-    : effectivePropertyName;
+  const yAxisTitle =
+    primaryUnit && !propertyContainsUnit(effectivePropertyName, primaryUnit)
+      ? `${effectivePropertyName} (${primaryUnit})`
+      : effectivePropertyName;
 
   const activePred =
     activeEnriched?.candidate?.predictions[effectivePropertyName] ?? null;
@@ -642,7 +659,8 @@ export function ParetoFrontChart({
                   onHoverCandidate?.(null);
                 }}
                 onClick={() => {
-                  setHoveredKey(ep.key);
+                  setHoveredKey(null);
+                  onHoverCandidate?.(null);
                   onSelectCandidate?.(ep.key);
                 }}
                 onKeyDown={(e) => {
@@ -769,7 +787,7 @@ export function ParetoFrontChart({
         </svg>
 
         {/* Interactive Tooltip */}
-        {activeEnriched !== null && tooltipAnchor !== null && (
+        {!hideTooltip && activeEnriched !== null && tooltipAnchor !== null && (
           <div
             className={`parity-tooltip ${tooltipAnchor.alignRight ? "is-left" : "is-right"} ${
               tooltipAnchor.placeBelow ? "is-below" : "is-above"
@@ -803,21 +821,27 @@ export function ParetoFrontChart({
               {activeEnriched.candidate !== null &&
                 activeEnriched.candidate.savings_rub_per_ton !== null && (
                   <>
-                    <dt>Экономия</dt>
+                    <dt>К базе</dt>
                     <dd
                       className={`mono ${
-                        activeEnriched.candidate.savings_rub_per_ton >= 0
+                        activeEnriched.candidate.savings_rub_per_ton > 0
                           ? "delta-pos"
-                          : "delta-neg"
+                          : activeEnriched.candidate.savings_rub_per_ton < 0
+                            ? "delta-neg"
+                            : "muted"
                       }`}
                       style={{ fontWeight: 600 }}
                     >
-                      {activeEnriched.candidate.savings_rub_per_ton >= 0 ? "−" : "+"}
+                      {activeEnriched.candidate.savings_rub_per_ton > 0
+                        ? "-"
+                        : activeEnriched.candidate.savings_rub_per_ton < 0
+                          ? "+"
+                          : ""}
                       {formatRubPerTon(
                         Math.abs(activeEnriched.candidate.savings_rub_per_ton),
                       )}
                       {activeEnriched.candidate.savings_pct !== null
-                        ? ` (${activeEnriched.candidate.savings_pct >= 0 ? "−" : "+"}${Math.abs(activeEnriched.candidate.savings_pct).toFixed(1)}%)`
+                        ? ` (${activeEnriched.candidate.savings_pct > 0 ? "-" : activeEnriched.candidate.savings_pct < 0 ? "+" : ""}${Math.abs(activeEnriched.candidate.savings_pct).toFixed(1)}%)`
                         : ""}
                     </dd>
                   </>

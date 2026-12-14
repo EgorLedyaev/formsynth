@@ -319,7 +319,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
                       }`}
                       onClick={() => setSelectedBatchId(batch.id)}
                     >
-                      <td className="mono cell-primary">{batch.batch_code}</td>
+                      <td className="mono cell-primary nowrap">{batch.batch_code}</td>
                       <td className="muted mono">{formatDate(batch.experiment_date)}</td>
                       <td
                         className={`num mono ${
@@ -387,10 +387,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
                         </div>
                       </td>
                       <td className="num" onClick={(e) => e.stopPropagation()}>
-                        <div
-                          className="inline-row"
-                          style={{ justifyContent: "flex-end", gap: 4 }}
-                        >
+                        <div className="row-actions">
                           {batch.mass_balance_error && (
                             <button
                               type="button"

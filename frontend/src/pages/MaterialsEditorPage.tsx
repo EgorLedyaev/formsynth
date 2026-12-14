@@ -41,6 +41,20 @@ function parseOptionalNumber(raw: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function propertyContainsUnit(
+  propertyName: string,
+  unit: string | null | undefined,
+): boolean {
+  if (!unit) {
+    return false;
+  }
+  const cleanUnit = unit.trim().toLowerCase();
+  if (cleanUnit.length === 0) {
+    return false;
+  }
+  return propertyName.toLowerCase().includes(cleanUnit);
+}
+
 function formatNum(value: number | null, digits = 2): string {
   if (value === null || !Number.isFinite(value)) {
     return "—";
@@ -730,7 +744,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                               />
                             </td>
                             <td className="num">
-                              <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
+                              <div className="row-actions">
                                 <button
                                   type="button"
                                   className="btn-primary btn-xs"
@@ -769,7 +783,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                             {ing.synonyms.length > 0 ? ing.synonyms.join(", ") : "—"}
                           </td>
                           <td className="num">
-                            <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
+                            <div className="row-actions">
                               <button
                                 type="button"
                                 className="btn-ghost btn-xs"
@@ -1184,7 +1198,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                             </div>
                           </td>
                           <td className="num">
-                            <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
+                            <div className="row-actions">
                               <button
                                 type="button"
                                 className="btn-primary btn-xs"
@@ -1222,14 +1236,16 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                       <tr key={spec.id}>
                         <td>
                           <div className="cell-primary">{spec.property_name}</div>
-                          {spec.unit && <div className="cell-sub">{spec.unit}</div>}
+                          {spec.unit && !propertyContainsUnit(spec.property_name, spec.unit) && (
+                            <div className="cell-sub">{spec.unit}</div>
+                          )}
                         </td>
                         <td className="secondary">
                           {formatTargetDirection(spec.direction)}
                         </td>
                         <td className="num mono">{limitStr}</td>
                         <td className="num">
-                          <div className="inline-row" style={{ justifyContent: "flex-end", gap: 4 }}>
+                          <div className="row-actions">
                             <button
                               type="button"
                               className="btn-ghost btn-xs"

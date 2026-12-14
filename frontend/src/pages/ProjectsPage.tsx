@@ -149,7 +149,7 @@ export function ProjectsPage({
 
   // Load demo templates lazily when opening the drawer
   useEffect(() => {
-    if (!demosOpen || templates.length > 0 || loadingTemplates) {
+    if (!demosOpen || templates.length > 0) {
       return;
     }
     let cancelled = false;
@@ -179,7 +179,7 @@ export function ProjectsPage({
     return () => {
       cancelled = true;
     };
-  }, [demosOpen, templates.length, loadingTemplates]);
+  }, [demosOpen, templates.length]);
 
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -294,37 +294,39 @@ export function ProjectsPage({
           <span className="count-muted">{projects.length}</span>
         </div>
 
-        <div className="inline-row">
-          <input
-            type="search"
-            className="input input-sm"
-            style={{ width: 220 }}
-            placeholder="Поиск по названию или отрасли…"
-            aria-label="Поиск проектов"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-          <button
-            type="button"
-            className="btn-secondary btn-sm"
-            onClick={() => {
-              setDeployError(null);
-              setDemosOpen(true);
-            }}
-          >
-            Эталонные кейсы
-          </button>
-          <button
-            type="button"
-            className="btn-primary btn-sm"
-            onClick={() => {
-              setCreateError(null);
-              setCreateOpen(true);
-            }}
-          >
-            + Новый проект
-          </button>
-        </div>
+        {projects.length > 0 && (
+          <div className="inline-row">
+            <input
+              type="search"
+              className="input input-sm"
+              style={{ width: 260 }}
+              placeholder="Поиск по названию или отрасли…"
+              aria-label="Поиск проектов"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => {
+                setDeployError(null);
+                setDemosOpen(true);
+              }}
+            >
+              Эталонные кейсы
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => {
+                setCreateError(null);
+                setCreateOpen(true);
+              }}
+            >
+              + Новый проект
+            </button>
+          </div>
+        )}
       </div>
 
       {projectsError !== null && (
@@ -626,19 +628,19 @@ export function ProjectsPage({
                 </div>
 
                 <div className="toolbar">
-                  <div className="inline-row">
+                  <div className="inline-row" style={{ flex: "1 1 auto" }}>
                     <input
                       type="search"
                       className="input input-sm"
-                      style={{ width: 220 }}
+                      style={{ flex: "1 1 260px", minWidth: 260, maxWidth: 340 }}
                       placeholder="Фильтр по названию или свойству…"
                       value={demoSearch}
                       onChange={(e) => setDemoSearch(e.target.value)}
                     />
                     <select
                       aria-label="Источник данных"
-                      className="select select-sm"
-                      style={{ width: 170 }}
+                      className="select select-sm select-auto"
+                      style={{ minWidth: 175 }}
                       value={demoProvenance}
                       onChange={(e) =>
                         setDemoProvenance(e.target.value as "all" | DataProvenance)

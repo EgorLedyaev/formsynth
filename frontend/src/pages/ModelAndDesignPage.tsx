@@ -67,6 +67,46 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function propertyContainsUnit(
+  propertyName: string,
+  unit: string | null | undefined,
+): boolean {
+  if (!unit) {
+    return false;
+  }
+  const cleanUnit = unit.trim().toLowerCase();
+  if (cleanUnit.length === 0) {
+    return false;
+  }
+  return propertyName.toLowerCase().includes(cleanUnit);
+}
+
+function cleanWarningItem(raw: string): string {
+  let text = raw.trim();
+  const hasBoundaryWord = /границ/i.test(text);
+  text = text.replace(
+    /\s*\(BORDERLINE\)/gi,
+    hasBoundaryWord ? "" : " (на границе области)",
+  );
+  text = text.replace(/\bBORDERLINE\b/gi, "на границе области");
+  const hasOutOfDomainWord = /вне\s+области/i.test(text);
+  text = text.replace(
+    /\s*\(OOD_HIGH_RISK\)/gi,
+    hasOutOfDomainWord ? "" : " (вне области OOD)",
+  );
+  text = text.replace(/\bOOD_HIGH_RISK\b/gi, "вне области OOD");
+  text = text.replace(/\s*\(IN_DOMAIN\)/gi, "");
+  text = text.replace(/\s+/g, " ").replace(/[.·;\s]+$/g, "").trim();
+  return text;
+}
+
+function formatWarningsBanner(warnings: readonly string[]): string {
+  return warnings
+    .map(cleanWarningItem)
+    .filter((item) => item.length > 0)
+    .join(" · ");
+}
+
 function overallCompliance(
   compliance: Record<string, GoalComplianceStatus>,
 ): GoalComplianceStatus {
@@ -696,8 +736,8 @@ export function ModelAndDesignPage({
             {retroDetail.metrics.length > 1 && (
               <select
                 aria-label="Показатель проверки"
-                className="select select-sm"
-                style={{ width: 170 }}
+                className="select select-sm select-auto"
+                style={{ minWidth: 185, maxWidth: 320 }}
                 value={activeRetroMetric.property_name}
                 onChange={(e) => setSelectedRetroProp(e.target.value)}
               >
@@ -776,8 +816,8 @@ export function ModelAndDesignPage({
           )}
           <select
             aria-label="Схема проверки модели"
-            className="select select-sm"
-            style={{ width: 148 }}
+            className="select select-sm select-auto"
+            style={{ minWidth: 185 }}
             value={splitMode}
             disabled={runningRetro}
             onChange={(e) => setSplitMode(e.target.value as SplitMode)}
@@ -805,8 +845,8 @@ export function ModelAndDesignPage({
               {retroRuns.length > 1 && (
                 <select
                   aria-label="История проверок"
-                  className="select select-sm"
-                  style={{ width: 170 }}
+                  className="select select-sm select-auto"
+                  style={{ minWidth: 175 }}
                   value={retroDetail.id}
                   onChange={(e) => void loadRetroDetail(e.target.value)}
                 >
@@ -877,7 +917,7 @@ export function ModelAndDesignPage({
                           onMouseEnter={() => setHighlightedRetroRow(pt.row_index)}
                           onMouseLeave={() => setHighlightedRetroRow(null)}
                         >
-                          <td className="mono cell-primary">{pt.batch_code}</td>
+                          <td className="mono cell-primary nowrap">{pt.batch_code}</td>
                           <td className="num mono">{formatNum(pt.y_true, 2)}</td>
                           <td className="num mono">{formatNum(pt.y_hat, 2)}</td>
                           <td className="num mono delta-neg">
@@ -907,8 +947,8 @@ export function ModelAndDesignPage({
           {optRuns.length > 1 && optDetail && (
             <select
               aria-label="Итерация подбора"
-              className="select select-sm"
-              style={{ width: 138 }}
+              className="select select-sm select-auto"
+              style={{ minWidth: 145 }}
               value={optDetail.id}
               onChange={(e) => {
                 setInspectedCode(null);
@@ -925,8 +965,8 @@ export function ModelAndDesignPage({
 
           <select
             aria-label="Базовая рецептура"
-            className="select select-sm"
-            style={{ width: 170 }}
+            className="select select-sm select-auto"
+            style={{ minWidth: 185, maxWidth: 280 }}
             value={baselineBatchId}
             disabled={runningOpt}
             onChange={(e) => setBaselineBatchId(e.target.value)}
@@ -943,8 +983,8 @@ export function ModelAndDesignPage({
           {targets.length > 0 && (
             <select
               aria-label="Ключевое свойство для Парето"
-              className="select select-sm"
-              style={{ width: 185 }}
+              className="select select-sm select-auto"
+              style={{ minWidth: 220, maxWidth: 360 }}
               value={primaryProp}
               disabled={runningOpt}
               onChange={(e) => setPrimaryProp(e.target.value)}
@@ -959,8 +999,8 @@ export function ModelAndDesignPage({
 
           <select
             aria-label="Количество кандидатов"
-            className="select select-sm mono"
-            style={{ width: 120 }}
+            className="select select-sm select-auto"
+            style={{ minWidth: 145 }}
             value={nCandidates}
             disabled={runningOpt}
             onChange={(e) => setNCandidates(Number(e.target.value))}
@@ -1004,7 +1044,7 @@ export function ModelAndDesignPage({
         <>
           {optDetail.warnings.length > 0 && (
             <div className="banner banner-warn">
-              <span>{optDetail.warnings.join(" · ")}</span>
+              <span>{formatWarningsBanner(optDetail.warnings)}</span>
             </div>
           )}
 
@@ -1019,6 +1059,7 @@ export function ModelAndDesignPage({
                   primaryUnit={primarySpec?.unit ?? null}
                   primaryDirection={primarySpec?.direction ?? null}
                   highlightedCandidateCode={inspectedCode ?? hoveredCandidateCode}
+                  hideTooltip={inspectedCandidate !== null}
                   onHoverCandidate={setHoveredCandidateCode}
                   onSelectCandidate={(code) => setInspectedCode(code)}
                 />
@@ -1042,7 +1083,7 @@ export function ModelAndDesignPage({
                       <th>Код</th>
                       <th>ГОСТ/ТУ</th>
                       <th className="num">Себестоимость</th>
-                      <th className="num">Экономия</th>
+                      <th className="num">К базе</th>
                       <th>OOD</th>
                     </tr>
                   </thead>
@@ -1054,6 +1095,18 @@ export function ModelAndDesignPage({
                         hoveredCandidateCode === cand.candidate_code;
                       const savings = cand.savings_rub_per_ton;
                       const savingsPct = cand.savings_pct;
+                      const costDiffSign =
+                        savings !== null && savings > 0
+                          ? "-"
+                          : savings !== null && savings < 0
+                            ? "+"
+                            : "";
+                      const pctDiffSign =
+                        savingsPct !== null && savingsPct > 0
+                          ? "-"
+                          : savingsPct !== null && savingsPct < 0
+                            ? "+"
+                            : "";
                       return (
                         <tr
                           key={cand.id}
@@ -1063,8 +1116,8 @@ export function ModelAndDesignPage({
                           onClick={() => setInspectedCode(cand.candidate_code)}
                         >
                           <td className="num mono muted">{cand.rank}</td>
-                          <td>
-                            <div className="mono cell-primary">
+                          <td className="nowrap">
+                            <div className="mono cell-primary nowrap">
                               {cand.candidate_code}
                             </div>
                             {cand.feedback_batch_id && (
@@ -1078,7 +1131,7 @@ export function ModelAndDesignPage({
                             {formatRub(cand.cost_per_ton_rub)}
                           </td>
                           <td
-                            className={`num mono ${
+                            className={`num mono nowrap ${
                               savings !== null && savings > 0
                                 ? "delta-pos"
                                 : savings !== null && savings < 0
@@ -1087,13 +1140,13 @@ export function ModelAndDesignPage({
                             }`}
                           >
                             {savings !== null
-                              ? `${savings >= 0 ? "−" : "+"}${Math.round(
+                              ? `${costDiffSign}${Math.round(
                                   Math.abs(savings),
                                 ).toLocaleString("ru-RU")} ₽`
                               : "—"}
                             {savingsPct !== null && (
-                              <span className="muted" style={{ marginLeft: 4 }}>
-                                ({savingsPct >= 0 ? "−" : "+"}
+                              <span style={{ marginLeft: 4 }}>
+                                ({pctDiffSign}
                                 {Math.abs(savingsPct).toFixed(1)}%)
                               </span>
                             )}
@@ -1287,7 +1340,7 @@ export function ModelAndDesignPage({
                             <tr key={propName}>
                               <td>
                                 <div className="cell-primary">{propName}</div>
-                                {spec?.unit && (
+                                {spec?.unit && !propertyContainsUnit(propName, spec.unit) && (
                                   <div className="cell-sub">{spec.unit}</div>
                                 )}
                               </td>

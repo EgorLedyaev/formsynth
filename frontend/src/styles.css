@@ -100,6 +100,19 @@ a:hover {
   white-space: nowrap;
 }
 
+.nowrap {
+  white-space: nowrap;
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
 .muted {
   color: var(--ink-muted);
 }
@@ -271,6 +284,12 @@ textarea:focus-visible {
   height: 28px;
   padding: 0 8px;
   font-size: 12.5px;
+}
+
+.select-auto {
+  width: auto;
+  max-width: 100%;
+  padding-right: 26px;
 }
 
 .textarea {
@@ -1119,7 +1138,7 @@ textarea:focus-visible {
 .overlay-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 100;
   background: rgba(15, 23, 42, 0.28);
   display: flex;
   justify-content: flex-end;
@@ -1335,10 +1354,10 @@ textarea:focus-visible {
 
 .parity-tooltip {
   position: absolute;
-  z-index: 15;
+  z-index: 10;
   pointer-events: none;
-  min-width: 210px;
-  max-width: 260px;
+  min-width: 224px;
+  max-width: 310px;
   padding: 10px 12px;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
@@ -1394,12 +1413,14 @@ textarea:focus-visible {
   margin: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .parity-tooltip-interval {
   display: block;
   font-size: 11px;
   color: var(--ink-muted);
+  white-space: nowrap;
 }
 
 .parity-legend {
