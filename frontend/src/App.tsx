@@ -20,33 +20,124 @@ import { MaterialsEditorPage } from "./pages/MaterialsEditorPage";
 import { ModelAndDesignPage } from "./pages/ModelAndDesignPage";
 import { MolecularDesignPage } from "./pages/MolecularDesignPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
+import { ProjectCacheProvider, useProjectCache } from "./state/projectCache";
 
 const ACTIVE_PROJECT_STORAGE_KEY = "formsynth_active_project_id";
 
-export function App() {
+const WORKSPACE_ROUTE_SET = new Set<Exclude<AppRoute, "projects">>([
+  "batches",
+  "materials",
+  "model",
+  "molecules",
+]);
+
+interface ParsedHashLocation {
+  route: AppRoute;
+  projectId: string | null;
+}
+
+function parseHashLocation(hash: string): ParsedHashLocation {
+  const cleaned = hash.replace(/^#\/?/, "").trim();
+  if (!cleaned || cleaned === "projects") {
+    return { route: "projects", projectId: null };
+  }
+  const parts = cleaned.split("/").filter((seg) => seg.length > 0);
+  if (parts[0] === "projects" && parts.length >= 2) {
+    const projectId = decodeURIComponent(parts[1]);
+    const tabCandidate = (parts[2] ?? "batches") as Exclude<AppRoute, "projects">;
+    const route: AppRoute = WORKSPACE_ROUTE_SET.has(tabCandidate)
+      ? tabCandidate
+      : "batches";
+    return { route, projectId };
+  }
+  return { route: "projects", projectId: null };
+}
+
+function buildHashLocation(route: AppRoute, projectId: string | null): string {
+  if (route === "projects" || !projectId) {
+    return "#/projects";
+  }
+  return `#/projects/${encodeURIComponent(projectId)}/${route}`;
+}
+
+function AppContent() {
+  const cache = useProjectCache();
+
   const [initializing, setInitializing] = useState<boolean>(true);
   const [user, setUser] = useState<UserOut | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
 
-  const [route, setRoute] = useState<AppRoute>("projects");
+  const [route, setRoute] = useState<AppRoute>(() => {
+    return parseHashLocation(window.location.hash).route;
+  });
   const [projects, setProjects] = useState<ProjectOut[]>([]);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [sessionWarning, setSessionWarning] = useState<string | null>(null);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(() =>
-    window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY),
-  );
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    const fromHash = parseHashLocation(window.location.hash).projectId;
+    return fromHash ?? window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
+  });
   const [jobs, setJobs] = useState<BackgroundJobOut[]>([]);
+
+  const syncHash = useCallback((nextRoute: AppRoute, projectId: string | null): void => {
+    const targetHash = buildHashLocation(nextRoute, projectId);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  }, []);
+
+  const handleNavigate = useCallback(
+    (nextRoute: AppRoute, explicitProjectId?: string): void => {
+      const targetProjectId = explicitProjectId ?? activeProjectId;
+      if (explicitProjectId !== undefined) {
+        setActiveProjectId(explicitProjectId);
+        window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, explicitProjectId);
+      }
+      setRoute(nextRoute);
+      syncHash(nextRoute, targetProjectId);
+    },
+    [activeProjectId, syncHash],
+  );
+
+  const handleSelectProject = useCallback(
+    (projectId: string): void => {
+      setActiveProjectId(projectId);
+      window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, projectId);
+      if (route !== "projects") {
+        syncHash(route, projectId);
+      }
+    },
+    [route, syncHash],
+  );
+
+  // Synchronize browser Back/Forward and manually edited URL hashes
+  useEffect(() => {
+    function handleHashChange(): void {
+      const parsed = parseHashLocation(window.location.hash);
+      setRoute(parsed.route);
+      if (parsed.projectId !== null) {
+        setActiveProjectId(parsed.projectId);
+        window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, parsed.projectId);
+      }
+    }
+    window.addEventListener("hashchange", handleHashChange);
+    return () => {
+      window.removeEventListener("hashchange", handleHashChange);
+    };
+  }, []);
 
   const handleLogout = useCallback((): void => {
     clearTokens();
+    cache.clearAll();
     setUser(null);
     setProjects([]);
     setProjectsError(null);
     setSessionWarning(null);
     setJobs([]);
     setRoute("projects");
-  }, []);
+    syncHash("projects", null);
+  }, [cache, syncHash]);
 
   const refreshHealth = useCallback(async (): Promise<void> => {
     try {
@@ -133,18 +224,17 @@ export function App() {
     if (user === null) {
       return;
     }
+    if (!window.location.hash) {
+      syncHash(route, activeProjectId);
+    }
     void loadProjects();
     void refreshJobs();
   }, [user, loadProjects, refreshJobs]);
 
-  function handleSelectProject(projectId: string): void {
-    setActiveProjectId(projectId);
-    window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, projectId);
-  }
-
   function handleProjectCreated(created: ProjectOut): void {
     setProjects((prev) => [created, ...prev]);
-    handleSelectProject(created.id);
+    setActiveProjectId(created.id);
+    window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, created.id);
   }
 
   if (initializing) {
@@ -176,7 +266,7 @@ export function App() {
     <AppShell
       user={user}
       route={route}
-      onNavigate={setRoute}
+      onNavigate={handleNavigate}
       projects={projects}
       activeProjectId={activeProjectId}
       onSelectProject={handleSelectProject}
@@ -199,94 +289,116 @@ export function App() {
       )}
 
       {route === "projects" && (
-        <ProjectsPage
-          projects={projects}
-          activeProjectId={activeProjectId}
-          loading={loadingProjects}
-          projectsError={projectsError}
-          onRetryProjects={loadProjects}
-          onSelectProject={handleSelectProject}
-          onProjectCreated={handleProjectCreated}
-          onJobsUpdated={refreshJobs}
-          onNavigate={setRoute}
-        />
+        <div className="workspace-view" key="view-projects">
+          <ProjectsPage
+            projects={projects}
+            activeProjectId={activeProjectId}
+            loading={loadingProjects}
+            projectsError={projectsError}
+            onRetryProjects={loadProjects}
+            onSelectProject={handleSelectProject}
+            onProjectCreated={handleProjectCreated}
+            onJobsUpdated={refreshJobs}
+            onNavigate={handleNavigate}
+          />
+        </div>
       )}
 
-      {route === "batches" &&
-        (activeProject !== null ? (
-          <BatchLogPage project={activeProject} onJobsUpdated={refreshJobs} />
-        ) : (
-          <div className="surface">
-            <div className="empty-block">
-              <p>Выберите проект, чтобы открыть журнал замесов.</p>
-              <button
-                type="button"
-                className="btn-primary btn-sm"
-                onClick={() => setRoute("projects")}
-              >
-                К списку проектов
-              </button>
+      {route === "batches" && (
+        <div className="workspace-view" key={`view-batches-${activeProjectId ?? "none"}`}>
+          {activeProject !== null ? (
+            <BatchLogPage project={activeProject} onJobsUpdated={refreshJobs} />
+          ) : (
+            <div className="surface">
+              <div className="empty-block">
+                <p>Выберите проект, чтобы открыть журнал замесов.</p>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => handleNavigate("projects")}
+                >
+                  К списку проектов
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          )}
+        </div>
+      )}
 
-      {route === "materials" &&
-        (activeProject !== null ? (
-          <MaterialsEditorPage project={activeProject} />
-        ) : (
-          <div className="surface">
-            <div className="empty-block">
-              <p>Выберите проект, чтобы настроить сырьё и допуски ГОСТ/ТУ.</p>
-              <button
-                type="button"
-                className="btn-primary btn-sm"
-                onClick={() => setRoute("projects")}
-              >
-                К списку проектов
-              </button>
+      {route === "materials" && (
+        <div className="workspace-view" key={`view-materials-${activeProjectId ?? "none"}`}>
+          {activeProject !== null ? (
+            <MaterialsEditorPage project={activeProject} />
+          ) : (
+            <div className="surface">
+              <div className="empty-block">
+                <p>Выберите проект, чтобы настроить сырьё и допуски ГОСТ/ТУ.</p>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => handleNavigate("projects")}
+                >
+                  К списку проектов
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          )}
+        </div>
+      )}
 
-      {route === "model" &&
-        (activeProject !== null ? (
-          <ModelAndDesignPage
-            project={activeProject}
-            onJobsUpdated={refreshJobs}
-            onNavigate={setRoute}
-          />
-        ) : (
-          <div className="surface">
-            <div className="empty-block">
-              <p>Выберите проект, чтобы проверить модель и подобрать рецептуры.</p>
-              <button
-                type="button"
-                className="btn-primary btn-sm"
-                onClick={() => setRoute("projects")}
-              >
-                К списку проектов
-              </button>
+      {route === "model" && (
+        <div className="workspace-view" key={`view-model-${activeProjectId ?? "none"}`}>
+          {activeProject !== null ? (
+            <ModelAndDesignPage
+              project={activeProject}
+              onJobsUpdated={refreshJobs}
+              onNavigate={handleNavigate}
+            />
+          ) : (
+            <div className="surface">
+              <div className="empty-block">
+                <p>Выберите проект, чтобы проверить модель и подобрать рецептуры.</p>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => handleNavigate("projects")}
+                >
+                  К списку проектов
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          )}
+        </div>
+      )}
 
-      {route === "molecules" &&
-        (activeProject !== null ? (
-          <MolecularDesignPage project={activeProject} onJobsUpdated={refreshJobs} />
-        ) : (
-          <div className="surface">
-            <div className="empty-block">
-              <p>Выберите проект, чтобы перейти к подбору молекулярных аналогов.</p>
-              <button
-                type="button"
-                className="btn-primary btn-sm"
-                onClick={() => setRoute("projects")}
-              >
-                К списку проектов
-              </button>
+      {route === "molecules" && (
+        <div className="workspace-view" key={`view-molecules-${activeProjectId ?? "none"}`}>
+          {activeProject !== null ? (
+            <MolecularDesignPage project={activeProject} onJobsUpdated={refreshJobs} />
+          ) : (
+            <div className="surface">
+              <div className="empty-block">
+                <p>Выберите проект, чтобы перейти к подбору молекулярных аналогов.</p>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => handleNavigate("projects")}
+                >
+                  К списку проектов
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          )}
+        </div>
+      )}
     </AppShell>
+  );
+}
+
+export function App() {
+  return (
+    <ProjectCacheProvider>
+      <AppContent />
+    </ProjectCacheProvider>
   );
 }

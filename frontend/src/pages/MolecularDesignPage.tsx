@@ -4,7 +4,6 @@ import { ApiError, apiClient } from "../api/client";
 import type {
   MolecularCandidateOut,
   MolecularDesignRunDetailOut,
-  MolecularDesignRunSummaryOut,
   MoleculeValidateResponse,
   ProjectOut,
 } from "../api/types";
@@ -13,8 +12,10 @@ import { SafeSvgImage } from "../components/SafeSvgImage";
 import { formatActualEngine } from "../components/StatusBadges";
 import {
   useArrowListNavigation,
+  useBodyScrollLock,
   useEscapeKey,
 } from "../components/useEscapeKey";
+import { useProjectCache } from "../state/projectCache";
 
 interface MolecularDesignPageProps {
   project: ProjectOut;
@@ -26,6 +27,20 @@ const PRESETS: readonly { label: string; smiles: string }[] = [
   { label: "Присадка (ионол BHT)", smiles: "Cc1cc(C(C)(C)C)c(O)c(C(C)(C)C)c1" },
   { label: "Эксципиент / АФС (ибупрофен)", smiles: "CC(C)Cc1ccc(C(C)C(=O)O)cc1" },
 ];
+
+function getDefaultPresetForProject(project: ProjectOut): string {
+  if (project.vertical === "pharma_biotech") {
+    return PRESETS[2].smiles;
+  }
+  const titleLower = `${project.name} ${project.description ?? ""}`.toLowerCase();
+  if (
+    project.vertical === "coatings_construction" ||
+    /полимер|компаунд|пп-|пэ-|смол|лкм|краск|клей|адгезив/.test(titleLower)
+  ) {
+    return PRESETS[1].smiles;
+  }
+  return PRESETS[0].smiles;
+}
 
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -58,7 +73,13 @@ export function MolecularDesignPage({
   project,
   onJobsUpdated,
 }: MolecularDesignPageProps) {
-  const [seedSmiles, setSeedSmiles] = useState<string>(PRESETS[2].smiles);
+  const cache = useProjectCache();
+  const entry = cache.getEntry(project.id);
+  const runs = entry.molRuns ?? [];
+
+  const [seedSmiles, setSeedSmiles] = useState<string>(() =>
+    getDefaultPresetForProject(project),
+  );
   const [validation, setValidation] = useState<MoleculeValidateResponse | null>(null);
   const [validating, setValidating] = useState<boolean>(false);
 
@@ -70,9 +91,19 @@ export function MolecularDesignPage({
   const [applyBrenk, setApplyBrenk] = useState<boolean>(false);
   const [excludedRaw, setExcludedRaw] = useState<string>("");
 
-  const [runs, setRuns] = useState<MolecularDesignRunSummaryOut[]>([]);
-  const [activeRun, setActiveRun] = useState<MolecularDesignRunDetailOut | null>(null);
-  const [loadingRuns, setLoadingRuns] = useState<boolean>(true);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const effectiveRunId = useMemo(() => {
+    if (selectedRunId && runs.some((r) => r.id === selectedRunId)) {
+      return selectedRunId;
+    }
+    return runs.find((r) => r.status === "SUCCEEDED")?.id ?? runs[0]?.id ?? null;
+  }, [selectedRunId, runs]);
+
+  const activeRun: MolecularDesignRunDetailOut | null =
+    effectiveRunId !== null ? (entry.molDetails[effectiveRunId] ?? null) : null;
+
+  const isInitialCached = cache.hasScopes(project.id, ["molecules"]);
+  const [loadingRuns, setLoadingRuns] = useState<boolean>(!isInitialCached);
   const [generating, setGenerating] = useState<boolean>(false);
   const [downloadingFormat, setDownloadingFormat] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -102,40 +133,46 @@ export function MolecularDesignPage({
   }, []);
 
   const loadRunDetail = useCallback(
-    async (runId: string): Promise<void> => {
-      const detail = await apiClient.getMolecularDesignRun(project.id, runId);
-      setActiveRun(detail);
+    async (runId: string, force = false): Promise<void> => {
+      setSelectedRunId(runId);
+      await cache.loadMolDetail(project.id, runId, force);
     },
-    [project.id],
+    [cache, project.id],
   );
 
-  const loadRuns = useCallback(async (): Promise<void> => {
-    setLoadingRuns(true);
-    setErrorMessage(null);
-    try {
-      const list = await apiClient.listMolecularDesignRuns(project.id);
-      setRuns(list);
-      const latest = list.find((r) => r.status === "SUCCEEDED") ?? list[0] ?? null;
-      if (latest) {
-        await loadRunDetail(latest.id);
-      } else {
-        setActiveRun(null);
+  const loadRuns = useCallback(
+    async (force = false): Promise<void> => {
+      if (force || !cache.hasScopes(project.id, ["molecules"])) {
+        setLoadingRuns(true);
       }
-    } catch (err: unknown) {
-      setErrorMessage(
-        err instanceof ApiError
-          ? err.detail
-          : "Не удалось загрузить историю молекулярного подбора.",
-      );
-    } finally {
-      setLoadingRuns(false);
-    }
-  }, [project.id, loadRunDetail]);
+      setErrorMessage(null);
+      try {
+        await cache.ensureScopes(project.id, ["molecules"], force);
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof ApiError
+            ? err.detail
+            : "Не удалось загрузить историю молекулярного подбора.",
+        );
+      } finally {
+        setLoadingRuns(false);
+      }
+    },
+    [cache, project.id],
+  );
 
   useEffect(() => {
     setInspectedCode(null);
-    void loadRuns();
-  }, [loadRuns]);
+    setSelectedRunId(null);
+    setSeedSmiles(getDefaultPresetForProject(project));
+    void loadRuns(false);
+  }, [project.id, project.vertical, project.name, project.description, loadRuns]);
+
+  useEffect(() => {
+    if (effectiveRunId && !entry.molDetails[effectiveRunId]) {
+      void cache.loadMolDetail(project.id, effectiveRunId, false);
+    }
+  }, [cache, project.id, effectiveRunId, entry.molDetails]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -158,6 +195,7 @@ export function MolecularDesignPage({
   }, []);
 
   useEscapeKey(inspectedCandidate !== null, closeInspector);
+  useBodyScrollLock(inspectedCandidate !== null);
 
   const getCandKey = useCallback(
     (c: MolecularCandidateOut): string => c.candidate_code,
@@ -216,9 +254,13 @@ export function MolecularDesignPage({
           started.run.id,
         );
         if (detail.status === "SUCCEEDED") {
-          setActiveRun(detail);
           const list = await apiClient.listMolecularDesignRuns(project.id);
-          setRuns(list);
+          cache.updateEntry(project.id, (prev) => ({
+            ...prev,
+            molRuns: list,
+            molDetails: { ...prev.molDetails, [detail.id]: detail },
+          }));
+          setSelectedRunId(detail.id);
           await onJobsUpdated();
           return;
         }
@@ -531,8 +573,8 @@ export function MolecularDesignPage({
               {runs.length > 1 && activeRun && (
                 <select
                   aria-label="История запусков"
-                  className="select select-sm"
-                  style={{ width: 150 }}
+                  className="select select-sm select-auto"
+                  style={{ minWidth: 165 }}
                   value={activeRun.id}
                   onChange={(e) => {
                     setInspectedCode(null);
@@ -605,8 +647,8 @@ export function MolecularDesignPage({
                             className="mol-thumb-svg"
                           />
                         </td>
-                        <td>
-                          <div className="mono cell-primary">{cand.candidate_code}</div>
+                        <td className="nowrap">
+                          <div className="mono cell-primary nowrap">{cand.candidate_code}</div>
                           <div
                             className="cell-sub mono"
                             style={{

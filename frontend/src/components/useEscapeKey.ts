@@ -1,5 +1,29 @@
 import { useEffect } from "react";
 
+let activeScrollLockCount = 0;
+let savedBodyOverflow: string | null = null;
+
+export function useBodyScrollLock(locked: boolean): void {
+  useEffect(() => {
+    if (!locked) {
+      return;
+    }
+    if (activeScrollLockCount === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    activeScrollLockCount += 1;
+
+    return () => {
+      activeScrollLockCount = Math.max(0, activeScrollLockCount - 1);
+      if (activeScrollLockCount === 0) {
+        document.body.style.overflow = savedBodyOverflow ?? "";
+        savedBodyOverflow = null;
+      }
+    };
+  }, [locked]);
+}
+
 export function useEscapeKey(active: boolean, onEscape: () => void): void {
   useEffect(() => {
     if (!active) {

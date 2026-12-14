@@ -24,6 +24,7 @@ from ml_core.formulation.constraints import (
 )
 from ml_core.formulation.ensemble import build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
+from ml_core.formulation.physics import is_non_negative_physical_property
 from ml_core.schemas.common import GoalComplianceStatus, OODStatus, OptimizationDirection
 from ml_core.schemas.formulation import (
     CandidateFormulation,
@@ -580,11 +581,21 @@ def run_multi_objective_optimization(
             random_state=request.random_seed + target_idx,
             allow_cpu_fallback=allow_cpu_fallback,
         )
+        lower_bound = (
+            0.0
+            if is_non_negative_physical_property(
+                spec.property_name,
+                y_train=y_valid,
+                min_limit=spec.min_limit,
+            )
+            else None
+        )
         conformal = MapieConformalPredictor(
             pipe,
             alpha=request.alpha,
             cv=inner_cv,
             random_state=request.random_seed + target_idx,
+            lower_bound=lower_bound,
         )
         conformal.fit(x_valid, y_valid)
         predictors[spec.property_name] = conformal

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import type {
   BackgroundJobOut,
@@ -10,7 +10,7 @@ import {
   formatComputeBackend,
   JobStatusBadge,
 } from "./StatusBadges";
-import { useEscapeKey } from "./useEscapeKey";
+import { useBodyScrollLock, useEscapeKey } from "./useEscapeKey";
 
 export type AppRoute =
   | "projects"
@@ -51,10 +51,21 @@ const WORKSPACE_TABS: readonly {
 
 const JOB_TYPE_LABELS: Record<string, string> = {
   etl_commit: "Импорт журнала",
-  retrotest: "Проверка модели",
+  etl_import: "Импорт журнала",
+  formulation_retrotest: "Ретро-тест модели",
+  retrotest: "Ретро-тест модели",
+  formulation_optimize: "Подбор рецептур",
   optimization: "Подбор рецептур",
   molecular_design: "Подбор молекул",
 };
+
+function formatJobType(jobType: string): string {
+  const mapped = JOB_TYPE_LABELS[jobType];
+  if (mapped) {
+    return mapped;
+  }
+  return "Фоновый расчёт";
+}
 
 function formatShortTime(iso: string): string {
   const date = new Date(iso);
@@ -130,6 +141,15 @@ export function AppShell({
   }, []);
 
   useEscapeKey(jobsOpen, closeJobs);
+  useBodyScrollLock(jobsOpen);
+
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      map.set(p.id, p.name);
+    }
+    return map;
+  }, [projects]);
 
   useEffect(() => {
     if (!jobsOpen && activeJobsCount === 0) {
@@ -395,24 +415,33 @@ export function AppShell({
                     </tr>
                   </thead>
                   <tbody>
-                    {jobs.slice(0, 30).map((job) => (
-                      <tr key={job.id}>
-                        <td>
-                          <div className="cell-primary">
-                            {JOB_TYPE_LABELS[job.job_type] ?? job.job_type}
-                          </div>
-                          {job.error_message && (
-                            <div className="cell-err">{job.error_message}</div>
-                          )}
-                        </td>
-                        <td>
-                          <JobStatusBadge status={job.status} />
-                        </td>
-                        <td className="num muted">
-                          {formatShortTime(job.created_at)}
-                        </td>
-                      </tr>
-                    ))}
+                    {jobs.slice(0, 30).map((job) => {
+                      const projectName =
+                        job.project_id !== null
+                          ? (projectNameById.get(job.project_id) ?? null)
+                          : null;
+                      return (
+                        <tr key={job.id}>
+                          <td>
+                            <div className="cell-primary">
+                              {formatJobType(job.job_type)}
+                            </div>
+                            {projectName !== null && (
+                              <div className="cell-sub">{projectName}</div>
+                            )}
+                            {job.error_message && (
+                              <div className="cell-err">{job.error_message}</div>
+                            )}
+                          </td>
+                          <td>
+                            <JobStatusBadge status={job.status} />
+                          </td>
+                          <td className="num muted">
+                            {formatShortTime(job.created_at)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}

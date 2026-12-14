@@ -4,13 +4,10 @@ import { ApiError, apiClient } from "../api/client";
 import type {
   BatchOut,
   GoalComplianceStatus,
-  IngredientOut,
   OptimizationCandidateOut,
   OptimizationRunDetailOut,
-  OptimizationRunSummaryOut,
   ProjectOut,
   RetrotestRunDetailOut,
-  RetrotestRunSummaryOut,
   SplitMode,
   TargetSpecOut,
 } from "../api/types";
@@ -24,13 +21,15 @@ import {
 } from "../components/StatusBadges";
 import {
   useArrowListNavigation,
+  useBodyScrollLock,
   useEscapeKey,
 } from "../components/useEscapeKey";
+import { useProjectCache } from "../state/projectCache";
 
 interface ModelAndDesignPageProps {
   project: ProjectOut;
   onJobsUpdated: () => Promise<void>;
-  onNavigate: (route: AppRoute) => void;
+  onNavigate: (route: AppRoute, projectId?: string) => void;
 }
 
 function waitMs(ms: number): Promise<void> {
@@ -123,16 +122,57 @@ export function ModelAndDesignPage({
   onNavigate,
 }: ModelAndDesignPageProps) {
   const feedbackFileRef = useRef<HTMLInputElement | null>(null);
+  const cache = useProjectCache();
+  const entry = cache.getEntry(project.id);
 
-  const [batches, setBatches] = useState<BatchOut[]>([]);
-  const [ingredients, setIngredients] = useState<IngredientOut[]>([]);
-  const [targets, setTargets] = useState<TargetSpecOut[]>([]);
-  const [retroRuns, setRetroRuns] = useState<RetrotestRunSummaryOut[]>([]);
-  const [retroDetail, setRetroDetail] = useState<RetrotestRunDetailOut | null>(null);
-  const [optRuns, setOptRuns] = useState<OptimizationRunSummaryOut[]>([]);
-  const [optDetail, setOptDetail] = useState<OptimizationRunDetailOut | null>(null);
+  const batches = entry.batches ?? [];
+  const ingredients = entry.ingredients ?? [];
+  const targets = entry.targets ?? [];
+  const retroRuns = entry.retroRuns ?? [];
+  const optRuns = entry.optRuns ?? [];
 
-  const [loading, setLoading] = useState<boolean>(true);
+  const [selectedRetroRunId, setSelectedRetroRunId] = useState<string | null>(null);
+  const [selectedOptRunId, setSelectedOptRunId] = useState<string | null>(null);
+
+  const effectiveRetroRunId = useMemo(() => {
+    if (selectedRetroRunId && retroRuns.some((r) => r.id === selectedRetroRunId)) {
+      return selectedRetroRunId;
+    }
+    return (
+      retroRuns.find((r) => r.status === "SUCCEEDED")?.id ??
+      retroRuns[0]?.id ??
+      null
+    );
+  }, [selectedRetroRunId, retroRuns]);
+
+  const effectiveOptRunId = useMemo(() => {
+    if (selectedOptRunId && optRuns.some((r) => r.id === selectedOptRunId)) {
+      return selectedOptRunId;
+    }
+    return (
+      optRuns.find((r) => r.status === "SUCCEEDED")?.id ??
+      optRuns[0]?.id ??
+      null
+    );
+  }, [selectedOptRunId, optRuns]);
+
+  const retroDetail: RetrotestRunDetailOut | null =
+    effectiveRetroRunId !== null
+      ? (entry.retroDetails[effectiveRetroRunId] ?? null)
+      : null;
+
+  const optDetail: OptimizationRunDetailOut | null =
+    effectiveOptRunId !== null
+      ? (entry.optDetails[effectiveOptRunId] ?? null)
+      : null;
+
+  const isInitialCached = cache.hasScopes(project.id, [
+    "batches",
+    "materials",
+    "retrotest",
+    "optimization",
+  ]);
+  const [loading, setLoading] = useState<boolean>(!isInitialCached);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -154,6 +194,9 @@ export function ModelAndDesignPage({
   const [hoveredCandidateCode, setHoveredCandidateCode] = useState<string | null>(null);
   const [inspectedCode, setInspectedCode] = useState<string | null>(null);
 
+  // Lab weigh-out calculator inside Candidate Inspector (grams)
+  const [weighGramsStr, setWeighGramsStr] = useState<string>("1000");
+
   // Active Learning inside Candidate Inspector
   const [measuredValues, setMeasuredValues] = useState<Record<string, string>>({});
   const [feedbackNote, setFeedbackNote] = useState<string>("");
@@ -162,90 +205,127 @@ export function ModelAndDesignPage({
   const [uploadingFeedbackXlsx, setUploadingFeedbackXlsx] = useState<boolean>(false);
 
   const loadRetroDetail = useCallback(
-    async (runId: string): Promise<void> => {
-      const detail = await apiClient.getRetrotest(project.id, runId);
-      setRetroDetail(detail);
+    async (runId: string, force = false): Promise<void> => {
+      setSelectedRetroRunId(runId);
+      const detail = await cache.loadRetroDetail(project.id, runId, force);
       if (detail.target_names.length > 0) {
         setSelectedRetroProp((prev) =>
           detail.target_names.includes(prev) ? prev : detail.target_names[0],
         );
       }
     },
-    [project.id],
+    [cache, project.id],
   );
 
   const loadOptDetail = useCallback(
-    async (runId: string): Promise<void> => {
-      const detail = await apiClient.getOptimization(project.id, runId);
-      setOptDetail(detail);
+    async (runId: string, force = false): Promise<void> => {
+      setSelectedOptRunId(runId);
+      const detail = await cache.loadOptDetail(project.id, runId, force);
       if (detail.primary_property_name) {
         setPrimaryProp(detail.primary_property_name);
       }
+      if (detail.baseline_batch_id) {
+        setBaselineBatchId(detail.baseline_batch_id);
+      }
     },
-    [project.id],
+    [cache, project.id],
   );
 
-  const loadAll = useCallback(async (): Promise<void> => {
-    setLoading(true);
-    setErrorMessage(null);
-    try {
-      const [batchList, ingList, specList, rList, oList] = await Promise.all([
-        apiClient.listBatches(project.id),
-        apiClient.listIngredients(project.id),
-        apiClient.listTargets(project.id),
-        apiClient.listRetrotests(project.id),
-        apiClient.listOptimizations(project.id),
-      ]);
-      setBatches(batchList.items);
-      setIngredients(ingList);
-      setTargets(specList);
-      setRetroRuns(rList);
-      setOptRuns(oList);
-
-      const nonExcluded = batchList.items.filter((b) => !b.excluded_from_training);
-      if (nonExcluded.length > 0) {
-        setBaselineBatchId((prev) =>
-          prev && nonExcluded.some((b) => b.id === prev) ? prev : nonExcluded[0].id,
+  const loadAll = useCallback(
+    async (force = false): Promise<void> => {
+      if (
+        force ||
+        !cache.hasScopes(project.id, [
+          "batches",
+          "materials",
+          "retrotest",
+          "optimization",
+        ])
+      ) {
+        setLoading(true);
+      }
+      setErrorMessage(null);
+      try {
+        await cache.ensureScopes(
+          project.id,
+          ["batches", "materials", "retrotest", "optimization"],
+          force,
         );
-      }
-      if (specList.length > 0) {
-        setPrimaryProp((prev) =>
-          prev && specList.some((t) => t.property_name === prev)
-            ? prev
-            : specList[0].property_name,
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof ApiError
+            ? err.detail
+            : "Не удалось загрузить данные модели и подбора.",
         );
+      } finally {
+        setLoading(false);
       }
-
-      const latestRetro = rList.find((r) => r.status === "SUCCEEDED") ?? rList[0] ?? null;
-      if (latestRetro) {
-        await loadRetroDetail(latestRetro.id);
-      } else {
-        setRetroDetail(null);
-      }
-
-      const latestOpt = oList.find((o) => o.status === "SUCCEEDED") ?? oList[0] ?? null;
-      if (latestOpt) {
-        await loadOptDetail(latestOpt.id);
-      } else {
-        setOptDetail(null);
-      }
-    } catch (err: unknown) {
-      setErrorMessage(
-        err instanceof ApiError
-          ? err.detail
-          : "Не удалось загрузить данные модели и подбора.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [project.id, loadRetroDetail, loadOptDetail]);
+    },
+    [cache, project.id],
+  );
 
   useEffect(() => {
     setInspectedCode(null);
     setParityExpanded(false);
     setNotice(null);
-    void loadAll();
+    setSelectedRetroRunId(null);
+    setSelectedOptRunId(null);
+    void loadAll(false);
   }, [loadAll]);
+
+  // Keep toolbar baseline selector synchronized with active optimization run's baseline_batch_id
+  useEffect(() => {
+    const nonExcluded = batches.filter((b) => !b.excluded_from_training);
+    if (
+      optDetail?.baseline_batch_id &&
+      batches.some((b) => b.id === optDetail.baseline_batch_id)
+    ) {
+      setBaselineBatchId(optDetail.baseline_batch_id);
+      return;
+    }
+    if (nonExcluded.length > 0) {
+      setBaselineBatchId((prev) =>
+        prev && nonExcluded.some((b) => b.id === prev) ? prev : nonExcluded[0].id,
+      );
+    }
+  }, [batches, optDetail?.id, optDetail?.baseline_batch_id]);
+
+  // Keep primary property selector synchronized with active optimization run / targets
+  useEffect(() => {
+    if (optDetail?.primary_property_name) {
+      setPrimaryProp(optDetail.primary_property_name);
+      return;
+    }
+    if (targets.length > 0) {
+      setPrimaryProp((prev) =>
+        prev && targets.some((t) => t.property_name === prev)
+          ? prev
+          : targets[0].property_name,
+      );
+    }
+  }, [targets, optDetail?.id, optDetail?.primary_property_name]);
+
+  // Keep selected retrotest property valid
+  useEffect(() => {
+    if (retroDetail && retroDetail.target_names.length > 0) {
+      setSelectedRetroProp((prev) =>
+        retroDetail.target_names.includes(prev) ? prev : retroDetail.target_names[0],
+      );
+    }
+  }, [retroDetail]);
+
+  // Ensure detail is loaded if user switches to a run not yet cached
+  useEffect(() => {
+    if (effectiveRetroRunId && !entry.retroDetails[effectiveRetroRunId]) {
+      void cache.loadRetroDetail(project.id, effectiveRetroRunId, false);
+    }
+  }, [cache, project.id, effectiveRetroRunId, entry.retroDetails]);
+
+  useEffect(() => {
+    if (effectiveOptRunId && !entry.optDetails[effectiveOptRunId]) {
+      void cache.loadOptDetail(project.id, effectiveOptRunId, false);
+    }
+  }, [cache, project.id, effectiveOptRunId, entry.optDetails]);
 
   const candidates = optDetail?.candidates ?? [];
 
@@ -274,6 +354,18 @@ export function ModelAndDesignPage({
   }, []);
 
   useEscapeKey(inspectedCandidate !== null, closeInspector);
+  useBodyScrollLock(inspectedCandidate !== null);
+
+  const handleSelectCandidateCode = useCallback((code: string): void => {
+    setInspectedCode(code);
+  }, []);
+
+  const handleSelectRetroPoint = useCallback(
+    (pt: { row_index: number } | null): void => {
+      setHighlightedRetroRow(pt ? pt.row_index : null);
+    },
+    [],
+  );
 
   const getCandidateKey = useCallback(
     (c: OptimizationCandidateOut): string => c.candidate_code,
@@ -332,12 +424,16 @@ export function ModelAndDesignPage({
       for (let i = 0; i < 60; i += 1) {
         const detail = await apiClient.getRetrotest(project.id, accepted.run_id);
         if (detail.status === "SUCCEEDED") {
-          setRetroDetail(detail);
+          const updatedList = await apiClient.listRetrotests(project.id);
+          cache.updateEntry(project.id, (prev) => ({
+            ...prev,
+            retroRuns: updatedList,
+            retroDetails: { ...prev.retroDetails, [detail.id]: detail },
+          }));
+          setSelectedRetroRunId(detail.id);
           if (detail.target_names.length > 0) {
             setSelectedRetroProp(detail.target_names[0]);
           }
-          const updatedList = await apiClient.listRetrotests(project.id);
-          setRetroRuns(updatedList);
           await onJobsUpdated();
           setNotice("Слепая проверка модели завершена.");
           return;
@@ -379,9 +475,13 @@ export function ModelAndDesignPage({
       for (let i = 0; i < 60; i += 1) {
         const detail = await apiClient.getOptimization(project.id, accepted.run_id);
         if (detail.status === "SUCCEEDED") {
-          setOptDetail(detail);
           const updatedList = await apiClient.listOptimizations(project.id);
-          setOptRuns(updatedList);
+          cache.updateEntry(project.id, (prev) => ({
+            ...prev,
+            optRuns: updatedList,
+            optDetails: { ...prev.optDetails, [detail.id]: detail },
+          }));
+          setSelectedOptRunId(detail.id);
           await onJobsUpdated();
           setNotice(
             `Итерация #${detail.iteration_number}: подобрано рецептур — ${detail.candidates.length}.`,
@@ -496,6 +596,7 @@ export function ModelAndDesignPage({
         },
       );
       await onJobsUpdated();
+      cache.invalidateScopes(project.id, ["batches"]);
       if (res.next_run) {
         for (let i = 0; i < 60; i += 1) {
           const nextDetail = await apiClient.getOptimization(
@@ -503,9 +604,13 @@ export function ModelAndDesignPage({
             res.next_run.run_id,
           );
           if (nextDetail.status === "SUCCEEDED") {
-            setOptDetail(nextDetail);
             const list = await apiClient.listOptimizations(project.id);
-            setOptRuns(list);
+            cache.updateEntry(project.id, (prev) => ({
+              ...prev,
+              optRuns: list,
+              optDetails: { ...prev.optDetails, [nextDetail.id]: nextDetail },
+            }));
+            setSelectedOptRunId(nextDetail.id);
             setInspectedCode(null);
             setNotice(
               `Факт записан. Завершена новая итерация #${nextDetail.iteration_number}.`,
@@ -518,7 +623,7 @@ export function ModelAndDesignPage({
           await waitMs(500);
         }
       }
-      await loadOptDetail(optDetail.id);
+      await loadOptDetail(optDetail.id, true);
       setNotice(`Факт лаборатории по ${inspectedCandidate.candidate_code} сохранён.`);
     } catch (err: unknown) {
       setErrorMessage(
@@ -546,6 +651,7 @@ export function ModelAndDesignPage({
         triggerNextIter,
       );
       await onJobsUpdated();
+      cache.invalidateScopes(project.id, ["batches"]);
       if (res.next_run) {
         for (let i = 0; i < 60; i += 1) {
           const nextDetail = await apiClient.getOptimization(
@@ -553,9 +659,13 @@ export function ModelAndDesignPage({
             res.next_run.run_id,
           );
           if (nextDetail.status === "SUCCEEDED") {
-            setOptDetail(nextDetail);
             const list = await apiClient.listOptimizations(project.id);
-            setOptRuns(list);
+            cache.updateEntry(project.id, (prev) => ({
+              ...prev,
+              optRuns: list,
+              optDetails: { ...prev.optDetails, [nextDetail.id]: nextDetail },
+            }));
+            setSelectedOptRunId(nextDetail.id);
             setInspectedCode(null);
             setNotice(
               `Загружено замеров: ${res.recorded_batches}. Готова итерация #${nextDetail.iteration_number}.`,
@@ -568,7 +678,7 @@ export function ModelAndDesignPage({
           await waitMs(500);
         }
       }
-      await loadOptDetail(optDetail.id);
+      await loadOptDetail(optDetail.id, true);
       setNotice(`Загружено фактических замеров из бланка: ${res.recorded_batches}.`);
     } catch (err: unknown) {
       setErrorMessage(
@@ -886,9 +996,7 @@ export function ModelAndDesignPage({
               alpha={retroDetail.alpha}
               metric={activeRetroMetric}
               highlightedRowIndex={highlightedRetroRow}
-              onSelectPoint={(pt) =>
-                setHighlightedRetroRow(pt ? pt.row_index : null)
-              }
+              onSelectPoint={handleSelectRetroPoint}
             />
 
             <div className="stack-sm">
@@ -1061,7 +1169,7 @@ export function ModelAndDesignPage({
                   highlightedCandidateCode={inspectedCode ?? hoveredCandidateCode}
                   hideTooltip={inspectedCandidate !== null}
                   onHoverCandidate={setHoveredCandidateCode}
-                  onSelectCandidate={(code) => setInspectedCode(code)}
+                  onSelectCandidate={handleSelectCandidateCode}
                 />
               </div>
             </section>
@@ -1076,7 +1184,7 @@ export function ModelAndDesignPage({
               </div>
 
               <div className="table-scroll">
-                <table className="data-table">
+                <table className="data-table candidates-table">
                   <thead>
                     <tr>
                       <th className="num">№</th>
@@ -1244,56 +1352,95 @@ export function ModelAndDesignPage({
             </div>
 
             <div className="slide-over-body">
-              {/* 1. Recipe comparison with baseline */}
-              <div className="inspector-section">
-                <div className="inspector-section-title">
-                  <span>
-                    Состав относительно базы
-                    {baselineBatch ? ` (${baselineBatch.batch_code})` : ""}
-                  </span>
-                  <span className="mono muted">
-                    Сумма {formatNum(inspectedCandidate.mass_sum_pct, 2)}%
-                  </span>
-                </div>
-                <div className="surface">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Компонент</th>
-                        <th className="num">База, %</th>
-                        <th className="num">Кандидат, %</th>
-                        <th className="num">Дельта, %</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {comparisonRows.map((row) => (
-                        <tr key={row.code}>
-                          <td>
-                            <div className="cell-primary">{row.name}</div>
-                            <div className="cell-sub mono">{row.code}</div>
-                          </td>
-                          <td className="num mono muted">{formatNum(row.base, 2)}</td>
-                          <td className="num mono cell-primary">
-                            {formatNum(row.cand, 2)}
-                          </td>
-                          <td
-                            className={`num mono ${
-                              row.delta > 0.05
-                                ? "delta-pos"
-                                : row.delta < -0.05
-                                  ? "delta-neg"
-                                  : "delta-zero"
-                            }`}
-                          >
-                            {row.delta > 0.005 ? "+" : ""}
-                            {formatNum(row.delta, 2)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+              {/* 1. Recipe comparison with baseline + Lab Weigh-Out Calculator */}
+              {(() => {
+                const parsedWeigh = Number(weighGramsStr.replace(",", "."));
+                const weighGrams =
+                  Number.isFinite(parsedWeigh) && parsedWeigh > 0 ? parsedWeigh : 0;
+                return (
+                  <div className="inspector-section">
+                    <div className="inspector-section-title">
+                      <span>
+                        Состав относительно базы
+                        {baselineBatch ? ` (${baselineBatch.batch_code})` : ""}
+                      </span>
+                      <label className="weigh-control">
+                        <span>Навеска, г</span>
+                        <input
+                          type="number"
+                          min={1}
+                          step={50}
+                          aria-label="Навеска для лаборатории, г"
+                          className="weigh-input mono"
+                          value={weighGramsStr}
+                          onChange={(e) => setWeighGramsStr(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="surface">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Компонент</th>
+                            <th className="num">База, %</th>
+                            <th className="num">Кандидат, %</th>
+                            <th className="num">Навеска, г</th>
+                            <th className="num">Дельта, %</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {comparisonRows.map((row) => {
+                            const grams = (row.cand / 100) * weighGrams;
+                            const gramDigits = grams > 0 && grams < 10 ? 2 : 1;
+                            return (
+                              <tr key={row.code}>
+                                <td>
+                                  <div className="cell-primary">{row.name}</div>
+                                  <div className="cell-sub mono">{row.code}</div>
+                                </td>
+                                <td className="num mono muted">
+                                  {formatNum(row.base, 2)}
+                                </td>
+                                <td className="num mono cell-primary">
+                                  {formatNum(row.cand, 2)}
+                                </td>
+                                <td className="num mono">
+                                  {weighGrams > 0 ? formatNum(grams, gramDigits) : "—"}
+                                </td>
+                                <td
+                                  className={`num mono ${
+                                    row.delta > 0.05
+                                      ? "delta-pos"
+                                      : row.delta < -0.05
+                                        ? "delta-neg"
+                                        : "delta-zero"
+                                  }`}
+                                >
+                                  {row.delta > 0.005 ? "+" : ""}
+                                  {formatNum(row.delta, 2)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                        <tfoot>
+                          <tr>
+                            <td>Итого</td>
+                            <td className="num mono muted">100,00</td>
+                            <td className="num mono">
+                              {formatNum(inspectedCandidate.mass_sum_pct, 2)}
+                            </td>
+                            <td className="num mono">
+                              {weighGrams > 0 ? formatNum(weighGrams, 1) : "—"}
+                            </td>
+                            <td className="num mono muted">—</td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Process parameters if present */}
               {Object.keys(inspectedCandidate.process_params).length > 0 && (
@@ -1401,10 +1548,10 @@ export function ModelAndDesignPage({
                         <input
                           type="text"
                           className="input input-sm mono"
-                          placeholder={formatNum(
+                          placeholder={`Прогноз: ${formatNum(
                             inspectedCandidate.predictions[propName].y_hat,
                             2,
-                          )}
+                          )}`}
                           value={measuredValues[propName] ?? ""}
                           onChange={(e) =>
                             setMeasuredValues((prev) => ({

@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import type { RetrotestMetricOut, RetrotestPointOut } from "../api/types";
 import { OodStatusBadge } from "./StatusBadges";
 
@@ -150,7 +150,7 @@ function formatShortDate(raw: string | null): string {
   });
 }
 
-export function ActualVsPredictedChart({
+function ActualVsPredictedChartComponent({
   propertyName,
   points,
   alpha,
@@ -715,3 +715,5 @@ export function ActualVsPredictedChart({
     </div>
   );
 }
+
+export const ActualVsPredictedChart = memo(ActualVsPredictedChartComponent);

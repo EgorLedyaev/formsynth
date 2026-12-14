@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
   BatchOut,
-  EtlSummaryOut,
-  IngredientOut,
   ProjectOut,
 } from "../api/types";
 import { EtlImportDrawer } from "../components/EtlImportDrawer";
 import {
   useArrowListNavigation,
+  useBodyScrollLock,
   useEscapeKey,
 } from "../components/useEscapeKey";
+import { useProjectCache } from "../state/projectCache";
 
 interface BatchLogPageProps {
   project: ProjectOut;
@@ -45,45 +45,53 @@ function formatDate(iso: string | null): string {
 }
 
 export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
-  const [batches, setBatches] = useState<BatchOut[]>([]);
-  const [summary, setSummary] = useState<EtlSummaryOut | null>(null);
-  const [ingredients, setIngredients] = useState<IngredientOut[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const cache = useProjectCache();
+  const entry = cache.getEntry(project.id);
+  const batches = entry.batches ?? [];
+  const summary = entry.etlSummary;
+  const ingredients = entry.ingredients ?? [];
+  const isInitialCached = cache.hasScopes(project.id, ["batches"]);
+
+  const [loading, setLoading] = useState<boolean>(!isInitialCached);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [filter, setFilter] = useState<BatchFilter>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [importOpen, setImportOpen] = useState<boolean>(false);
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
   const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
 
-  const loadData = useCallback(async (): Promise<void> => {
-    setLoading(true);
-    setErrorMessage(null);
-    try {
-      const [batchList, etlSum, ingList] = await Promise.all([
-        apiClient.listBatches(project.id),
-        apiClient.getEtlSummary(project.id),
-        apiClient.listIngredients(project.id),
-      ]);
-      setBatches(batchList.items);
-      setSummary(etlSum);
-      setIngredients(ingList);
-    } catch (err: unknown) {
-      setErrorMessage(
-        err instanceof ApiError
-          ? err.detail
-          : "Не удалось загрузить журнал замесов.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [project.id]);
+  const loadData = useCallback(
+    async (force = false): Promise<void> => {
+      if (force || !cache.hasScopes(project.id, ["batches"])) {
+        setLoading(true);
+      }
+      setErrorMessage(null);
+      try {
+        await cache.ensureScopes(project.id, ["batches", "materials"], force);
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof ApiError
+            ? err.detail
+            : "Не удалось загрузить журнал замесов.",
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [cache, project.id],
+  );
+
+  const handleImported = useCallback(async (): Promise<void> => {
+    cache.invalidateScopes(project.id, ["retrotest", "optimization"]);
+    await loadData(true);
+  }, [cache, project.id, loadData]);
 
   useEffect(() => {
     setSelectedBatchId(null);
     setFilter("all");
-    void loadData();
+    void loadData(false);
   }, [loadData]);
 
   const propertyColumns = useMemo(() => {
@@ -97,7 +105,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
   }, [batches]);
 
   const filteredBatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     return batches.filter((b) => {
       if (filter === "balance_err" && !b.mass_balance_error) {
         return false;
@@ -113,7 +121,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
       }
       return true;
     });
-  }, [batches, filter, searchQuery]);
+  }, [batches, filter, deferredSearchQuery]);
 
   const selectedBatch = useMemo(
     () => batches.find((b) => b.id === selectedBatchId) ?? null,
@@ -125,6 +133,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
   }, []);
 
   useEscapeKey(selectedBatch !== null && !importOpen, closeBatchDrawer);
+  useBodyScrollLock(selectedBatch !== null);
 
   const getBatchKey = useCallback((item: BatchOut): string => item.id, []);
   const handleArrowSelect = useCallback((item: BatchOut): void => {
@@ -146,9 +155,13 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
       const updated = await apiClient.updateBatch(project.id, batch.id, {
         excluded_from_training: !batch.excluded_from_training,
       });
-      setBatches((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
       const nextSum = await apiClient.getEtlSummary(project.id);
-      setSummary(nextSum);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        batches: (prev.batches ?? []).map((b) => (b.id === updated.id ? updated : b)),
+        etlSummary: nextSum,
+      }));
+      cache.invalidateScopes(project.id, ["retrotest", "optimization"]);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError
@@ -167,9 +180,13 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
       const updated = await apiClient.updateBatch(project.id, batch.id, {
         normalize_mass_balance: true,
       });
-      setBatches((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
       const nextSum = await apiClient.getEtlSummary(project.id);
-      setSummary(nextSum);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        batches: (prev.batches ?? []).map((b) => (b.id === updated.id ? updated : b)),
+        etlSummary: nextSum,
+      }));
+      cache.invalidateScopes(project.id, ["retrotest", "optimization"]);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError
@@ -641,7 +658,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
         project={project}
         ingredients={ingredients}
         onClose={() => setImportOpen(false)}
-        onImported={loadData}
+        onImported={handleImported}
         onJobsUpdated={onJobsUpdated}
       />
     </div>

@@ -1,15 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
-  ForbiddenPairOut,
-  GroupConstraintOut,
   IngredientOut,
   ProjectOut,
   TargetDirection,
   TargetSpecOut,
 } from "../api/types";
 import { formatTargetDirection } from "../components/StatusBadges";
+import { useProjectCache } from "../state/projectCache";
 
 interface MaterialsEditorPageProps {
   project: ProjectOut;
@@ -67,15 +66,20 @@ function formatNum(value: number | null, digits = 2): string {
 
 export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   const csvInputRef = useRef<HTMLInputElement | null>(null);
-  const [ingredients, setIngredients] = useState<IngredientOut[]>([]);
-  const [forbiddenPairs, setForbiddenPairs] = useState<ForbiddenPairOut[]>([]);
-  const [groupConstraints, setGroupConstraints] = useState<GroupConstraintOut[]>([]);
-  const [targets, setTargets] = useState<TargetSpecOut[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const cache = useProjectCache();
+  const entry = cache.getEntry(project.id);
+  const ingredients = entry.ingredients ?? [];
+  const forbiddenPairs = entry.forbiddenPairs ?? [];
+  const groupConstraints = entry.groupConstraints ?? [];
+  const targets = entry.targets ?? [];
+  const isInitialCached = cache.hasScopes(project.id, ["materials"]);
+
+  const [loading, setLoading] = useState<boolean>(!isInitialCached);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [ingSearch, setIngSearch] = useState<string>("");
+  const deferredIngSearch = useDeferredValue(ingSearch);
   const [showAddIngredient, setShowAddIngredient] = useState<boolean>(false);
   const [newIng, setNewIng] = useState<IngredientDraft>({
     canonical_code: "",
@@ -116,40 +120,36 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   const [editTargetDraft, setEditTargetDraft] = useState<TargetDraft | null>(null);
   const [savingTarget, setSavingTarget] = useState<boolean>(false);
 
-  const loadAll = useCallback(async (): Promise<void> => {
-    setLoading(true);
-    setErrorMessage(null);
-    try {
-      const [ings, pairs, groups, specs] = await Promise.all([
-        apiClient.listIngredients(project.id),
-        apiClient.listForbiddenPairs(project.id),
-        apiClient.listGroupConstraints(project.id),
-        apiClient.listTargets(project.id),
-      ]);
-      setIngredients(ings);
-      setForbiddenPairs(pairs);
-      setGroupConstraints(groups);
-      setTargets(specs);
-    } catch (err: unknown) {
-      setErrorMessage(
-        err instanceof ApiError
-          ? err.detail
-          : "Не удалось загрузить справочник сырья и допусков.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [project.id]);
+  const loadAll = useCallback(
+    async (force = false): Promise<void> => {
+      if (force || !cache.hasScopes(project.id, ["materials"])) {
+        setLoading(true);
+      }
+      setErrorMessage(null);
+      try {
+        await cache.ensureScopes(project.id, ["materials"], force);
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof ApiError
+            ? err.detail
+            : "Не удалось загрузить справочник сырья и допусков.",
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [cache, project.id],
+  );
 
   useEffect(() => {
     setEditingIngId(null);
     setEditingTargetId(null);
     setNotice(null);
-    void loadAll();
+    void loadAll(false);
   }, [loadAll]);
 
   const filteredIngredients = useMemo(() => {
-    const q = ingSearch.trim().toLowerCase();
+    const q = deferredIngSearch.trim().toLowerCase();
     if (!q) {
       return ingredients;
     }
@@ -159,7 +159,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
         i.canonical_name.toLowerCase().includes(q) ||
         i.synonyms.some((s) => s.toLowerCase().includes(q)),
     );
-  }, [ingredients, ingSearch]);
+  }, [ingredients, deferredIngSearch]);
 
   const ingredientCodeMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -181,7 +181,8 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       setNotice(
         `Загружено сырья: ${res.imported_ingredients}, синонимов: ${res.imported_synonyms}, запретных пар: ${res.imported_forbidden_pairs}.`,
       );
-      await loadAll();
+      cache.invalidateScopes(project.id, ["batches", "optimization"]);
+      await loadAll(true);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError ? err.detail : "Ошибка импорта прайса CSV.",
@@ -219,7 +220,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
           .map((s) => s.trim())
           .filter((s) => s.length > 0),
       });
-      setIngredients((prev) => [...prev, created]);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        ingredients: [...(prev.ingredients ?? []), created],
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
       setNewIng({
         canonical_code: "",
         canonical_name: "",
@@ -275,7 +280,13 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
           .map((s) => s.trim())
           .filter((s) => s.length > 0),
       });
-      setIngredients((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        ingredients: (prev.ingredients ?? []).map((i) =>
+          i.id === updated.id ? updated : i,
+        ),
+      }));
+      cache.invalidateScopes(project.id, ["batches", "optimization"]);
       setEditingIngId(null);
       setEditIngDraft(null);
     } catch (err: unknown) {
@@ -291,7 +302,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
     setErrorMessage(null);
     try {
       await apiClient.deleteIngredient(project.id, id);
-      setIngredients((prev) => prev.filter((i) => i.id !== id));
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        ingredients: (prev.ingredients ?? []).filter((i) => i.id !== id),
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError ? err.detail : "Не удалось удалить компонент.",
@@ -313,7 +328,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
         ingredient_b_id: pairB,
         reason: pairReason.trim() || null,
       });
-      setForbiddenPairs((prev) => [...prev, created]);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        forbiddenPairs: [...(prev.forbiddenPairs ?? []), created],
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
       setPairA("");
       setPairB("");
       setPairReason("");
@@ -329,7 +348,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   async function handleDeletePair(pairId: string): Promise<void> {
     try {
       await apiClient.deleteForbiddenPair(project.id, pairId);
-      setForbiddenPairs((prev) => prev.filter((p) => p.id !== pairId));
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        forbiddenPairs: (prev.forbiddenPairs ?? []).filter((p) => p.id !== pairId),
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError ? err.detail : "Не удалось удалить ограничение.",
@@ -358,7 +381,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
         min_sum_pct: minSum,
         max_sum_pct: maxSum,
       });
-      setGroupConstraints((prev) => [...prev, created]);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        groupConstraints: [...(prev.groupConstraints ?? []), created],
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
       setGroupName("");
       setGroupMin("0");
       setGroupMax("100");
@@ -375,7 +402,13 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   async function handleDeleteGroup(groupId: string): Promise<void> {
     try {
       await apiClient.deleteGroupConstraint(project.id, groupId);
-      setGroupConstraints((prev) => prev.filter((g) => g.id !== groupId));
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        groupConstraints: (prev.groupConstraints ?? []).filter(
+          (g) => g.id !== groupId,
+        ),
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError ? err.detail : "Не удалось удалить группу.",
@@ -399,7 +432,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
         min_limit: parseOptionalNumber(newTarget.min_limit),
         max_limit: parseOptionalNumber(newTarget.max_limit),
       });
-      setTargets((prev) => [...prev, created]);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        targets: [...(prev.targets ?? []), created],
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
       setNewTarget({
         property_name: "",
         unit: "",
@@ -441,7 +478,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
         min_limit: parseOptionalNumber(editTargetDraft.min_limit),
         max_limit: parseOptionalNumber(editTargetDraft.max_limit),
       });
-      setTargets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        targets: (prev.targets ?? []).map((t) => (t.id === updated.id ? updated : t)),
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
       setEditingTargetId(null);
       setEditTargetDraft(null);
     } catch (err: unknown) {
@@ -456,7 +497,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   async function handleDeleteTarget(id: string): Promise<void> {
     try {
       await apiClient.deleteTarget(project.id, id);
-      setTargets((prev) => prev.filter((t) => t.id !== id));
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        targets: (prev.targets ?? []).filter((t) => t.id !== id),
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError ? err.detail : "Не удалось удалить показатель.",

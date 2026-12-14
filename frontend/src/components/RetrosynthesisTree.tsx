@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { RetrosynthesisNode } from "../api/types";
 
 interface RetrosynthesisTreeProps {
@@ -225,7 +225,7 @@ function RetrosynthesisNodeItem({
   );
 }
 
-export function RetrosynthesisTree({
+function RetrosynthesisTreeComponent({
   node,
   defaultExpanded = true,
 }: RetrosynthesisTreeProps) {
@@ -319,3 +319,5 @@ export function RetrosynthesisTree({
     </div>
   );
 }
+
+export const RetrosynthesisTree = memo(RetrosynthesisTreeComponent);

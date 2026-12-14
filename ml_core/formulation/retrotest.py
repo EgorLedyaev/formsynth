@@ -18,6 +18,7 @@ from ml_core.contracts.errors import ComputeBackendError
 from ml_core.formulation.conformal import MapieConformalPredictor
 from ml_core.formulation.ensemble import build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
+from ml_core.formulation.physics import is_non_negative_physical_property
 from ml_core.schemas.common import OODStatus, SplitMode
 from ml_core.schemas.formulation import (
     OODSummarySchema,
@@ -182,11 +183,17 @@ def run_blind_retrotest(
                 random_state=_RANDOM_STATE,
                 allow_cpu_fallback=allow_cpu_fallback,
             )
+            lower_bound = (
+                0.0
+                if is_non_negative_physical_property(target_name, y_train=y_tr)
+                else None
+            )
             conformal = MapieConformalPredictor(
                 primary_pipe,
                 alpha=request.alpha,
                 cv=max(2, inner_cv),
                 random_state=_RANDOM_STATE,
+                lower_bound=lower_bound,
             )
             conformal.fit(x_tr, y_tr)
             if conformal.used_tabpfn:

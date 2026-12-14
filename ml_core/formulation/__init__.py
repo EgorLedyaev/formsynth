@@ -16,6 +16,10 @@ from ml_core.formulation.optimizer import (
     build_pareto_points,
     run_multi_objective_optimization,
 )
+from ml_core.formulation.physics import (
+    clip_non_negative_predictions,
+    is_non_negative_physical_property,
+)
 from ml_core.formulation.retrotest import (
     DEFAULT_CPU_MODEL_VERSION,
     DEFAULT_GPU_MODEL_VERSION,
@@ -32,7 +36,9 @@ __all__ = [
     "MapieConformalPredictor",
     "build_formulation_pipeline",
     "build_pareto_points",
+    "clip_non_negative_predictions",
     "enumerate_feasible_active_subsets",
+    "is_non_negative_physical_property",
     "resolve_process_param_bounds",
     "run_blind_retrotest",
     "run_multi_objective_optimization",

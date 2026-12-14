@@ -7,7 +7,7 @@ import type {
   ProjectOut,
   UploadPreviewOut,
 } from "../api/types";
-import { useEscapeKey } from "./useEscapeKey";
+import { useBodyScrollLock, useEscapeKey } from "./useEscapeKey";
 
 interface EtlImportDrawerProps {
   open: boolean;
@@ -70,6 +70,7 @@ export function EtlImportDrawer({
   }, [uploading, committing, onClose]);
 
   useEscapeKey(open, safeClose);
+  useBodyScrollLock(open);
 
   useEffect(() => {
     if (!open) {

@@ -11,6 +11,8 @@ from numpy.typing import ArrayLike, NDArray
 from sklearn.base import BaseEstimator, clone
 from sklearn.model_selection import KFold
 
+from ml_core.formulation.physics import clip_non_negative_predictions
+
 _MIN_RESIDUAL_SCALE_RATIO = 1e-6
 _MIN_RESIDUAL_ABS_FLOOR = 1e-9
 
@@ -29,6 +31,7 @@ class MapieConformalPredictor:
         alpha: float = 0.10,
         cv: int = 5,
         random_state: int = 42,
+        lower_bound: float | None = None,
     ) -> None:
         if not (0.0 < alpha < 1.0):
             raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}.")
@@ -39,6 +42,7 @@ class MapieConformalPredictor:
         self.alpha = alpha
         self.cv = cv
         self.random_state = random_state
+        self.lower_bound = lower_bound
 
         self._mapie_model: CrossConformalRegressor | None = None
         self._fallback_model: Any = None
@@ -232,5 +236,13 @@ class MapieConformalPredictor:
             )
             y_low = np.minimum(y_low, y_hat - min_half_width)
             y_high = np.maximum(y_high, y_hat + min_half_width)
+
+        if self.lower_bound is not None:
+            y_hat, y_low, y_high = clip_non_negative_predictions(
+                y_hat,
+                y_low,
+                y_high,
+                lower_bound=self.lower_bound,
+            )
 
         return y_hat, y_low, y_high

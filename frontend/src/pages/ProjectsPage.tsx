@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import { INDUSTRIAL_VERTICALS } from "../api/types";
@@ -8,7 +8,7 @@ import type {
   ProjectOut,
 } from "../api/types";
 import type { AppRoute } from "../components/AppShell";
-import { useEscapeKey } from "../components/useEscapeKey";
+import { useBodyScrollLock, useEscapeKey } from "../components/useEscapeKey";
 
 interface ProjectsPageProps {
   projects: ProjectOut[];
@@ -19,7 +19,7 @@ interface ProjectsPageProps {
   onSelectProject: (projectId: string) => void;
   onProjectCreated: (project: ProjectOut) => void;
   onJobsUpdated: () => Promise<void>;
-  onNavigate: (route: AppRoute) => void;
+  onNavigate: (route: AppRoute, projectId?: string) => void;
 }
 
 interface ProjectStats {
@@ -88,6 +88,7 @@ export function ProjectsPage({
   }, [creating, deployingTemplateId]);
 
   useEscapeKey(createOpen || demosOpen, closeModals);
+  useBodyScrollLock(createOpen || demosOpen);
 
   // Lightweight per-project summary hydration (batches + model status)
   useEffect(() => {
@@ -181,8 +182,11 @@ export function ProjectsPage({
     };
   }, [demosOpen, templates.length]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const deferredDemoSearch = useDeferredValue(demoSearch);
+
   const filteredProjects = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     if (!q) {
       return projects;
     }
@@ -192,10 +196,10 @@ export function ProjectsPage({
         getVerticalLabel(p.vertical).toLowerCase().includes(q) ||
         (p.description ?? "").toLowerCase().includes(q),
     );
-  }, [projects, searchQuery]);
+  }, [projects, deferredSearchQuery]);
 
   const filteredTemplates = useMemo(() => {
-    const q = demoSearch.trim().toLowerCase();
+    const q = deferredDemoSearch.trim().toLowerCase();
     return templates.filter((t) => {
       if (demoVertical !== "all" && t.vertical !== demoVertical) {
         return false;
@@ -211,7 +215,7 @@ export function ProjectsPage({
       }
       return true;
     });
-  }, [templates, demoVertical, demoProvenance, demoSearch]);
+  }, [templates, demoVertical, demoProvenance, deferredDemoSearch]);
 
   async function handleCreateProject(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -241,7 +245,7 @@ export function ProjectsPage({
       setName("");
       setDescription("");
       setCreateOpen(false);
-      onNavigate("batches");
+      onNavigate("batches", created.id);
     } catch (err: unknown) {
       setCreateError(
         err instanceof ApiError ? err.detail : "Не удалось создать проект.",
@@ -264,7 +268,7 @@ export function ProjectsPage({
       onProjectCreated(result.project);
       await onJobsUpdated();
       setDemosOpen(false);
-      onNavigate(runAutoPipeline ? "model" : "batches");
+      onNavigate(runAutoPipeline ? "model" : "batches", result.project.id);
     } catch (err: unknown) {
       setDeployError(
         err instanceof ApiError
@@ -280,9 +284,9 @@ export function ProjectsPage({
     onSelectProject(project.id);
     const stats = statsByProject[project.id];
     if (stats && (stats.hasOptimization || stats.latestR2 !== null)) {
-      onNavigate("model");
+      onNavigate("model", project.id);
     } else {
-      onNavigate("batches");
+      onNavigate("batches", project.id);
     }
   }
 

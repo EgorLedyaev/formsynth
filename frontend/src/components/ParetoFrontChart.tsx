@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import type {
   OptimizationCandidateOut,
   ParetoPointOut,
@@ -190,7 +190,7 @@ function computeNonDominatedIds(
   return nonDominated;
 }
 
-export function ParetoFrontChart({
+function ParetoFrontChartComponent({
   paretoPoints,
   candidates,
   primaryPropertyName,
@@ -975,3 +975,5 @@ export function ParetoFrontChart({
     </div>
   );
 }
+
+export const ParetoFrontChart = memo(ParetoFrontChartComponent);
