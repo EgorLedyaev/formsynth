@@ -114,6 +114,50 @@ class GroupConstraintSchema(BaseModel):
         return self
 
 
+class RatioConstraintSchema(BaseModel):
+    """Hard linear ratio constraint between two ingredients: ``min_ratio <= A / B <= max_ratio``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    numerator_code: str = Field(min_length=1)
+    denominator_code: str = Field(min_length=1)
+    min_ratio: float | None = Field(default=None, ge=0.0)
+    max_ratio: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_ratio_bounds(self) -> RatioConstraintSchema:
+        num = self.numerator_code.strip()
+        den = self.denominator_code.strip()
+        if not num or not den:
+            raise ValueError(
+                "RatioConstraintSchema numerator_code and denominator_code must not be blank."
+            )
+        if num == den:
+            raise ValueError(
+                "RatioConstraintSchema requires distinct numerator_code and denominator_code "
+                f"(got '{num}' for both)."
+            )
+        if self.min_ratio is None and self.max_ratio is None:
+            raise ValueError(
+                f"RatioConstraintSchema '{self.name}' must specify min_ratio and/or max_ratio."
+            )
+        if self.min_ratio is not None and not math.isfinite(self.min_ratio):
+            raise ValueError(f"RatioConstraintSchema '{self.name}' min_ratio must be finite.")
+        if self.max_ratio is not None and not math.isfinite(self.max_ratio):
+            raise ValueError(f"RatioConstraintSchema '{self.name}' max_ratio must be finite.")
+        if (
+            self.min_ratio is not None
+            and self.max_ratio is not None
+            and self.min_ratio > self.max_ratio
+        ):
+            raise ValueError(
+                f"RatioConstraintSchema '{self.name}' min_ratio ({self.min_ratio}) "
+                f"must be <= max_ratio ({self.max_ratio})."
+            )
+        return self
+
+
 class ProcessParamBoundsSchema(BaseModel):
     """Hard bounds for a continuous manufacturing process parameter (e.g., extrusion temp)."""
 
@@ -395,6 +439,7 @@ class OptimizeRequest(BaseModel):
     ingredients: list[IngredientConstraintSchema] = Field(min_length=1)
     forbidden_pairs: list[ForbiddenPairSchema] = Field(default_factory=list)
     group_constraints: list[GroupConstraintSchema] = Field(default_factory=list)
+    ratio_constraints: list[RatioConstraintSchema] = Field(default_factory=list)
     targets: list[TargetSpecSchema] = Field(min_length=1)
     historical_samples: list[FormulationSampleSchema] = Field(min_length=1)
     baseline_cost_per_ton_rub: float | None = Field(default=None, ge=0.0)

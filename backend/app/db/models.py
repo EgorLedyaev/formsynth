@@ -328,6 +328,57 @@ class IngredientGroupConstraint(Base):
     )
 
 
+class IngredientRatioConstraint(Base):
+    """Hard linear ratio bounds between two ingredients: ``min_ratio <= A / B <= max_ratio``."""
+
+    __tablename__ = "ingredient_ratio_constraints"
+    __table_args__ = (
+        CheckConstraint(
+            "numerator_ingredient_id != denominator_ingredient_id",
+            name="distinct_ratio_ingredients",
+        ),
+        CheckConstraint(
+            "min_ratio IS NULL OR min_ratio >= 0",
+            name="min_ratio_non_neg",
+        ),
+        CheckConstraint(
+            "max_ratio IS NULL OR max_ratio >= 0",
+            name="max_ratio_non_neg",
+        ),
+        CheckConstraint(
+            "min_ratio IS NULL OR max_ratio IS NULL OR min_ratio <= max_ratio",
+            name="ratio_bounds_ordered",
+        ),
+        Index("ix_ratio_constraints_tenant_project", "tenant_id", "project_id"),
+        Index("ix_ratio_constraints_project_id", "project_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    numerator_ingredient_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("ingredients.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    denominator_ingredient_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("ingredients.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    min_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
 class TargetSpec(Base):
     """GOST / TU target property specification and optimization direction."""
 

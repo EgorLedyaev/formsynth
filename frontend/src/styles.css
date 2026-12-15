@@ -1879,3 +1879,108 @@ textarea:focus-visible {
     max-width: 100vw;
   }
 }
+
+/* ---------- Package V: Feature Contributions, What-If Simulator & Compare ---------- */
+
+.contrib-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.contrib-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 1.1fr) minmax(120px, 1.4fr) 74px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.contrib-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-primary);
+}
+
+.contrib-track {
+  position: relative;
+  height: 14px;
+  background: var(--bg-subtle);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.contrib-midline {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.contrib-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 2px;
+  transition: width 140ms var(--ease-out);
+}
+
+.contrib-bar.is-pos {
+  left: 50%;
+  background: #15803d;
+}
+
+.contrib-bar.is-neg {
+  right: 50%;
+  background: #b91c1c;
+}
+
+.whatif-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.whatif-slider-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.15fr) minmax(110px, 1.2fr) 78px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.whatif-slider-row:last-child {
+  border-bottom: 0;
+}
+
+.whatif-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.compare-check-cell {
+  width: 28px;
+  padding-right: 4px !important;
+}
+
+.project-savings-tag {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 1080px) {
+  .whatif-grid {
+    grid-template-columns: 1fr;
+  }
+}

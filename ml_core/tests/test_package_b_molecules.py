@@ -260,12 +260,15 @@ def test_esol_disk_cache_creation_speed_bit_exactness_and_corruption_recovery(
     ]
     test_mols = [parse_and_canonicalize(s)[0] for s in test_smiles]
 
-    # 1. Cold fit populates disk cache.
+    # 1. Cold fit populates safe native disk cache directory (cbm + npz + manifest.json).
     cold_pred = EsolSolubilityPredictor(alpha=0.10, random_seed=42, cache_dir=tmp_path)
     cold_pred.fit(alpha=0.10)
     assert cold_pred.loaded_from_disk_cache is False
     cpath = cold_pred.cache_path(alpha=0.10)
-    assert cpath.is_file() and cpath.stat().st_size > 10_000
+    assert cpath.is_dir()
+    assert (cpath / "manifest.json").is_file()
+    assert (cpath / "calibration.npz").is_file()
+    assert (cpath / "fold_0.cbm").is_file()
 
     cold_results = cold_pred.predict_with_ood_batch(test_mols, alpha=0.10)
 
@@ -306,8 +309,8 @@ def test_esol_disk_cache_creation_speed_bit_exactness_and_corruption_recovery(
         assert abs(cold_sim - float(warm_row[3])) < 1e-9
         assert cold_st.value == warm_row[4]
 
-    # 3. Corrupted cache file triggers automatic retrain + clean atomic overwrite.
-    cpath.write_bytes(b"CORRUPTED_TRUNCATED_PICKLE_PAYLOAD_12345")
+    # 3. Corrupted manifest triggers automatic retrain + clean atomic overwrite.
+    (cpath / "manifest.json").write_bytes(b"CORRUPTED_TRUNCATED_MANIFEST_12345")
     healed_pred = EsolSolubilityPredictor(alpha=0.10, random_seed=42, cache_dir=tmp_path)
     healed_pred.fit(alpha=0.10)
     assert healed_pred.loaded_from_disk_cache is False

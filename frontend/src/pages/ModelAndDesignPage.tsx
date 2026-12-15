@@ -13,6 +13,7 @@ import type {
 } from "../api/types";
 import { ActualVsPredictedChart } from "../components/ActualVsPredictedChart";
 import type { AppRoute } from "../components/AppShell";
+import { FeatureContributionBars } from "../components/FeatureContributionBars";
 import { ParetoFrontChart } from "../components/ParetoFrontChart";
 import {
   formatActualEngine,
@@ -24,6 +25,8 @@ import {
   useBodyScrollLock,
   useEscapeKey,
 } from "../components/useEscapeKey";
+import { WhatIfSimulatorPanel } from "../components/WhatIfSimulatorPanel";
+import type { WhatIfSeed } from "../components/WhatIfSimulatorPanel";
 import { useProjectCache } from "../state/projectCache";
 
 interface ModelAndDesignPageProps {
@@ -194,6 +197,14 @@ export function ModelAndDesignPage({
   const [hoveredCandidateCode, setHoveredCandidateCode] = useState<string | null>(null);
   const [inspectedCode, setInspectedCode] = useState<string | null>(null);
 
+  // Side-by-side comparison (up to 2 candidates)
+  const [compareCodes, setCompareCodes] = useState<string[]>([]);
+  const [compareModalOpen, setCompareModalOpen] = useState<boolean>(false);
+
+  // Interactive What-If simulator panel
+  const [whatIfOpen, setWhatIfOpen] = useState<boolean>(false);
+  const [whatIfSeed, setWhatIfSeed] = useState<WhatIfSeed | null>(null);
+
   // Lab weigh-out calculator inside Candidate Inspector (grams)
   const [weighGramsStr, setWeighGramsStr] = useState<string>("1000");
 
@@ -266,6 +277,10 @@ export function ModelAndDesignPage({
 
   useEffect(() => {
     setInspectedCode(null);
+    setCompareCodes([]);
+    setCompareModalOpen(false);
+    setWhatIfOpen(false);
+    setWhatIfSeed(null);
     setParityExpanded(false);
     setNotice(null);
     setSelectedRetroRunId(null);
@@ -351,10 +366,40 @@ export function ModelAndDesignPage({
 
   const closeInspector = useCallback((): void => {
     setInspectedCode(null);
+    setCompareModalOpen(false);
   }, []);
 
-  useEscapeKey(inspectedCandidate !== null, closeInspector);
-  useBodyScrollLock(inspectedCandidate !== null);
+  useEscapeKey(inspectedCandidate !== null || compareModalOpen, closeInspector);
+  useBodyScrollLock(inspectedCandidate !== null || compareModalOpen);
+
+  const comparedCandidates = useMemo<OptimizationCandidateOut[]>(() => {
+    return compareCodes
+      .map((code) => candidates.find((c) => c.candidate_code === code))
+      .filter((c): c is OptimizationCandidateOut => c !== undefined);
+  }, [compareCodes, candidates]);
+
+  function toggleCompareCode(code: string): void {
+    setCompareCodes((prev) => {
+      if (prev.includes(code)) {
+        return prev.filter((item) => item !== code);
+      }
+      if (prev.length >= 2) {
+        return [prev[1], code];
+      }
+      return [...prev, code];
+    });
+  }
+
+  function handleOpenInWhatIf(cand: OptimizationCandidateOut): void {
+    setWhatIfSeed({
+      label: `Кандидат ${cand.candidate_code}`,
+      shares: { ...cand.ingredient_shares },
+      processParams: { ...cand.process_params },
+      nonce: Date.now(),
+    });
+    setWhatIfOpen(true);
+    setInspectedCode(null);
+  }
 
   const handleSelectCandidateCode = useCallback((code: string): void => {
     setInspectedCode(code);
@@ -527,6 +572,39 @@ export function ModelAndDesignPage({
         err instanceof ApiError
           ? err.detail
           : `Не удалось скачать ${format.toUpperCase()}.`,
+      );
+    } finally {
+      setDownloadingFormat(null);
+    }
+  }
+
+  async function handleDownloadBatchSheet(
+    cand: OptimizationCandidateOut,
+    batchMassG: number,
+  ): Promise<void> {
+    if (!optDetail) {
+      return;
+    }
+    const resolvedMass =
+      Number.isFinite(batchMassG) && batchMassG > 0 ? batchMassG : 1000;
+    setDownloadingFormat("batch-sheet");
+    setErrorMessage(null);
+    try {
+      const blob = await apiClient.downloadCandidateBatchSheet(
+        project.id,
+        optDetail.id,
+        cand.id,
+        resolvedMass,
+      );
+      triggerBlobDownload(
+        blob,
+        `batch_sheet_${cand.candidate_code}_${Math.round(resolvedMass)}g.xlsx`,
+      );
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.detail
+          : "Не удалось сформировать карту варки XLSX.",
       );
     } finally {
       setDownloadingFormat(null);
@@ -890,21 +968,21 @@ export function ModelAndDesignPage({
             <div className="trust-divider" aria-hidden="true" />
 
             <div className="trust-metric">
-              <span className="trust-label">Покрытие MAPIE 90%</span>
+              <span
+                className="trust-label"
+                title={
+                  retroDetail
+                    ? `Конформная калибровка интервала · движок: ${formatActualEngine(
+                        retroDetail.actual_engine,
+                        retroDetail.compute_backend,
+                      )}`
+                    : "Фактическая доля замеров, попавших в 90% доверительный интервал"
+                }
+              >
+                Надёжность интервала (цель 90%)
+              </span>
               <span className="trust-value">
                 {(activeRetroMetric.picp * 100).toFixed(1)}%
-              </span>
-            </div>
-
-            <div className="trust-divider" aria-hidden="true" />
-
-            <div className="trust-metric">
-              <span className="trust-label">Движок расчёта</span>
-              <span className="trust-value" style={{ fontSize: 13 }}>
-                {formatActualEngine(
-                  retroDetail.actual_engine,
-                  retroDetail.compute_backend,
-                )}
               </span>
             </div>
           </div>
@@ -952,6 +1030,12 @@ export function ModelAndDesignPage({
           <div className="surface-header">
             <div className="inline-row">
               <h2>Слепая проверка модели</h2>
+              <span className="count-muted">
+                {formatActualEngine(
+                  retroDetail.actual_engine,
+                  retroDetail.compute_backend,
+                )}
+              </span>
               {retroRuns.length > 1 && (
                 <select
                   aria-label="История проверок"
@@ -1012,7 +1096,7 @@ export function ModelAndDesignPage({
                         <th className="num">Факт</th>
                         <th className="num">Прогноз</th>
                         <th className="num">Ошибка</th>
-                        <th>OOD</th>
+                        <th title="Зона применимости модели">Зона</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1120,15 +1204,38 @@ export function ModelAndDesignPage({
           </select>
         </div>
 
-        <button
-          type="button"
-          className="btn-primary btn-sm"
-          disabled={runningOpt}
-          onClick={() => void handleRunOptimization()}
-        >
-          {runningOpt ? "Подбор рецептур…" : "Подобрать рецептуры"}
-        </button>
+        <div className="inline-row">
+          <button
+            type="button"
+            className={`btn-secondary btn-sm ${whatIfOpen ? "is-active" : ""}`}
+            onClick={() => setWhatIfOpen((prev) => !prev)}
+          >
+            {whatIfOpen ? "Скрыть «Что если»" : "Симулятор «Что если»"}
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={runningOpt}
+            onClick={() => void handleRunOptimization()}
+          >
+            {runningOpt ? "Подбор рецептур…" : "Подобрать рецептуры"}
+          </button>
+        </div>
       </div>
+
+      {/* INTERACTIVE WHAT-IF SIMULATOR */}
+      {whatIfOpen && (
+        <WhatIfSimulatorPanel
+          project={project}
+          ingredients={ingredients}
+          batches={batches}
+          targets={targets}
+          baselineBatch={baselineBatch}
+          ingredientNameMap={ingredientNameMap}
+          externalSeed={whatIfSeed}
+          onClose={() => setWhatIfOpen(false)}
+        />
+      )}
 
       {/* MAIN WORKSPACE: Pareto Front + Ranked Candidates Table */}
       {optDetail === null || candidates.length === 0 ? (
@@ -1178,21 +1285,43 @@ export function ModelAndDesignPage({
             <section className="surface" aria-label="Ранжированный список кандидатов">
               <div className="surface-header">
                 <h2>Кандидаты ({candidates.length})</h2>
-                <span className="muted" style={{ fontSize: 12 }}>
-                  Клик или ↑/↓ — открыть состав и дельту к базе
-                </span>
+                <div className="inline-row" style={{ gap: 6 }}>
+                  {compareCodes.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-xs"
+                        disabled={comparedCandidates.length !== 2}
+                        onClick={() => setCompareModalOpen(true)}
+                      >
+                        Сравнить ({comparedCandidates.length}/2)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => setCompareCodes([])}
+                      >
+                        Сбросить
+                      </button>
+                    </>
+                  )}
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    Клик или ↑/↓ — открыть состав
+                  </span>
+                </div>
               </div>
 
               <div className="table-scroll">
                 <table className="data-table candidates-table">
                   <thead>
                     <tr>
+                      <th className="compare-check-cell" aria-label="Выбор для сравнения" />
                       <th className="num">№</th>
                       <th>Код</th>
                       <th>ГОСТ/ТУ</th>
                       <th className="num">Себестоимость</th>
                       <th className="num">К базе</th>
-                      <th>OOD</th>
+                      <th title="Зона применимости модели">Зона</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1201,6 +1330,7 @@ export function ModelAndDesignPage({
                       const isSelected =
                         inspectedCode === cand.candidate_code ||
                         hoveredCandidateCode === cand.candidate_code;
+                      const isCompared = compareCodes.includes(cand.candidate_code);
                       const savings = cand.savings_rub_per_ton;
                       const savingsPct = cand.savings_pct;
                       const costDiffSign =
@@ -1223,6 +1353,17 @@ export function ModelAndDesignPage({
                           onMouseLeave={() => setHoveredCandidateCode(null)}
                           onClick={() => setInspectedCode(cand.candidate_code)}
                         >
+                          <td
+                            className="compare-check-cell"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              aria-label={`Выбрать ${cand.candidate_code} для сравнения`}
+                              checked={isCompared}
+                              onChange={() => toggleCompareCode(cand.candidate_code)}
+                            />
+                          </td>
                           <td className="num mono muted">{cand.rank}</td>
                           <td className="nowrap">
                             <div className="mono cell-primary nowrap">
@@ -1364,18 +1505,32 @@ export function ModelAndDesignPage({
                         Состав относительно базы
                         {baselineBatch ? ` (${baselineBatch.batch_code})` : ""}
                       </span>
-                      <label className="weigh-control">
-                        <span>Навеска, г</span>
-                        <input
-                          type="number"
-                          min={1}
-                          step={50}
-                          aria-label="Навеска для лаборатории, г"
-                          className="weigh-input mono"
-                          value={weighGramsStr}
-                          onChange={(e) => setWeighGramsStr(e.target.value)}
-                        />
-                      </label>
+                      <div className="inline-row" style={{ gap: 6 }}>
+                        <label className="weigh-control">
+                          <span>Навеска, г</span>
+                          <input
+                            type="number"
+                            min={1}
+                            step={50}
+                            aria-label="Навеска для лаборатории, г"
+                            className="weigh-input mono"
+                            value={weighGramsStr}
+                            onChange={(e) => setWeighGramsStr(e.target.value)}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-xs"
+                          disabled={downloadingFormat !== null || weighGrams <= 0}
+                          onClick={() =>
+                            void handleDownloadBatchSheet(inspectedCandidate, weighGrams)
+                          }
+                        >
+                          {downloadingFormat === "batch-sheet"
+                            ? "Формирование…"
+                            : "Карта варки (XLSX)"}
+                        </button>
+                      </div>
                     </div>
                     <div className="surface">
                       <table className="data-table">
@@ -1463,10 +1618,10 @@ export function ModelAndDesignPage({
                 </div>
               )}
 
-              {/* 2. Predicted properties with MAPIE 90% */}
+              {/* 2. Predicted properties with 90% interval */}
               <div className="inspector-section">
                 <div className="inspector-section-title">
-                  <span>Прогноз свойств (MAPIE 90%)</span>
+                  <span>Прогноз свойств (интервал 90%)</span>
                 </div>
                 <div className="surface">
                   <table className="data-table">
@@ -1474,7 +1629,7 @@ export function ModelAndDesignPage({
                       <tr>
                         <th>Показатель</th>
                         <th className="num">Прогноз</th>
-                        <th className="num">MAPIE 90%</th>
+                        <th className="num">Интервал 90%</th>
                         <th>Статус</th>
                       </tr>
                     </thead>
@@ -1509,6 +1664,13 @@ export function ModelAndDesignPage({
                   </table>
                 </div>
               </div>
+
+              {/* 2b. Per-ingredient explainability vs baseline */}
+              <FeatureContributionBars
+                contributionsByTarget={inspectedCandidate.feature_contributions}
+                ingredientNameMap={ingredientNameMap}
+                defaultTarget={primaryPropEffective}
+              />
 
               {/* 3. Active Learning Lab Feedback */}
               <div className="inspector-section">
@@ -1599,6 +1761,13 @@ export function ModelAndDesignPage({
             <div className="slide-over-footer">
               <button
                 type="button"
+                className="btn-primary btn-sm"
+                onClick={() => handleOpenInWhatIf(inspectedCandidate)}
+              >
+                Открыть в симуляторе
+              </button>
+              <button
+                type="button"
                 className="btn-secondary btn-sm"
                 disabled={downloadingFormat !== null}
                 onClick={() => void handleDownloadPassport("pdf")}
@@ -1615,6 +1784,246 @@ export function ModelAndDesignPage({
               </button>
             </div>
           </aside>
+        </div>
+      )}
+
+      {/* MODAL: Сравнение 2 кандидатов бок о бок */}
+      {compareModalOpen && comparedCandidates.length === 2 && (
+        <div
+          className="overlay-backdrop is-center"
+          role="presentation"
+          onClick={() => setCompareModalOpen(false)}
+        >
+          <div
+            className="modal-dialog modal-wide"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Сравнение двух кандидатов"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 className="mono">
+                Сравнение: {comparedCandidates[0].candidate_code} vs{" "}
+                {comparedCandidates[1].candidate_code}
+              </h2>
+              <button
+                type="button"
+                className="icon-close-btn"
+                aria-label="Закрыть сравнение"
+                onClick={() => setCompareModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {(() => {
+                const [cA, cB] = comparedCandidates;
+                const allIngCodes = Array.from(
+                  new Set([
+                    ...Object.keys(cA.ingredient_shares),
+                    ...Object.keys(cB.ingredient_shares),
+                  ]),
+                ).filter(
+                  (code) =>
+                    (cA.ingredient_shares[code] ?? 0) > 0.001 ||
+                    (cB.ingredient_shares[code] ?? 0) > 0.001,
+                );
+                const allProps = Array.from(
+                  new Set([
+                    ...Object.keys(cA.predictions),
+                    ...Object.keys(cB.predictions),
+                  ]),
+                );
+                const costDelta = cB.cost_per_ton_rub - cA.cost_per_ton_rub;
+                return (
+                  <div className="stack">
+                    <div className="surface">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Параметр</th>
+                            <th className="num mono">{cA.candidate_code}</th>
+                            <th className="num mono">{cB.candidate_code}</th>
+                            <th className="num">Разница (2 − 1)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td className="cell-primary">Себестоимость</td>
+                            <td className="num mono">
+                              {formatRub(cA.cost_per_ton_rub)}
+                            </td>
+                            <td className="num mono">
+                              {formatRub(cB.cost_per_ton_rub)}
+                            </td>
+                            <td
+                              className={`num mono ${
+                                costDelta < -1
+                                  ? "delta-pos"
+                                  : costDelta > 1
+                                    ? "delta-neg"
+                                    : "delta-zero"
+                              }`}
+                            >
+                              {costDelta > 0 ? "+" : costDelta < 0 ? "−" : ""}
+                              {Math.round(Math.abs(costDelta)).toLocaleString("ru-RU")}{" "}
+                              ₽/т
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="cell-primary">ГОСТ/ТУ</td>
+                            <td className="num">
+                              <GoalComplianceBadge
+                                status={overallCompliance(cA.compliance)}
+                                compact
+                              />
+                            </td>
+                            <td className="num">
+                              <GoalComplianceBadge
+                                status={overallCompliance(cB.compliance)}
+                                compact
+                              />
+                            </td>
+                            <td className="num muted">—</td>
+                          </tr>
+                          <tr>
+                            <td className="cell-primary">Зона применимости</td>
+                            <td className="num">
+                              <OodStatusBadge status={cA.ood_status} />
+                            </td>
+                            <td className="num">
+                              <OodStatusBadge status={cB.ood_status} />
+                            </td>
+                            <td className="num muted">—</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="inspector-section">
+                      <div className="inspector-section-title">Состав рецептур, %</div>
+                      <div className="surface">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Компонент</th>
+                              <th className="num mono">{cA.candidate_code}, %</th>
+                              <th className="num mono">{cB.candidate_code}, %</th>
+                              <th className="num">Δ, %</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {allIngCodes.map((code) => {
+                              const va = cA.ingredient_shares[code] ?? 0;
+                              const vb = cB.ingredient_shares[code] ?? 0;
+                              const diff = vb - va;
+                              return (
+                                <tr key={code}>
+                                  <td>
+                                    <div className="cell-primary">
+                                      {ingredientNameMap.get(code) ?? code}
+                                    </div>
+                                    <div className="cell-sub mono">{code}</div>
+                                  </td>
+                                  <td className="num mono">{formatNum(va, 2)}</td>
+                                  <td className="num mono">{formatNum(vb, 2)}</td>
+                                  <td
+                                    className={`num mono ${
+                                      diff > 0.05
+                                        ? "delta-pos"
+                                        : diff < -0.05
+                                          ? "delta-neg"
+                                          : "delta-zero"
+                                    }`}
+                                  >
+                                    {diff > 0.005 ? "+" : ""}
+                                    {formatNum(diff, 2)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <div className="inspector-section">
+                      <div className="inspector-section-title">
+                        Прогноз свойств (интервал 90%)
+                      </div>
+                      <div className="surface">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Показатель</th>
+                              <th className="num mono">{cA.candidate_code}</th>
+                              <th className="num mono">{cB.candidate_code}</th>
+                              <th className="num">Δ прогноза</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {allProps.map((prop) => {
+                              const ivA = cA.predictions[prop];
+                              const ivB = cB.predictions[prop];
+                              const dProp =
+                                ivA && ivB ? ivB.y_hat - ivA.y_hat : null;
+                              return (
+                                <tr key={prop}>
+                                  <td className="cell-primary">{prop}</td>
+                                  <td className="num mono">
+                                    {ivA ? (
+                                      <>
+                                        <div>{formatNum(ivA.y_hat, 2)}</div>
+                                        <div className="cell-sub">
+                                          [{formatNum(ivA.y_low, 2)};{" "}
+                                          {formatNum(ivA.y_high, 2)}]
+                                        </div>
+                                      </>
+                                    ) : (
+                                      "—"
+                                    )}
+                                  </td>
+                                  <td className="num mono">
+                                    {ivB ? (
+                                      <>
+                                        <div>{formatNum(ivB.y_hat, 2)}</div>
+                                        <div className="cell-sub">
+                                          [{formatNum(ivB.y_low, 2)};{" "}
+                                          {formatNum(ivB.y_high, 2)}]
+                                        </div>
+                                      </>
+                                    ) : (
+                                      "—"
+                                    )}
+                                  </td>
+                                  <td className="num mono">
+                                    {dProp !== null
+                                      ? `${dProp > 0 ? "+" : ""}${formatNum(dProp, 2)}`
+                                      : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => setCompareModalOpen(false)}
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

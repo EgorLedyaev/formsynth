@@ -33,6 +33,8 @@ import type {
   OptimizationRunSummaryOut,
   ProjectCreate,
   ProjectOut,
+  RatioConstraintCreate,
+  RatioConstraintOut,
   RefreshResponse,
   RetrotestRunAcceptedOut,
   RetrotestRunCreate,
@@ -45,6 +47,8 @@ import type {
   UploadCommitResponse,
   UploadPreviewOut,
   UserOut,
+  WhatIfPredictRequest,
+  WhatIfPredictResponse,
 } from "./types";
 
 const ACCESS_TOKEN_KEY = "formsynth_access_token";
@@ -454,6 +458,34 @@ export const apiClient = {
     );
   },
 
+  listRatioConstraints(projectId: string): Promise<RatioConstraintOut[]> {
+    return request<RatioConstraintOut[]>(
+      `/api/v1/projects/${projectId}/ratio-constraints`,
+    );
+  },
+
+  createRatioConstraint(
+    projectId: string,
+    payload: RatioConstraintCreate,
+  ): Promise<RatioConstraintOut> {
+    return request<RatioConstraintOut>(
+      `/api/v1/projects/${projectId}/ratio-constraints`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  deleteRatioConstraint(projectId: string, constraintId: string): Promise<void> {
+    return request<void>(
+      `/api/v1/projects/${projectId}/ratio-constraints/${constraintId}`,
+      {
+        method: "DELETE",
+      },
+    );
+  },
+
   listTargets(projectId: string): Promise<TargetSpecOut[]> {
     return request<TargetSpecOut[]>(`/api/v1/projects/${projectId}/targets`);
   },
@@ -629,6 +661,31 @@ export const apiClient = {
   ): Promise<Blob> {
     return requestBlob(
       `/api/v1/projects/${projectId}/optimizations/${runId}/passport?format=${format}`,
+    );
+  },
+
+  predictSingleFormulation(
+    projectId: string,
+    payload: WhatIfPredictRequest,
+  ): Promise<WhatIfPredictResponse> {
+    return request<WhatIfPredictResponse>(
+      `/api/v1/projects/${projectId}/optimizations/predict-single`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  downloadCandidateBatchSheet(
+    projectId: string,
+    runId: string,
+    candidateId: string,
+    batchMassG: number,
+  ): Promise<Blob> {
+    const mass = Number.isFinite(batchMassG) && batchMassG > 0 ? batchMassG : 1000;
+    return requestBlob(
+      `/api/v1/projects/${projectId}/optimizations/${runId}/candidates/${candidateId}/batch-sheet?batch_mass_g=${encodeURIComponent(String(mass))}`,
     );
   },
 

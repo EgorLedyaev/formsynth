@@ -37,6 +37,7 @@ from ml_core.molecules.cheminformatics import (
 )
 from ml_core.molecules.retrosynthesis import (
     BuildingBlockStock,
+    estimate_precursor_cost_rub_per_kg,
     get_building_block_stock,
     is_aizynthfinder_available,
     solve_retrosynthesis,
@@ -215,6 +216,7 @@ class _EvaluatedDraft:
     is_solved: bool = False
     synthesis_steps: int | None = None
     precursors: list[str] | None = None
+    precursor_cost_rub_per_kg: float | None = None
     route_tree: RetrosynthesisNode | None = None
     composite_score: float = 0.0
 
@@ -863,6 +865,11 @@ def generate_molecular_candidates(
         draft.is_solved = is_solved
         draft.synthesis_steps = steps
         draft.precursors = precursors
+        draft.precursor_cost_rub_per_kg = (
+            estimate_precursor_cost_rub_per_kg(precursors, stock=active_stock)
+            if is_solved
+            else None
+        )
         draft.route_tree = route_tree
 
         prop_lookup = {
@@ -914,6 +921,7 @@ def generate_molecular_candidates(
                 is_solved=draft.is_solved,
                 synthesis_steps=draft.synthesis_steps,
                 precursors=draft.precursors if draft.precursors is not None else [],
+                precursor_cost_rub_per_kg=draft.precursor_cost_rub_per_kg,
                 route_tree=draft.route_tree,
                 predicted_properties=draft.predicted_properties,
                 predicted_intervals={"logS": draft.logs_interval},

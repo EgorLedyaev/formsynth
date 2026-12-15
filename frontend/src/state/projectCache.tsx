@@ -18,6 +18,7 @@ import type {
   MolecularDesignRunSummaryOut,
   OptimizationRunDetailOut,
   OptimizationRunSummaryOut,
+  RatioConstraintOut,
   RetrotestRunDetailOut,
   RetrotestRunSummaryOut,
   TargetSpecOut,
@@ -36,6 +37,7 @@ export interface ProjectCacheEntry {
   ingredients: IngredientOut[] | null;
   forbiddenPairs: ForbiddenPairOut[] | null;
   groupConstraints: GroupConstraintOut[] | null;
+  ratioConstraints: RatioConstraintOut[] | null;
   targets: TargetSpecOut[] | null;
   retroRuns: RetrotestRunSummaryOut[] | null;
   retroDetails: Record<string, RetrotestRunDetailOut>;
@@ -51,6 +53,7 @@ const EMPTY_ENTRY: ProjectCacheEntry = {
   ingredients: null,
   forbiddenPairs: null,
   groupConstraints: null,
+  ratioConstraints: null,
   targets: null,
   retroRuns: null,
   retroDetails: {},
@@ -67,6 +70,7 @@ function makeEmptyEntry(): ProjectCacheEntry {
     ingredients: null,
     forbiddenPairs: null,
     groupConstraints: null,
+    ratioConstraints: null,
     targets: null,
     retroRuns: null,
     retroDetails: {},
@@ -86,6 +90,7 @@ function isScopeLoaded(entry: ProjectCacheEntry, scope: CacheScope): boolean {
         entry.ingredients !== null &&
         entry.forbiddenPairs !== null &&
         entry.groupConstraints !== null &&
+        entry.ratioConstraints !== null &&
         entry.targets !== null
       );
     case "retrotest":
@@ -189,6 +194,7 @@ export function ProjectCacheProvider({ children }: { children: ReactNode }) {
           next.ingredients = null;
           next.forbiddenPairs = null;
           next.groupConstraints = null;
+          next.ratioConstraints = null;
           next.targets = null;
         } else if (scope === "retrotest") {
           next.retroRuns = null;
@@ -229,18 +235,25 @@ export function ProjectCacheProvider({ children }: { children: ReactNode }) {
       }
 
       if (scope === "materials") {
-        const [ingredients, forbiddenPairs, groupConstraints, targets] =
-          await Promise.all([
-            apiClient.listIngredients(projectId),
-            apiClient.listForbiddenPairs(projectId),
-            apiClient.listGroupConstraints(projectId),
-            apiClient.listTargets(projectId),
-          ]);
+        const [
+          ingredients,
+          forbiddenPairs,
+          groupConstraints,
+          ratioConstraints,
+          targets,
+        ] = await Promise.all([
+          apiClient.listIngredients(projectId),
+          apiClient.listForbiddenPairs(projectId),
+          apiClient.listGroupConstraints(projectId),
+          apiClient.listRatioConstraints(projectId),
+          apiClient.listTargets(projectId),
+        ]);
         updateEntry(projectId, (prev) => ({
           ...prev,
           ingredients,
           forbiddenPairs,
           groupConstraints,
+          ratioConstraints,
           targets,
         }));
         return;

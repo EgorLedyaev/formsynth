@@ -26,6 +26,8 @@ interface ProjectStats {
   totalBatches: number;
   latestR2: number | null;
   hasOptimization: boolean;
+  bestSavingsRub: number | null;
+  bestSavingsPct: number | null;
 }
 
 function getVerticalLabel(code: string): string {
@@ -114,13 +116,16 @@ export function ProjectsPage({
               const sumR2 = latestSuccess.metrics.reduce((acc, m) => acc + m.r2, 0);
               latestR2 = sumR2 / latestSuccess.metrics.length;
             }
-            const hasOptimization = optimizations.some((o) => o.status === "SUCCEEDED");
+            const latestOpt = optimizations.find((o) => o.status === "SUCCEEDED") ?? null;
+            const hasOptimization = latestOpt !== null;
             return [
               project.id,
               {
                 totalBatches: summary.total_batches,
                 latestR2,
                 hasOptimization,
+                bestSavingsRub: latestOpt?.best_savings_rub_per_ton ?? null,
+                bestSavingsPct: latestOpt?.best_savings_pct ?? null,
               },
             ];
           } catch {
@@ -415,13 +420,38 @@ export function ProjectsPage({
                         {stats === undefined ? (
                           <span className="muted">—</span>
                         ) : stats.hasOptimization ? (
-                          <span className="status-tag is-ok">
-                            <span className="status-dot" aria-hidden="true" />
-                            Подбор готов
-                            {stats.latestR2 !== null
-                              ? ` · R² ${stats.latestR2.toFixed(2)}`
-                              : ""}
-                          </span>
+                          <div className="inline-row" style={{ gap: 6 }}>
+                            <span className="status-tag is-ok">
+                              <span className="status-dot" aria-hidden="true" />
+                              Подбор готов
+                              {stats.latestR2 !== null
+                                ? ` · R² ${stats.latestR2.toFixed(2)}`
+                                : ""}
+                            </span>
+                            {stats.bestSavingsRub !== null && (
+                              <span
+                                className={`project-savings-tag mono ${
+                                  stats.bestSavingsRub > 0
+                                    ? "delta-pos"
+                                    : stats.bestSavingsRub < 0
+                                      ? "delta-neg"
+                                      : "muted"
+                                }`}
+                                title="Лучшая найденная экономия к базовой рецептуре"
+                              >
+                                {stats.bestSavingsRub > 0 ? "−" : "+"}
+                                {Math.round(Math.abs(stats.bestSavingsRub)).toLocaleString(
+                                  "ru-RU",
+                                )}{" "}
+                                ₽/т
+                                {stats.bestSavingsPct !== null
+                                  ? ` (${stats.bestSavingsPct > 0 ? "−" : "+"}${Math.abs(
+                                      stats.bestSavingsPct,
+                                    ).toFixed(1)}%)`
+                                  : ""}
+                              </span>
+                            )}
+                          </div>
                         ) : stats.latestR2 !== null ? (
                           <span className="status-tag is-accent">
                             <span className="status-dot" aria-hidden="true" />

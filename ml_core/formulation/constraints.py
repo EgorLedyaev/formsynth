@@ -17,10 +17,13 @@ from ml_core.schemas.formulation import (
     GroupConstraintSchema,
     IngredientConstraintSchema,
     ProcessParamBoundsSchema,
+    RatioConstraintSchema,
 )
 
 _BOX_TOL = 1e-6
 _GROUP_TOL = 1e-5
+_RATIO_LIN_TOL = 1e-5
+_RATIO_VALIDATE_TOL = 1e-4
 _FORBIDDEN_TOL = 1e-6
 _PROC_TOL = 1e-6
 _EQ_TOL = 1e-9
@@ -38,6 +41,7 @@ def validate_candidate_constraints(
     ingredients: Sequence[IngredientConstraintSchema],
     forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
     group_constraints: Sequence[GroupConstraintSchema] = (),
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
     process_params: Mapping[str, float] | None = None,
     process_param_bounds: Sequence[ProcessParamBoundsSchema] = (),
     simplex_tol: float = 1e-3,
@@ -95,6 +99,29 @@ def validate_candidate_constraints(
                 f"'{pair.ingredient_b_code}' ({b_val:.4f}%) are both active."
             )
 
+    for rc in ratio_constraints:
+        num_val = float(shares.get(rc.numerator_code, 0.0))
+        den_val = float(shares.get(rc.denominator_code, 0.0))
+        if not (math.isfinite(num_val) and math.isfinite(den_val)):
+            continue
+        tol_rhs = _RATIO_VALIDATE_TOL * max(1.0, den_val)
+        if rc.max_ratio is not None and (num_val - rc.max_ratio * den_val) > tol_rhs:
+            ratio_str = (
+                f"{num_val / den_val:.4f}" if den_val > _EQ_TOL else f"{num_val:.4f}/0"
+            )
+            violations.append(
+                f"Ratio constraint '{rc.name}' violated: "
+                f"{rc.numerator_code}/{rc.denominator_code} = {ratio_str} > max {rc.max_ratio:.4f}."
+            )
+        if rc.min_ratio is not None and (rc.min_ratio * den_val - num_val) > tol_rhs:
+            ratio_str = (
+                f"{num_val / den_val:.4f}" if den_val > _EQ_TOL else f"{num_val:.4f}/0"
+            )
+            violations.append(
+                f"Ratio constraint '{rc.name}' violated: "
+                f"{rc.numerator_code}/{rc.denominator_code} = {ratio_str} < min {rc.min_ratio:.4f}."
+            )
+
     for bound in process_param_bounds:
         if process_params is None or bound.name not in process_params:
             violations.append(f"Missing process parameter '{bound.name}'.")
@@ -118,6 +145,7 @@ def validate_candidate_constraints(
 def _build_active_lp_matrices(
     active_ingredients: Sequence[IngredientConstraintSchema],
     group_constraints: Sequence[GroupConstraintSchema],
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64],
@@ -125,6 +153,8 @@ def _build_active_lp_matrices(
     NDArray[np.float64] | None,
     list[tuple[float, float]],
     list[tuple[NDArray[np.float64], float, float]],
+    list[tuple[NDArray[np.float64], float]],
+    list[NDArray[np.float64]],
 ]:
     """Build HiGHS LP matrices in reduced active-ingredient coordinates."""
     m = len(active_ingredients)
@@ -137,6 +167,8 @@ def _build_active_lp_matrices(
     a_ub_rows: list[NDArray[np.float64]] = []
     b_ub_vals: list[float] = []
     group_specs: list[tuple[NDArray[np.float64], float, float]] = []
+    ratio_ineq_specs: list[tuple[NDArray[np.float64], float]] = []
+    ratio_eq_rows: list[NDArray[np.float64]] = []
 
     for group in group_constraints:
         row = np.zeros(m, dtype=np.float64)
@@ -149,6 +181,39 @@ def _build_active_lp_matrices(
         b_ub_vals.append(-float(group.min_sum_pct))
         group_specs.append((row, float(group.min_sum_pct), float(group.max_sum_pct)))
 
+    for rc in ratio_constraints:
+        num_idx = idx_map.get(rc.numerator_code)
+        den_idx = idx_map.get(rc.denominator_code)
+        if num_idx is None and den_idx is None:
+            continue
+        is_exact_eq = (
+            rc.min_ratio is not None
+            and rc.max_ratio is not None
+            and abs(float(rc.max_ratio) - float(rc.min_ratio)) <= _EQ_TOL
+        )
+        if rc.max_ratio is not None:
+            u_row = np.zeros(m, dtype=np.float64)
+            if num_idx is not None:
+                u_row[num_idx] = 1.0
+            if den_idx is not None:
+                u_row[den_idx] = -float(rc.max_ratio)
+            a_ub_rows.append(u_row)
+            b_ub_vals.append(0.0)
+            if is_exact_eq:
+                ratio_eq_rows.append(u_row)
+            else:
+                ratio_ineq_specs.append((u_row, 0.0))
+        if rc.min_ratio is not None:
+            l_row = np.zeros(m, dtype=np.float64)
+            if num_idx is not None:
+                l_row[num_idx] = -1.0
+            if den_idx is not None:
+                l_row[den_idx] = float(rc.min_ratio)
+            a_ub_rows.append(l_row)
+            b_ub_vals.append(0.0)
+            if not is_exact_eq:
+                ratio_ineq_specs.append((l_row, 0.0))
+
     if a_ub_rows:
         a_ub: NDArray[np.float64] | None = np.vstack(a_ub_rows)
         b_ub: NDArray[np.float64] | None = np.asarray(b_ub_vals, dtype=np.float64)
@@ -156,7 +221,7 @@ def _build_active_lp_matrices(
         a_ub = None
         b_ub = None
 
-    return a_eq, b_eq, a_ub, b_ub, bounds, group_specs
+    return a_eq, b_eq, a_ub, b_ub, bounds, group_specs, ratio_ineq_specs, ratio_eq_rows
 
 
 def _solve_lp_point(
@@ -228,6 +293,7 @@ def enumerate_feasible_active_subsets(
     ingredients: Sequence[IngredientConstraintSchema],
     forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
     group_constraints: Sequence[GroupConstraintSchema] = (),
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
 ) -> list[tuple[str, ...]]:
     """Decompose forbidden pairs into LP-feasible maximal active ingredient subsets.
 
@@ -301,8 +367,8 @@ def enumerate_feasible_active_subsets(
             continue
 
         active_ings = [ing_by_code[code] for code in active_tuple]
-        a_eq, b_eq, a_ub, b_ub, bounds, _ = _build_active_lp_matrices(
-            active_ings, group_constraints
+        a_eq, b_eq, a_ub, b_ub, bounds, _, _, _ = _build_active_lp_matrices(
+            active_ings, group_constraints, ratio_constraints
         )
         probe = _solve_lp_point(
             np.zeros(len(active_ings), dtype=np.float64),
@@ -320,9 +386,11 @@ def enumerate_feasible_active_subsets(
         max_sum = sum(ing.max_pct for ing in ingredients)
         raise ComputeBackendError(
             "Infeasible formulation constraints: no active ingredient subset satisfies "
-            "sum(x_i)=100%, ingredient bounds, group constraints, and forbidden pairs "
+            "sum(x_i)=100%, ingredient bounds, group constraints, ratio constraints, "
+            "and forbidden pairs "
             f"(sum(min_pct)={min_sum:.3f}%, sum(max_pct)={max_sum:.3f}%, "
-            f"n_groups={len(group_constraints)}, n_forbidden_pairs={len(forbidden_pairs)})."
+            f"n_groups={len(group_constraints)}, n_ratios={len(ratio_constraints)}, "
+            f"n_forbidden_pairs={len(forbidden_pairs)})."
         )
 
     return feasible_subsets
@@ -333,6 +401,8 @@ def _is_active_point_feasible(
     lows: NDArray[np.float64],
     highs: NDArray[np.float64],
     group_specs: Sequence[tuple[NDArray[np.float64], float, float]],
+    ratio_ineq_specs: Sequence[tuple[NDArray[np.float64], float]] = (),
+    ratio_eq_rows: Sequence[NDArray[np.float64]] = (),
     *,
     tol: float = 1e-6,
 ) -> bool:
@@ -345,7 +415,10 @@ def _is_active_point_feasible(
         g_val = float(np.dot(row, z))
         if g_val < g_min - _GROUP_TOL or g_val > g_max + _GROUP_TOL:
             return False
-    return True
+    for row, rhs in ratio_ineq_specs:
+        if float(np.dot(row, z)) > rhs + _RATIO_LIN_TOL:
+            return False
+    return all(abs(float(np.dot(eq_row, z))) <= _RATIO_LIN_TOL for eq_row in ratio_eq_rows)
 
 
 def _l1_project_onto_polytope(
@@ -401,6 +474,7 @@ def _ray_bounds(
     highs: NDArray[np.float64],
     free_box_mask: NDArray[np.bool_],
     ineq_groups: Sequence[tuple[NDArray[np.float64], float, float]],
+    ratio_ineq_specs: Sequence[tuple[NDArray[np.float64], float]] = (),
 ) -> tuple[float, float]:
     """Compute exact analytical [t_min, t_max] along ray z + t * direction."""
     t_min = -math.inf
@@ -435,6 +509,17 @@ def _ray_bounds(
             t_min = max(t_min, hi_t)
             t_max = min(t_max, lo_t)
 
+    for row, rhs in ratio_ineq_specs:
+        slope = float(np.dot(row, direction))
+        if abs(slope) <= _RAY_SLOPE_EPS:
+            continue
+        cur = float(np.dot(row, z))
+        bound_t = (rhs - cur) / slope
+        if slope > 0.0:
+            t_max = min(t_max, bound_t)
+        else:
+            t_min = max(t_min, bound_t)
+
     if not math.isfinite(t_min) or not math.isfinite(t_max):
         return 0.0, 0.0
     return t_min, t_max
@@ -445,6 +530,8 @@ def _round_active_vector_exact(
     lows: NDArray[np.float64],
     highs: NDArray[np.float64],
     group_specs: Sequence[tuple[NDArray[np.float64], float, float]],
+    ratio_ineq_specs: Sequence[tuple[NDArray[np.float64], float]] = (),
+    ratio_eq_rows: Sequence[NDArray[np.float64]] = (),
 ) -> NDArray[np.float64]:
     """Round active shares to 4 decimals while preserving exact 100.0000% sum and bounds."""
     m = int(z.shape[0])
@@ -469,6 +556,10 @@ def _round_active_vector_exact(
                     if row[j] > 0.5:
                         g_sum = float(np.dot(row, r_cur))
                         slack_float = min(slack_float, g_max - g_sum)
+                for row, rhs in ratio_ineq_specs:
+                    coef = float(row[j])
+                    if coef > 1e-9:
+                        slack_float = min(slack_float, (rhs - float(np.dot(row, r_cur))) / coef)
                 slack_units = int(math.floor(slack_float * _ROUND_SCALE + 1e-9))
                 if slack_units > best_slack:
                     best_slack = slack_units
@@ -488,6 +579,10 @@ def _round_active_vector_exact(
                     if row[j] > 0.5:
                         g_sum = float(np.dot(row, r_cur))
                         slack_float = min(slack_float, g_sum - g_min)
+                for row, rhs in ratio_ineq_specs:
+                    coef = float(row[j])
+                    if coef < -1e-9:
+                        slack_float = min(slack_float, (rhs - float(np.dot(row, r_cur))) / (-coef))
                 slack_units = int(math.floor(slack_float * _ROUND_SCALE + 1e-9))
                 if slack_units > best_slack:
                     best_slack = slack_units
@@ -499,9 +594,9 @@ def _round_active_vector_exact(
             delta_units += step
 
     candidate = np.asarray(r_units.astype(np.float64) / _ROUND_SCALE, dtype=np.float64)
-    if _is_active_point_feasible(candidate, lows, highs, group_specs, tol=1e-6) and (
-        abs(float(np.sum(candidate)) - 100.0) <= 1e-4
-    ):
+    if _is_active_point_feasible(
+        candidate, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows, tol=1e-6
+    ) and (abs(float(np.sum(candidate)) - 100.0) <= 1e-4):
         return candidate
 
     # Fallback: preserve exact continuous LP/Hit-and-Run point clipped safely inside box bounds.
@@ -512,6 +607,7 @@ def _round_active_vector_exact(
 def _sample_single_active_polytope(
     active_ingredients: Sequence[IngredientConstraintSchema],
     group_constraints: Sequence[GroupConstraintSchema],
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
     *,
     historical_shares: Sequence[Mapping[str, float]],
     n_target: int,
@@ -526,8 +622,8 @@ def _sample_single_active_polytope(
         [float(ing.price_rub_per_kg) for ing in active_ingredients], dtype=np.float64
     )
 
-    a_eq, b_eq, a_ub, b_ub, bounds, group_specs = _build_active_lp_matrices(
-        active_ingredients, group_constraints
+    a_eq, b_eq, a_ub, b_ub, bounds, group_specs, ratio_ineq_specs, ratio_eq_rows = (
+        _build_active_lp_matrices(active_ingredients, group_constraints, ratio_constraints)
     )
 
     # 1. Collect LP vertices along cost, coordinate axes, and random directions.
@@ -568,6 +664,8 @@ def _sample_single_active_polytope(
             eq_rows.append(row)
         else:
             ineq_groups.append((row, g_min, g_max))
+    for r_eq in ratio_eq_rows:
+        eq_rows.append(r_eq)
 
     basis = null_space(np.vstack(eq_rows))
     eff_dim = int(basis.shape[1])
@@ -576,7 +674,14 @@ def _sample_single_active_polytope(
     raw_points.append((centroid, None))
 
     if eff_dim == 0 or float(np.max(np.ptp(vertex_arr, axis=0))) <= 1e-8:
-        return [(_round_active_vector_exact(centroid, lows, highs, group_specs), None)]
+        return [
+            (
+                _round_active_vector_exact(
+                    centroid, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows
+                ),
+                None,
+            )
+        ]
 
     # 3. Convex combinations of LP vertices (intensively cover cost & extreme trade-offs).
     n_conv = min(max(24, n_target // 6), len(vertices) * 4)
@@ -604,12 +709,14 @@ def _sample_single_active_polytope(
             h = historical_shares[orig_idx]
             vec = np.asarray([float(h.get(code, 0.0)) for code in active_codes], dtype=np.float64)
             anchor_vec: NDArray[np.float64] | None = None
-            if _is_active_point_feasible(vec, lows, highs, group_specs, tol=1e-5):
+            if _is_active_point_feasible(
+                vec, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows, tol=1e-5
+            ):
                 anchor_vec = vec
             else:
                 proj = _l1_project_onto_polytope(vec, a_eq, b_eq, a_ub, b_ub, bounds)
                 if proj is not None and _is_active_point_feasible(
-                    proj, lows, highs, group_specs, tol=1e-5
+                    proj, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows, tol=1e-5
                 ):
                     anchor_vec = proj
             if anchor_vec is not None:
@@ -645,7 +752,9 @@ def _sample_single_active_polytope(
                 if norm <= _RAY_SLOPE_EPS:
                     continue
                 d = d / norm
-                t_min, t_max = _ray_bounds(cur, d, lows, highs, free_box_mask, ineq_groups)
+                t_min, t_max = _ray_bounds(
+                    cur, d, lows, highs, free_box_mask, ineq_groups, ratio_ineq_specs
+                )
                 if t_max > t_min + 1e-12:
                     # Short local radius around historical neighborhood.
                     radius = float(rng.uniform(1.0, 8.0))
@@ -669,7 +778,9 @@ def _sample_single_active_polytope(
         if norm <= _RAY_SLOPE_EPS:
             continue
         d = d / norm
-        t_min, t_max = _ray_bounds(cur_z, d, lows, highs, free_box_mask, ineq_groups)
+        t_min, t_max = _ray_bounds(
+            cur_z, d, lows, highs, free_box_mask, ineq_groups, ratio_ineq_specs
+        )
         if t_max > t_min + 1e-12:
             step = float(rng.uniform(t_min, t_max))
             cur_z = cur_z + step * d
@@ -684,7 +795,12 @@ def _sample_single_active_polytope(
             raw_points.append((cur_z.copy(), None))
 
     rounded_points = [
-        (_round_active_vector_exact(pt, lows, highs, group_specs), anchor_idx)
+        (
+            _round_active_vector_exact(
+                pt, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows
+            ),
+            anchor_idx,
+        )
         for pt, anchor_idx in raw_points
     ]
     return rounded_points
@@ -694,6 +810,7 @@ def sample_feasible_formulations_with_anchors(
     ingredients: Sequence[IngredientConstraintSchema],
     forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
     group_constraints: Sequence[GroupConstraintSchema] = (),
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
     *,
     historical_shares: Sequence[Mapping[str, float]] = (),
     n_samples: int = 1600,
@@ -707,6 +824,7 @@ def sample_feasible_formulations_with_anchors(
         ingredients,
         forbidden_pairs,
         group_constraints,
+        ratio_constraints,
     )
     ing_by_code = {ing.canonical_code: ing for ing in ingredients}
     all_codes = [ing.canonical_code for ing in ingredients]
@@ -720,6 +838,7 @@ def sample_feasible_formulations_with_anchors(
         active_points = _sample_single_active_polytope(
             active_ings,
             group_constraints,
+            ratio_constraints,
             historical_shares=historical_shares,
             n_target=per_subset,
             rng=rng,
@@ -737,6 +856,7 @@ def sample_feasible_formulations_with_anchors(
                 ingredients=ingredients,
                 forbidden_pairs=forbidden_pairs,
                 group_constraints=group_constraints,
+                ratio_constraints=ratio_constraints,
                 simplex_tol=1e-4,
             )
             if violations:
@@ -774,6 +894,7 @@ def sample_feasible_formulations(
     ingredients: Sequence[IngredientConstraintSchema],
     forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
     group_constraints: Sequence[GroupConstraintSchema] = (),
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
     *,
     historical_shares: Sequence[Mapping[str, float]] = (),
     n_samples: int = 1600,
@@ -785,12 +906,14 @@ def sample_feasible_formulations(
     - ``abs(sum(x_i) - 100.0) <= 1e-3`` (and typically ``<= 1e-4``)
     - ``min_pct <= x_i <= max_pct`` for every ingredient
     - ``min_sum_pct <= sum(group) <= max_sum_pct`` for every group constraint
+    - ``min_ratio <= A / B <= max_ratio`` for every ratio constraint
     - no forbidden pair ever has both ingredients active (``> 0``)
     """
     paired = sample_feasible_formulations_with_anchors(
         ingredients,
         forbidden_pairs,
         group_constraints,
+        ratio_constraints,
         historical_shares=historical_shares,
         n_samples=n_samples,
         random_seed=random_seed,
@@ -977,6 +1100,7 @@ def refine_feasible_formulations(
     ingredients: Sequence[IngredientConstraintSchema],
     forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
     group_constraints: Sequence[GroupConstraintSchema] = (),
+    ratio_constraints: Sequence[RatioConstraintSchema] = (),
     resolved_proc_bounds: Mapping[str, tuple[float, float]] | None = None,
     n_samples: int = 600,
     step_radius_pct: float = 4.0,
@@ -990,6 +1114,7 @@ def refine_feasible_formulations(
     - ``abs(sum(x_i) - 100.0) <= 1e-4``
     - ``min_pct <= x_i <= max_pct``
     - ``min_sum_pct <= sum(group) <= max_sum_pct``
+    - ``min_ratio <= A / B <= max_ratio``
     - zero forbidden-pair violations (inactive ingredients stay strictly ``0.0``)
     - process parameters clipped strictly within ``resolved_proc_bounds``
     """
@@ -1000,6 +1125,7 @@ def refine_feasible_formulations(
         ingredients,
         forbidden_pairs,
         group_constraints,
+        ratio_constraints,
     )
     ing_by_code = {ing.canonical_code: ing for ing in ingredients}
     all_codes = [ing.canonical_code for ing in ingredients]
@@ -1070,8 +1196,8 @@ def refine_feasible_formulations(
         lows = np.asarray([float(ing.min_pct) for ing in active_ings], dtype=np.float64)
         highs = np.asarray([float(ing.max_pct) for ing in active_ings], dtype=np.float64)
 
-        a_eq, b_eq, a_ub, b_ub, bounds, group_specs = _build_active_lp_matrices(
-            active_ings, group_constraints
+        a_eq, b_eq, a_ub, b_ub, bounds, group_specs, ratio_ineq_specs, ratio_eq_rows = (
+            _build_active_lp_matrices(active_ings, group_constraints, ratio_constraints)
         )
 
         # Project any seed strictly inside P_k if numerical drift occurred.
@@ -1080,12 +1206,14 @@ def refine_feasible_formulations(
             vec = np.asarray(
                 [float(s_shares.get(code, 0.0)) for code in active_tuple], dtype=np.float64
             )
-            if _is_active_point_feasible(vec, lows, highs, group_specs, tol=1e-5):
+            if _is_active_point_feasible(
+                vec, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows, tol=1e-5
+            ):
                 feasible_seeds.append((vec, s_proc))
             else:
                 proj = _l1_project_onto_polytope(vec, a_eq, b_eq, a_ub, b_ub, bounds)
                 if proj is not None and _is_active_point_feasible(
-                    proj, lows, highs, group_specs, tol=1e-5
+                    proj, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows, tol=1e-5
                 ):
                     feasible_seeds.append((proj, s_proc))
 
@@ -1107,6 +1235,8 @@ def refine_feasible_formulations(
                 eq_rows.append(row)
             else:
                 ineq_groups.append((row, g_min, g_max))
+        for r_eq in ratio_eq_rows:
+            eq_rows.append(r_eq)
 
         basis = null_space(np.vstack(eq_rows))
         eff_dim = int(basis.shape[1])
@@ -1146,7 +1276,7 @@ def refine_feasible_formulations(
                         continue
                     d = d / norm
                     t_min, t_max = _ray_bounds(
-                        cand_vec, d, lows, highs, free_box_mask, ineq_groups
+                        cand_vec, d, lows, highs, free_box_mask, ineq_groups, ratio_ineq_specs
                     )
                     if t_max > t_min + 1e-12:
                         lo_step = max(t_min, -jitter_rad)
@@ -1157,7 +1287,9 @@ def refine_feasible_formulations(
                                 raw_step = float(rng.uniform(lo_step, hi_step))
                             cand_vec = cand_vec + raw_step * d
 
-            rounded = _round_active_vector_exact(cand_vec, lows, highs, group_specs)
+            rounded = _round_active_vector_exact(
+                cand_vec, lows, highs, group_specs, ratio_ineq_specs, ratio_eq_rows
+            )
             shares_out: dict[str, float] = {code: 0.0 for code in all_codes}
             for code, val in zip(active_tuple, rounded, strict=True):
                 shares_out[code] = float(val)
@@ -1167,6 +1299,7 @@ def refine_feasible_formulations(
                 ingredients=ingredients,
                 forbidden_pairs=forbidden_pairs,
                 group_constraints=group_constraints,
+                ratio_constraints=ratio_constraints,
                 process_params=cand_proc,
                 simplex_tol=1e-4,
             )

@@ -21,6 +21,8 @@ from app.api.schemas import (
     IngredientCsvImportOut,
     IngredientOut,
     IngredientUpdate,
+    RatioConstraintCreate,
+    RatioConstraintOut,
     TargetDirection,
     TargetSpecCreate,
     TargetSpecOut,
@@ -30,6 +32,7 @@ from app.db.models import (
     ForbiddenIngredientPair,
     Ingredient,
     IngredientGroupConstraint,
+    IngredientRatioConstraint,
     IngredientSynonym,
     Project,
     TargetSpec,
@@ -758,6 +761,141 @@ async def delete_group_constraint(
             detail="Group constraint not found.",
         )
     await session.delete(group)
+
+
+# --- Ratio Constraints (A / B in [min_ratio, max_ratio]) ---
+
+
+@router.get("/ratio-constraints", response_model=list[RatioConstraintOut])
+async def list_ratio_constraints(
+    project_id: UUID,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+) -> list[RatioConstraintOut]:
+    """List linear ingredient ratio constraints (A / B) for a project."""
+    await _ensure_project(session, tenant_id=current_user.tenant_id, project_id=project_id)
+    rows = list(
+        (
+            await session.execute(
+                select(IngredientRatioConstraint).where(
+                    IngredientRatioConstraint.project_id == project_id,
+                    IngredientRatioConstraint.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    ings = list(
+        (
+            await session.execute(
+                select(Ingredient).where(
+                    Ingredient.project_id == project_id,
+                    Ingredient.tenant_id == current_user.tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    code_by_id = {ing.id: ing.canonical_code for ing in ings}
+    return [
+        RatioConstraintOut(
+            id=row.id,
+            project_id=row.project_id,
+            name=row.name,
+            numerator_ingredient_id=row.numerator_ingredient_id,
+            denominator_ingredient_id=row.denominator_ingredient_id,
+            numerator_code=code_by_id.get(row.numerator_ingredient_id, ""),
+            denominator_code=code_by_id.get(row.denominator_ingredient_id, ""),
+            min_ratio=float(row.min_ratio) if row.min_ratio is not None else None,
+            max_ratio=float(row.max_ratio) if row.max_ratio is not None else None,
+        )
+        for row in rows
+    ]
+
+
+@router.post(
+    "/ratio-constraints",
+    response_model=RatioConstraintOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_ratio_constraint(
+    project_id: UUID,
+    payload: RatioConstraintCreate,
+    current_user: WriteUserDep,
+    session: TenantSessionDep,
+) -> RatioConstraintOut:
+    """Create a linear ingredient ratio constraint (A / B in [min_ratio, max_ratio])."""
+    await _ensure_project(session, tenant_id=current_user.tenant_id, project_id=project_id)
+    ings = list(
+        (
+            await session.execute(
+                select(Ingredient).where(
+                    Ingredient.project_id == project_id,
+                    Ingredient.tenant_id == current_user.tenant_id,
+                    Ingredient.id.in_(
+                        [payload.numerator_ingredient_id, payload.denominator_ingredient_id]
+                    ),
+                )
+            )
+        ).scalars()
+    )
+    if len(ings) != 2:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Both numerator and denominator ingredients must exist within this project.",
+        )
+
+    constraint = IngredientRatioConstraint(
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+        name=payload.name.strip(),
+        numerator_ingredient_id=payload.numerator_ingredient_id,
+        denominator_ingredient_id=payload.denominator_ingredient_id,
+        min_ratio=payload.min_ratio,
+        max_ratio=payload.max_ratio,
+    )
+    session.add(constraint)
+    await session.flush()
+
+    code_by_id = {ing.id: ing.canonical_code for ing in ings}
+    return RatioConstraintOut(
+        id=constraint.id,
+        project_id=constraint.project_id,
+        name=constraint.name,
+        numerator_ingredient_id=constraint.numerator_ingredient_id,
+        denominator_ingredient_id=constraint.denominator_ingredient_id,
+        numerator_code=code_by_id[payload.numerator_ingredient_id],
+        denominator_code=code_by_id[payload.denominator_ingredient_id],
+        min_ratio=float(constraint.min_ratio) if constraint.min_ratio is not None else None,
+        max_ratio=float(constraint.max_ratio) if constraint.max_ratio is not None else None,
+    )
+
+
+@router.delete(
+    "/ratio-constraints/{constraint_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_ratio_constraint(
+    project_id: UUID,
+    constraint_id: UUID,
+    current_user: WriteUserDep,
+    session: TenantSessionDep,
+) -> None:
+    """Delete an ingredient ratio constraint."""
+    await _ensure_project(session, tenant_id=current_user.tenant_id, project_id=project_id)
+    constraint = (
+        await session.execute(
+            select(IngredientRatioConstraint).where(
+                IngredientRatioConstraint.id == constraint_id,
+                IngredientRatioConstraint.project_id == project_id,
+                IngredientRatioConstraint.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if constraint is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ratio constraint not found.",
+        )
+    await session.delete(constraint)
 
 
 # --- Target Specs ---

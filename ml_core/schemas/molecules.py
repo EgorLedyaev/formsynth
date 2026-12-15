@@ -157,6 +157,7 @@ class MoleculeCandidate(BaseModel):
     is_solved: bool
     synthesis_steps: int | None = Field(default=None, ge=0)
     precursors: list[str] = Field(default_factory=list)
+    precursor_cost_rub_per_kg: float | None = Field(default=None, ge=0.0)
     route_tree: RetrosynthesisNode | None = None
     predicted_properties: dict[str, float] = Field(default_factory=dict)
     predicted_intervals: dict[str, ConformalInterval] = Field(default_factory=dict)

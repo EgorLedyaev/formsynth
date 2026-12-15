@@ -71,6 +71,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   const ingredients = entry.ingredients ?? [];
   const forbiddenPairs = entry.forbiddenPairs ?? [];
   const groupConstraints = entry.groupConstraints ?? [];
+  const ratioConstraints = entry.ratioConstraints ?? [];
   const targets = entry.targets ?? [];
   const isInitialCached = cache.hasScopes(project.id, ["materials"]);
 
@@ -106,6 +107,14 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   const [groupMax, setGroupMax] = useState<string>("100");
   const [groupSelectedIds, setGroupSelectedIds] = useState<string[]>([]);
   const [savingGroup, setSavingGroup] = useState<boolean>(false);
+
+  // Ratio constraint form (A / B in [min_ratio, max_ratio])
+  const [ratioName, setRatioName] = useState<string>("");
+  const [ratioNumId, setRatioNumId] = useState<string>("");
+  const [ratioDenId, setRatioDenId] = useState<string>("");
+  const [ratioMin, setRatioMin] = useState<string>("");
+  const [ratioMax, setRatioMax] = useState<string>("");
+  const [savingRatio, setSavingRatio] = useState<boolean>(false);
 
   // Targets form
   const [showAddTarget, setShowAddTarget] = useState<boolean>(false);
@@ -412,6 +421,80 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof ApiError ? err.detail : "Не удалось удалить группу.",
+      );
+    }
+  }
+
+  async function handleAddRatio(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    if (!ratioNumId || !ratioDenId || ratioNumId === ratioDenId) {
+      setErrorMessage("Выберите два разных компонента (числитель A и знаменатель B).");
+      return;
+    }
+    const minVal = parseOptionalNumber(ratioMin);
+    const maxVal = parseOptionalNumber(ratioMax);
+    if (minVal === null && maxVal === null) {
+      setErrorMessage("Укажите минимальное и/или максимальное отношение A / B.");
+      return;
+    }
+    if (
+      (minVal !== null && minVal < 0) ||
+      (maxVal !== null && maxVal < 0) ||
+      (minVal !== null && maxVal !== null && minVal > maxVal)
+    ) {
+      setErrorMessage("Проверьте границы соотношения (0 ≤ мин ≤ макс).");
+      return;
+    }
+    const numCode = ingredientCodeMap.get(ratioNumId) ?? "A";
+    const denCode = ingredientCodeMap.get(ratioDenId) ?? "B";
+    const resolvedName = ratioName.trim() || `${numCode} / ${denCode}`;
+
+    setSavingRatio(true);
+    setErrorMessage(null);
+    try {
+      const created = await apiClient.createRatioConstraint(project.id, {
+        name: resolvedName,
+        numerator_ingredient_id: ratioNumId,
+        denominator_ingredient_id: ratioDenId,
+        min_ratio: minVal,
+        max_ratio: maxVal,
+      });
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        ratioConstraints: [...(prev.ratioConstraints ?? []), created],
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
+      setRatioName("");
+      setRatioNumId("");
+      setRatioDenId("");
+      setRatioMin("");
+      setRatioMax("");
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.detail
+          : "Не удалось сохранить ограничение соотношения.",
+      );
+    } finally {
+      setSavingRatio(false);
+    }
+  }
+
+  async function handleDeleteRatio(constraintId: string): Promise<void> {
+    try {
+      await apiClient.deleteRatioConstraint(project.id, constraintId);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        ratioConstraints: (prev.ratioConstraints ?? []).filter(
+          (r) => r.id !== constraintId,
+        ),
+      }));
+      cache.invalidateScopes(project.id, ["optimization"]);
+    } catch (err: unknown) {
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.detail
+          : "Не удалось удалить ограничение соотношения.",
       );
     }
   }
@@ -1033,6 +1116,122 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
               )}
             </div>
           </details>
+
+          <section className="surface" aria-label="Соотношения компонентов">
+            <div className="surface-header">
+              <h3>Соотношения компонентов (A / B) ({ratioConstraints.length})</h3>
+            </div>
+            <div className="surface-body stack-sm">
+              {ingredients.length >= 2 && (
+                <form className="stack-sm" onSubmit={(e) => void handleAddRatio(e)}>
+                  <div className="inline-row">
+                    <select
+                      aria-label="Числитель A"
+                      className="select select-sm"
+                      style={{ width: 150 }}
+                      value={ratioNumId}
+                      onChange={(e) => setRatioNumId(e.target.value)}
+                    >
+                      <option value="">Числитель A…</option>
+                      {ingredients.map((i) => (
+                        <option key={i.id} value={i.id}>
+                          {i.canonical_code}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="muted">/</span>
+                    <select
+                      aria-label="Знаменатель B"
+                      className="select select-sm"
+                      style={{ width: 150 }}
+                      value={ratioDenId}
+                      onChange={(e) => setRatioDenId(e.target.value)}
+                    >
+                      <option value="">Знаменатель B…</option>
+                      {ingredients.map((i) => (
+                        <option key={i.id} value={i.id}>
+                          {i.canonical_code}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      style={{ width: 82 }}
+                      placeholder="Мин (0.4)"
+                      aria-label="Минимальное отношение A к B"
+                      value={ratioMin}
+                      onChange={(e) => setRatioMin(e.target.value)}
+                    />
+                    <span className="muted">–</span>
+                    <input
+                      type="text"
+                      className="input input-sm mono"
+                      style={{ width: 82 }}
+                      placeholder="Макс (1.2)"
+                      aria-label="Максимальное отношение A к B"
+                      value={ratioMax}
+                      onChange={(e) => setRatioMax(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="input input-sm"
+                      style={{ flex: 1, minWidth: 120 }}
+                      placeholder="Название (необяз.)"
+                      value={ratioName}
+                      onChange={(e) => setRatioName(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn-secondary btn-sm"
+                      disabled={savingRatio}
+                    >
+                      Добавить
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {ratioConstraints.length === 0 ? (
+                <div className="muted">
+                  Ограничений на соотношения (например, В/Ц или отвердитель/смола) не задано.
+                </div>
+              ) : (
+                <table className="data-table">
+                  <tbody>
+                    {ratioConstraints.map((rc) => {
+                      const rangeStr =
+                        rc.min_ratio !== null && rc.max_ratio !== null
+                          ? `${formatNum(rc.min_ratio, 2)}–${formatNum(rc.max_ratio, 2)}`
+                          : rc.min_ratio !== null
+                            ? `≥ ${formatNum(rc.min_ratio, 2)}`
+                            : rc.max_ratio !== null
+                              ? `≤ ${formatNum(rc.max_ratio, 2)}`
+                              : "—";
+                      return (
+                        <tr key={rc.id}>
+                          <td className="cell-primary">{rc.name}</td>
+                          <td className="mono secondary nowrap">
+                            {rc.numerator_code} / {rc.denominator_code}
+                          </td>
+                          <td className="num mono nowrap">{rangeStr}</td>
+                          <td className="num">
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              onClick={() => void handleDeleteRatio(rc.id)}
+                            >
+                              Удал.
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </section>
         </div>
 
         {/* RIGHT PANE (40%): GOST / TU Target Specs */}

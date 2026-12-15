@@ -20,6 +20,7 @@ RLS_TABLES: tuple[str, ...] = (
     "ingredient_synonyms",
     "forbidden_ingredient_pairs",
     "ingredient_group_constraints",
+    "ingredient_ratio_constraints",
     "target_specs",
     "process_param_definitions",
     "etl_uploads",

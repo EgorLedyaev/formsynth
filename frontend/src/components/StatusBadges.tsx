@@ -1,9 +1,11 @@
 import type {
   ComputeBackendMode,
+  EsolOodStatus,
   GoalComplianceStatus,
   JobStatus,
   OodStatus,
   TargetDirection,
+  WhatIfComplianceStatus,
 } from "../api/types";
 
 export function formatComputeBackend(
@@ -151,6 +153,87 @@ export function GoalComplianceBadge({
     <span className="status-tag is-warn">
       <span className="status-dot" aria-hidden="true" />
       {compact ? "Риск" : "Риск отклонения"}
+    </span>
+  );
+}
+
+export function WhatIfComplianceBadge({
+  status,
+}: {
+  status: WhatIfComplianceStatus;
+}) {
+  if (status === "PASS") {
+    return (
+      <span className="status-tag is-ok">
+        <span className="status-dot" aria-hidden="true" />
+        В допуске
+      </span>
+    );
+  }
+  if (status === "FAIL") {
+    return (
+      <span className="status-tag is-err">
+        <span className="status-dot" aria-hidden="true" />
+        Нарушение
+      </span>
+    );
+  }
+  return (
+    <span className="status-tag is-warn">
+      <span className="status-dot" aria-hidden="true" />
+      Риск
+    </span>
+  );
+}
+
+export function EsolOodBadge({
+  status,
+  maxTanimoto,
+  compact = false,
+}: {
+  status: EsolOodStatus | null | undefined;
+  maxTanimoto?: number | null;
+  compact?: boolean;
+}) {
+  if (!status) {
+    return <span className="muted">—</span>;
+  }
+  const simText =
+    maxTanimoto !== null && maxTanimoto !== undefined && Number.isFinite(maxTanimoto)
+      ? ` (${maxTanimoto.toFixed(2)})`
+      : "";
+  if (status === "IN_DOMAIN") {
+    return (
+      <span
+        className="status-tag is-ok"
+        title={`Сходство Tanimoto к обучающей выборке ESOL${simText}`}
+      >
+        <span className="status-dot" aria-hidden="true" />
+        {compact ? "В домене" : "В домене ESOL"}
+        {!compact && simText}
+      </span>
+    );
+  }
+  if (status === "BORDERLINE") {
+    return (
+      <span
+        className="status-tag is-warn"
+        title={`Пограничное сходство Tanimoto к выборке ESOL${simText}`}
+      >
+        <span className="status-dot" aria-hidden="true" />
+        {compact ? "Граница" : "Граница ESOL"}
+        {!compact && simText}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="status-tag is-err"
+      title={`Структура далеко от обучающей выборки ESOL${simText}: прогноз растворимости ориентировочный`}
+    >
+      <span className="status-dot" aria-hidden="true" />
+      {compact ? "Вне ESOL" : "Вне домена ESOL"}
+      {!compact && simText}
     </span>
   );
 }

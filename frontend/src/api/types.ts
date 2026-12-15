@@ -29,6 +29,8 @@ export type JobStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
 
 export type OodStatus = "IN_DOMAIN" | "BORDERLINE" | "OOD_HIGH_RISK";
 
+export type EsolOodStatus = "IN_DOMAIN" | "BORDERLINE" | "OUT_OF_DOMAIN";
+
 export type SplitMode = "kfold" | "time_split";
 
 export interface HealthResponse {
@@ -154,6 +156,26 @@ export interface GroupConstraintCreate {
   ingredient_ids?: string[];
   min_sum_pct: number;
   max_sum_pct: number;
+}
+
+export interface RatioConstraintOut {
+  id: string;
+  project_id: string;
+  name: string;
+  numerator_ingredient_id: string;
+  denominator_ingredient_id: string;
+  numerator_code: string;
+  denominator_code: string;
+  min_ratio: number | null;
+  max_ratio: number | null;
+}
+
+export interface RatioConstraintCreate {
+  name: string;
+  numerator_ingredient_id: string;
+  denominator_ingredient_id: string;
+  min_ratio?: number | null;
+  max_ratio?: number | null;
 }
 
 export interface TargetSpecOut {
@@ -413,6 +435,8 @@ export interface RetrotestRunDetailOut extends RetrotestRunSummaryOut {
 
 export type GoalComplianceStatus = "PASS" | "RISK";
 
+export type WhatIfComplianceStatus = "PASS" | "RISK" | "FAIL";
+
 export interface PredictionIntervalOut {
   y_hat: number;
   y_low: number;
@@ -455,6 +479,7 @@ export interface OptimizationCandidateOut {
   ood_status: OodStatus;
   ood_distance: number;
   feedback_batch_id: string | null;
+  feature_contributions?: Record<string, Record<string, number>>;
 }
 
 export interface ParetoPointOut {
@@ -484,9 +509,39 @@ export interface OptimizationRunSummaryOut {
   n_training_samples: number;
   candidate_count: number;
   feedback_count: number;
+  best_savings_rub_per_ton?: number | null;
+  best_savings_pct?: number | null;
   error_message: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface WhatIfPredictRequest {
+  ingredient_shares: Record<string, number>;
+  process_params?: Record<string, number>;
+  baseline_batch_id?: string | null;
+  alpha?: number;
+}
+
+export interface WhatIfPropertyPredictionOut {
+  y_hat: number;
+  y_low: number;
+  y_high: number;
+  alpha: number;
+  status: WhatIfComplianceStatus;
+}
+
+export interface WhatIfPredictResponse {
+  predictions: Record<string, WhatIfPropertyPredictionOut>;
+  cost_per_ton_rub: number;
+  savings_vs_baseline_rub: number | null;
+  savings_pct?: number | null;
+  ood_status: OodStatus;
+  ood_distance: number;
+  constraint_violations: string[];
+  feature_contributions: Record<string, Record<string, number>>;
+  actual_engine: string;
+  cache_hit: boolean;
 }
 
 export interface OptimizationRunDetailOut extends OptimizationRunSummaryOut {
@@ -647,6 +702,8 @@ export interface MoleculeValidateResponse {
   brenk_alerts: string[];
   tanimoto_to_reference: number | null;
   max_tanimoto_excluded: number | null;
+  max_tanimoto_esol?: number | null;
+  esol_ood_status?: EsolOodStatus | null;
   predicted_properties: Record<string, ConformalInterval>;
 }
 
@@ -702,10 +759,13 @@ export interface MolecularCandidateOut {
   brenk_alerts: string[];
   tanimoto_to_seed: number | null;
   max_tanimoto_excluded: number | null;
+  max_tanimoto_esol?: number | null;
+  esol_ood_status?: EsolOodStatus | null;
   novelty_passed: boolean;
   is_solved: boolean;
   synthesis_steps: number | null;
   precursors: string[];
+  precursor_cost_rub_per_kg?: number | null;
   route_tree: RetrosynthesisNode | null;
   composite_score: number;
   created_at: string;

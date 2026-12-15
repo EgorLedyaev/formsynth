@@ -35,6 +35,33 @@ def _supports_member_std(estimator: Any) -> bool:
     return callable(getattr(terminal, "predict_member_std", None))
 
 
+def _predict_estimator_with_std(
+    fitted_estimator: Any,
+    x_arr: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute point predictions and epistemic std in one pass through Pipeline transformers."""
+    if hasattr(fitted_estimator, "steps") and len(fitted_estimator.steps) >= 1:
+        x_transformed: Any = x_arr
+        for _, transformer in fitted_estimator.steps[:-1]:
+            if transformer is not None and transformer != "passthrough":
+                x_transformed = transformer.transform(x_transformed)
+        terminal = fitted_estimator.steps[-1][1]
+    else:
+        x_transformed = x_arr
+        terminal = fitted_estimator
+
+    if callable(getattr(terminal, "predict_with_std", None)):
+        pred_vals, std_vals = terminal.predict_with_std(x_transformed)
+    else:
+        pred_vals = terminal.predict(x_transformed)
+        std_vals = terminal.predict_member_std(x_transformed)
+
+    return (
+        np.asarray(pred_vals, dtype=np.float64).reshape(-1),
+        np.clip(np.asarray(std_vals, dtype=np.float64).reshape(-1), 0.0, None),
+    )
+
+
 def _predict_estimator_member_std(
     fitted_estimator: Any,
     x_arr: NDArray[np.float64],
@@ -322,10 +349,8 @@ class MapieConformalPredictor:
             fold_sigmas = np.empty((n_folds, n_queries), dtype=np.float64)
 
             for fold_idx, fold_model in enumerate(self._cv_fold_models):
-                fold_preds[fold_idx] = np.asarray(
-                    fold_model.predict(x_arr), dtype=np.float64
-                ).reshape(-1)
-                raw_std = _predict_estimator_member_std(fold_model, x_arr)
+                f_pred, raw_std = _predict_estimator_with_std(fold_model, x_arr)
+                fold_preds[fold_idx] = f_pred
                 fold_sigmas[fold_idx] = self._compute_sigma(raw_std, self._sigma_floor)
 
             y_hat = np.mean(fold_preds, axis=0)
@@ -389,3 +414,30 @@ class MapieConformalPredictor:
             )
 
         return y_hat, y_low, y_high
+
+    def predict_point(self, X_test: ArrayLike) -> NDArray[np.float64]:
+        """Fast point-only prediction matching ``predict_interval`` without std overhead."""
+        if not self._is_fitted:
+            raise RuntimeError("MapieConformalPredictor must be fitted before calling predict.")
+
+        x_arr = np.asarray(X_test, dtype=np.float64)
+        if x_arr.ndim == 1:
+            x_arr = x_arr.reshape(1, -1)
+
+        if self._cv_fold_models:
+            n_folds = len(self._cv_fold_models)
+            n_queries = int(x_arr.shape[0])
+            fold_preds = np.empty((n_folds, n_queries), dtype=np.float64)
+            for fold_idx, fold_model in enumerate(self._cv_fold_models):
+                fold_preds[fold_idx] = np.asarray(
+                    fold_model.predict(x_arr), dtype=np.float64
+                ).reshape(-1)
+            y_hat = np.mean(fold_preds, axis=0)
+        elif self._mapie_model is not None:
+            y_hat = np.asarray(self._mapie_model.predict(x_arr), dtype=np.float64).reshape(-1)
+        else:
+            y_hat = np.asarray(self._fallback_model.predict(x_arr), dtype=np.float64).reshape(-1)
+
+        if self.lower_bound is not None:
+            y_hat = np.maximum(y_hat, float(self.lower_bound))
+        return np.asarray(y_hat, dtype=np.float64).reshape(-1)

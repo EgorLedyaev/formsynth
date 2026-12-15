@@ -255,6 +255,96 @@ _FGI_TEMPLATE_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# Explicit template specificity priority (lower number = more specific industrial motif).
+# Ensures specialized disconnections (e.g., glycidyl ether, betaine, amidoamine, heterocycles)
+# always outrank generic ether/amide/alkylation templates on ties in solved status, steps & cost.
+_TEMPLATE_SPECIFICITY_PRIORITY: dict[str, int] = {
+    # Tier 0: Highly specialized industrial motifs & named heterocycle syntheses
+    "Glycidyl ether synthesis (epichlorohydrin)": 0,
+    "Carboxymethyl betaine disconnection (chloroacetic acid)": 0,
+    "Sulfobetaine disconnection (1,3-propanesultone)": 0,
+    "Amidoamine disconnection (fatty acid + diamine)": 0,
+    "Quaternary ammonium N-benzylation disconnection": 0,
+    "Quaternary ammonium N-alkylation disconnection": 0,
+    "Ethoxylation disconnection (ethylene oxide)": 0,
+    "Ethoxylate ether cleavage": 0,
+    "Propoxylate ether cleavage": 0,
+    "Epoxide ring opening by amine": 0,
+    "Epoxide ring opening by alcohol/phenol": 0,
+    "Benzimidazole synthesis (o-phenylenediamine + acid)": 0,
+    "1,2,3-Triazole synthesis (CuAAC azide + alkyne)": 0,
+    "Thiazole synthesis (Hantzsch: thioamide + alpha-haloketone)": 0,
+    "N-Substituted pyrazole synthesis (Knorr: 1,3-diketone + hydrazine)": 0,
+    "Pyrazole synthesis (1,3-diketone + hydrazine)": 0,
+    "Alpha-aryl propionic acid disconnection": 0,
+    "Aza-Michael addition disconnection": 0,
+    # Tier 1: Dedicated functional-group & coupling templates
+    "Sulfate ester hydrolysis": 1,
+    "Anionic sulfate ester hydrolysis": 1,
+    "Alkanesulfonate disconnection (chlorosulfonation)": 1,
+    "Aromatic sulfonation disconnection": 1,
+    "Phosphate ester hydrolysis": 1,
+    "Phosphonate ester hydrolysis": 1,
+    "Urea disconnection (isocyanate + amine)": 1,
+    "Urea disconnection (carbamoyl chloride + amine)": 1,
+    "Carbamate disconnection (isocyanate + alcohol)": 1,
+    "Carbamate disconnection (chloroformate + amine)": 1,
+    "Sulfonamide disconnection (sulfonic acid + amine)": 1,
+    "Sulfonamide disconnection (sulfonyl chloride + amine)": 1,
+    "Sulfonate ester hydrolysis": 1,
+    "Imine condensation disconnection": 1,
+    "Suzuki-Miyaura cross-coupling": 1,
+    "Buchwald-Hartwig C-N cross-coupling": 1,
+    "Friedel-Crafts aromatic acylation": 1,
+    "Aromatic tert-butylation (Friedel-Crafts)": 1,
+    "Carboxylic ester hydrolysis": 1,
+    "Transesterification (methyl ester + alcohol)": 1,
+    "Amide bond disconnection (acid + amine)": 1,
+    "Acyl chloride amidation disconnection": 1,
+    # Tier 2: Generic ether cleavage & amine alkylation
+    "Aryl-alkyl ether cleavage (Williamson, alcohol)": 2,
+    "Aryl-alkyl ether cleavage (Williamson, halide)": 2,
+    "Aliphatic ether cleavage (Williamson, alcohol)": 2,
+    "Reductive amination (aldehyde + amine)": 2,
+    "Amine N-alkylation disconnection (alkyl/alpha-halo)": 2,
+    # Tier 3: Functional Group Interconversions (stock-gated)
+    "Nitro group reduction (FGI)": 3,
+    "Nitrile reduction to primary amine (FGI)": 3,
+    "Nitrile hydrolysis to carboxylic acid (FGI)": 3,
+}
+
+
+def _template_specificity(rxn_name: str, *, is_brics: bool = False) -> int:
+    """Return specificity tier (0 = most specific industrial template, 4 = BRICS fallback)."""
+    if is_brics:
+        return 4
+    return _TEMPLATE_SPECIFICITY_PRIORITY.get(rxn_name, 2)
+
+
+def estimate_precursor_cost_rub_per_kg(
+    precursors: list[str],
+    *,
+    stock: BuildingBlockStock | None = None,
+) -> float | None:
+    """Estimate total catalog cost (RUB/kg) of leaf precursors present in local stock."""
+    if not precursors:
+        return None
+    active_stock = stock if stock is not None else get_building_block_stock()
+    total = 0.0
+    matched = 0
+    for smi in precursors:
+        try:
+            _, can, ik = parse_and_canonicalize(smi)
+        except ValueError:
+            continue
+        rec = active_stock.lookup(can, ik)
+        if rec is not None and rec.price_rub_per_kg > 0.0:
+            total += float(rec.price_rub_per_kg)
+            matched += 1
+    if matched == 0:
+        return None
+    return round(total, 2)
+
 _SALT_NEUTRALIZATION_RULES: tuple[str, ...] = (
     "[O-:1][S:2](=[O:3])(=[O:4])>>[O+0H:1][S:2](=[O:3])(=[O:4])",
     "[O-:1][C:2](=[O:3])>>[O+0H:1][C:2](=[O:3])",
@@ -544,8 +634,8 @@ def _count_reaction_steps(node: RetrosynthesisNode) -> int:
 def _rank_proposal_priority(
     proposal: tuple[str, list[tuple[RDKitMol, str, str]], bool],
     stock: BuildingBlockStock,
-) -> tuple[int, int, int, float, str]:
-    """Sort proposals so immediate all-in-stock cheap named templates are explored first."""
+) -> tuple[int, int, int, int, float, str]:
+    """Sort proposals so immediate all-in-stock specialized cheap named templates go first."""
     rxn_name, children, is_brics = proposal
     n_missing = 0
     known_cost = 0.0
@@ -555,7 +645,15 @@ def _rank_proposal_priority(
             n_missing += 1
         else:
             known_cost += rec.price_rub_per_kg
-    return (1 if is_brics else 0, n_missing, len(children), round(known_cost, 2), rxn_name)
+    spec_rank = _template_specificity(rxn_name, is_brics=is_brics)
+    return (
+        1 if is_brics else 0,
+        n_missing,
+        spec_rank,
+        len(children),
+        round(known_cost, 2),
+        rxn_name,
+    )
 
 
 def is_aizynthfinder_available() -> bool:
@@ -589,8 +687,10 @@ def solve_retrosynthesis(
     mol, canonical_smiles, inchikey = parse_and_canonicalize(smiles)
 
     active_stock = stock if stock is not None else get_building_block_stock()
-    # memo[(ik, depth)] = (solved, brics_steps, total_steps, precursor_cost, solved_leaves, node)
-    memo: dict[tuple[str, int], tuple[bool, int, int, float, int, RetrosynthesisNode]] = {}
+    # memo[(ik, depth)] = (solved, brics, steps, cost, spec_sum, solved_leaves, node)
+    memo: dict[
+        tuple[str, int], tuple[bool, int, int, float, int, int, RetrosynthesisNode]
+    ] = {}
 
     def _search(
         curr_mol: RDKitMol,
@@ -598,8 +698,8 @@ def solve_retrosynthesis(
         curr_ik: str,
         depth: int,
         visited: frozenset[str],
-    ) -> tuple[bool, int, int, float, int, RetrosynthesisNode, bool]:
-        """Return ``(solved, brics_steps, steps, cost, solved_leaves, node, hit_cycle)``."""
+    ) -> tuple[bool, int, int, float, int, int, RetrosynthesisNode, bool]:
+        """Return ``(solved, brics, steps, cost, spec_sum, solved_leaves, node, hit_cycle)``."""
         stock_hit = active_stock.lookup(curr_smiles, curr_ik)
         if stock_hit is not None:
             leaf = RetrosynthesisNode(
@@ -611,12 +711,12 @@ def solve_retrosynthesis(
                 depth=depth,
                 children=[],
             )
-            return True, 0, 0, stock_hit.price_rub_per_kg, 1, leaf, False
+            return True, 0, 0, stock_hit.price_rub_per_kg, 0, 1, leaf, False
 
         cache_key = (curr_ik, depth)
         if cache_key in memo:
-            c_solved, c_brics, c_steps, c_cost, c_leaves, c_node = memo[cache_key]
-            return c_solved, c_brics, c_steps, c_cost, c_leaves, c_node, False
+            c_solved, c_brics, c_steps, c_cost, c_spec, c_leaves, c_node = memo[cache_key]
+            return c_solved, c_brics, c_steps, c_cost, c_spec, c_leaves, c_node, False
 
         if depth >= max_depth:
             unsolved_leaf = RetrosynthesisNode(
@@ -628,9 +728,9 @@ def solve_retrosynthesis(
                 depth=depth,
                 children=[],
             )
-            result = (False, 999, 999, _UNKNOWN_COST, 0, unsolved_leaf)
+            result = (False, 999, 999, _UNKNOWN_COST, 999, 0, unsolved_leaf)
             memo[cache_key] = result
-            return False, 999, 999, _UNKNOWN_COST, 0, unsolved_leaf, False
+            return False, 999, 999, _UNKNOWN_COST, 999, 0, unsolved_leaf, False
 
         parent_heavy = int(curr_mol.GetNumHeavyAtoms())
         next_visited = visited | {curr_ik}
@@ -643,8 +743,8 @@ def solve_retrosynthesis(
             named_proposals.sort(key=lambda p: _rank_proposal_priority(p, active_stock))
             proposals = named_proposals[:_MAX_PROPOSALS_PER_NODE]
 
-        best_solved: tuple[int, int, float, int, RetrosynthesisNode] | None = None
-        best_partial: tuple[int, int, int, RetrosynthesisNode] | None = None
+        best_solved: tuple[int, int, float, int, int, RetrosynthesisNode] | None = None
+        best_partial: tuple[int, int, int, int, RetrosynthesisNode] | None = None
         hit_cycle = False
 
         def _evaluate_proposals(
@@ -658,7 +758,7 @@ def solve_retrosynthesis(
                     continue
 
                 # Branch-and-bound pruning: once we have a 1-step named SMARTS solution,
-                # only evaluate other 1-step all-in-stock named proposals to compare cost.
+                # only evaluate other 1-step all-in-stock named proposals (cost/specificity).
                 if best_solved is not None and best_solved[0] == 0 and best_solved[1] == 1:
                     if is_brics:
                         continue
@@ -670,6 +770,7 @@ def solve_retrosynthesis(
                 total_brics = 1 if is_brics else 0
                 total_steps = 1
                 total_cost = 0.0
+                total_spec = _template_specificity(rxn_name, is_brics=is_brics)
                 solved_leaves = 0
 
                 for c_mol, c_smi, c_ik in child_tuples:
@@ -678,6 +779,7 @@ def solve_retrosynthesis(
                         c_brics,
                         c_steps,
                         c_cost,
+                        c_spec,
                         c_leaves,
                         c_node,
                         c_hit_cycle,
@@ -698,6 +800,7 @@ def solve_retrosynthesis(
                         total_brics += c_brics
                         total_steps += c_steps
                         total_cost += c_cost
+                        total_spec += c_spec
 
                 node = RetrosynthesisNode(
                     smiles=curr_smiles,
@@ -710,22 +813,36 @@ def solve_retrosynthesis(
                 )
 
                 if all_children_solved:
-                    cand_rank = (total_brics, total_steps, round(total_cost, 2), len(child_nodes))
-                    if best_solved is None or cand_rank < best_solved[:4]:
+                    cand_rank = (
+                        total_brics,
+                        total_steps,
+                        round(total_cost, 2),
+                        total_spec,
+                        len(child_nodes),
+                    )
+                    if best_solved is None or cand_rank < best_solved[:5]:
                         best_solved = (
                             total_brics,
                             total_steps,
                             round(total_cost, 2),
+                            total_spec,
                             len(child_nodes),
                             node,
                         )
                 else:
-                    partial_rank = (-solved_leaves, 1 if is_brics else 0, len(child_nodes))
-                    if best_partial is None or partial_rank < best_partial[:3]:
+                    step_spec = _template_specificity(rxn_name, is_brics=is_brics)
+                    partial_rank = (
+                        -solved_leaves,
+                        1 if is_brics else 0,
+                        step_spec,
+                        len(child_nodes),
+                    )
+                    if best_partial is None or partial_rank < best_partial[:4]:
                         best_partial = (
                             partial_rank[0],
                             partial_rank[1],
                             partial_rank[2],
+                            partial_rank[3],
                             node,
                         )
 
@@ -738,13 +855,14 @@ def solve_retrosynthesis(
                 _evaluate_proposals(brics_proposals)
 
         if best_solved is not None:
-            b_brics, _b_steps, b_cost, _n_ch, solved_node = best_solved
+            b_brics, _b_steps, b_cost, b_spec, _n_ch, solved_node = best_solved
             steps_count = _count_reaction_steps(solved_node)
             final_res = (
                 True,
                 b_brics,
                 steps_count,
                 b_cost,
+                b_spec,
                 len(_collect_leaf_precursors(solved_node)),
                 solved_node,
             )
@@ -757,12 +875,21 @@ def solve_retrosynthesis(
                 final_res[3],
                 final_res[4],
                 final_res[5],
+                final_res[6],
                 hit_cycle,
             )
 
         if best_partial is not None:
-            partial_node = best_partial[3]
-            partial_res = (False, 999, 999, _UNKNOWN_COST, -best_partial[0], partial_node)
+            partial_node = best_partial[4]
+            partial_res = (
+                False,
+                999,
+                999,
+                _UNKNOWN_COST,
+                999,
+                -best_partial[0],
+                partial_node,
+            )
             if not hit_cycle:
                 memo[cache_key] = partial_res
             return (
@@ -772,6 +899,7 @@ def solve_retrosynthesis(
                 partial_res[3],
                 partial_res[4],
                 partial_res[5],
+                partial_res[6],
                 hit_cycle,
             )
 
@@ -784,7 +912,7 @@ def solve_retrosynthesis(
             depth=depth,
             children=[],
         )
-        dead_res = (False, 999, 999, _UNKNOWN_COST, 0, dead_end)
+        dead_res = (False, 999, 999, _UNKNOWN_COST, 999, 0, dead_end)
         if not hit_cycle:
             memo[cache_key] = dead_res
         return (
@@ -794,10 +922,11 @@ def solve_retrosynthesis(
             dead_res[3],
             dead_res[4],
             dead_res[5],
+            dead_res[6],
             hit_cycle,
         )
 
-    is_solved, _brics, steps, _cost, _, root_node, _ = _search(
+    is_solved, _brics, steps, _cost, _spec, _, root_node, _ = _search(
         mol,
         canonical_smiles,
         inchikey,

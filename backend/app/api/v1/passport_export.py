@@ -24,7 +24,11 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from app.api.schemas import OptimizationRunDetailOut, ParetoPointOut
+from app.api.schemas import (
+    OptimizationCandidateOut,
+    OptimizationRunDetailOut,
+    ParetoPointOut,
+)
 from app.api.v1.retrotest_export import (
     _CYRILLIC_TRANSLIT,
     _discover_local_unicode_font,
@@ -1245,3 +1249,227 @@ def build_passport_pdf(
         )
 
     return bytes(pdf.output())
+
+
+def build_batch_sheet_xlsx(
+    *,
+    project_name: str,
+    vertical: str,
+    iteration_number: int,
+    candidate: OptimizationCandidateOut,
+    ingredients: Sequence[PassportIngredientSpec],
+    targets: Sequence[PassportTargetSpec],
+    batch_mass_g: float = 1000.0,
+) -> bytes:
+    """Build a printable single-candidate Lab Batch Sheet XLSX with live gram/kg formulas."""
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Карта_варки"
+
+    ing_by_code = {ing.canonical_code: ing for ing in ingredients}
+    target_by_name = {t.property_name: t for t in targets}
+
+    ws.cell(
+        row=1,
+        column=1,
+        value=_safe_excel_text(
+            f"ФормСинтез — Карта лабораторной варки ({candidate.candidate_code})"
+        ),
+    ).font = _TITLE_FONT
+
+    meta_items: list[tuple[str, str | int | float, str | None]] = [
+        ("Проект", _safe_excel_text(project_name), None),
+        ("Отрасль", _safe_excel_text(_VERTICAL_LABELS.get(vertical, vertical)), None),
+        ("Кандидат / Итерация", f"{candidate.candidate_code} (итерация #{iteration_number})", None),
+        ("Целевая масса навески, г", round(float(batch_mass_g), 2), "#,##0.00"),
+        ("Себестоимость рецептуры, ₽/т", round(float(candidate.cost_per_ton_rub), 2), "#,##0.00"),
+    ]
+    for row_idx, (label, value, fmt) in enumerate(meta_items, start=2):
+        c_lbl = ws.cell(row=row_idx, column=1, value=label)
+        c_val = ws.cell(row=row_idx, column=2, value=value)
+        c_lbl.fill = _SUBHEADER_FILL
+        c_lbl.font = _SECTION_FONT
+        c_val.font = _BOLD_BODY_FONT if row_idx == 5 else _BODY_FONT
+        c_lbl.border = _CELL_BORDER
+        c_val.border = _CELL_BORDER
+        if fmt is not None:
+            c_val.number_format = fmt
+    # Exact cell $B$5 holds batch_mass_g for live Excel formulas
+    mass_cell_ref = "$B$5"
+
+    # Section 1: Weigh-out recipe table
+    comp_title_row = 8
+    ws.cell(
+        row=comp_title_row,
+        column=1,
+        value="1. Ведомость взвешивания компонентов",
+    ).font = _SECTION_FONT
+
+    comp_hdr_row = comp_title_row + 1
+    comp_headers = [
+        "Код сырья",
+        "Наименование компонента",
+        "Доля, %",
+        "Навеска, г",
+        "Навеска, кг",
+        "Факт навески, г",
+        "Партия / примечание",
+    ]
+    for col_idx, text_h in enumerate(comp_headers, start=1):
+        ws.cell(row=comp_hdr_row, column=col_idx, value=text_h)
+    _style_header_row(ws, comp_hdr_row, len(comp_headers))
+
+    sorted_shares = sorted(
+        (
+            (code, float(val))
+            for code, val in candidate.ingredient_shares.items()
+            if float(val) > 1e-6
+        ),
+        key=lambda item: -item[1],
+    )
+    first_data_row = comp_hdr_row + 1
+    cur_row = first_data_row
+    for code, share_pct in sorted_shares:
+        spec = ing_by_code.get(code)
+        ws.cell(row=cur_row, column=1, value=_safe_excel_text(code)).font = _BOLD_BODY_FONT
+        ws.cell(
+            row=cur_row,
+            column=2,
+            value=_safe_excel_text(spec.canonical_name if spec is not None else code),
+        ).font = _BODY_FONT
+
+        c_pct = ws.cell(row=cur_row, column=3, value=round(share_pct, 4))
+        c_pct.number_format = "0.00"
+        c_pct.font = _BODY_FONT
+
+        c_g = ws.cell(row=cur_row, column=4, value=f"=C{cur_row}/100*{mass_cell_ref}")
+        c_g.number_format = "#,##0.00"
+        c_g.font = _BOLD_BODY_FONT
+
+        c_kg = ws.cell(row=cur_row, column=5, value=f"=D{cur_row}/1000")
+        c_kg.number_format = "0.0000"
+        c_kg.font = _BODY_FONT
+
+        c_act = ws.cell(row=cur_row, column=6, value=None)
+        c_act.fill = _LAB_INPUT_FILL
+        c_act.number_format = "#,##0.00"
+        c_note = ws.cell(row=cur_row, column=7, value=None)
+        c_note.fill = _LAB_INPUT_FILL
+
+        for col_idx in range(1, len(comp_headers) + 1):
+            ws.cell(row=cur_row, column=col_idx).border = _CELL_BORDER
+        cur_row += 1
+
+    last_data_row = max(first_data_row, cur_row - 1)
+    ws.cell(row=cur_row, column=1, value="ИТОГО").font = _BOLD_BODY_FONT
+    ws.cell(row=cur_row, column=2, value="Контроль баланса масс").font = _BOLD_BODY_FONT
+    c_sum_pct = ws.cell(row=cur_row, column=3, value=f"=SUM(C{first_data_row}:C{last_data_row})")
+    c_sum_pct.number_format = "0.00"
+    c_sum_pct.font = _BOLD_BODY_FONT
+    c_sum_g = ws.cell(row=cur_row, column=4, value=f"=SUM(D{first_data_row}:D{last_data_row})")
+    c_sum_g.number_format = "#,##0.00"
+    c_sum_g.font = _BOLD_BODY_FONT
+    c_sum_kg = ws.cell(row=cur_row, column=5, value=f"=SUM(E{first_data_row}:E{last_data_row})")
+    c_sum_kg.number_format = "0.0000"
+    c_sum_kg.font = _BOLD_BODY_FONT
+    c_sum_act = ws.cell(row=cur_row, column=6, value=f"=SUM(F{first_data_row}:F{last_data_row})")
+    c_sum_act.number_format = "#,##0.00"
+    c_sum_act.font = _BOLD_BODY_FONT
+    for col_idx in range(1, len(comp_headers) + 1):
+        cell = ws.cell(row=cur_row, column=col_idx)
+        cell.fill = _SUBHEADER_FILL
+        cell.border = _CELL_BORDER
+
+    # Section 2: Process parameters (if present)
+    cur_row += 2
+    if candidate.process_params:
+        ws.cell(
+            row=cur_row,
+            column=1,
+            value="2. Рекомендуемые технологические параметры",
+        ).font = _SECTION_FONT
+        cur_row += 1
+        p_headers = ["Параметр режима", "Задание", "Факт при варке", "Примечание"]
+        for col_idx, text_h in enumerate(p_headers, start=1):
+            ws.cell(row=cur_row, column=col_idx, value=text_h)
+        _style_header_row(ws, cur_row, len(p_headers))
+        cur_row += 1
+        for p_name, p_val in sorted(candidate.process_params.items()):
+            ws.cell(row=cur_row, column=1, value=_safe_excel_text(p_name)).font = _BODY_FONT
+            c_pv = ws.cell(row=cur_row, column=2, value=round(float(p_val), 2))
+            c_pv.number_format = "0.00"
+            c_pv.font = _BOLD_BODY_FONT
+            c_pa = ws.cell(row=cur_row, column=3, value=None)
+            c_pa.fill = _LAB_INPUT_FILL
+            c_pn = ws.cell(row=cur_row, column=4, value=None)
+            c_pn.fill = _LAB_INPUT_FILL
+            for col_idx in range(1, len(p_headers) + 1):
+                ws.cell(row=cur_row, column=col_idx).border = _CELL_BORDER
+            cur_row += 1
+        cur_row += 1
+
+    # Section 3: Target tolerances and lab verification
+    sec_num = 3 if candidate.process_params else 2
+    ws.cell(
+        row=cur_row,
+        column=1,
+        value=f"{sec_num}. Целевые допуски ГОСТ/ТУ и контроль качества",
+    ).font = _SECTION_FONT
+    cur_row += 1
+    t_headers = [
+        "Показатель",
+        "Допуск ГОСТ/ТУ",
+        "Прогноз",
+        "Интервал 90%",
+        "Статус модели",
+        "Факт испытания",
+    ]
+    for col_idx, text_h in enumerate(t_headers, start=1):
+        ws.cell(row=cur_row, column=col_idx, value=text_h)
+    _style_header_row(ws, cur_row, len(t_headers))
+    cur_row += 1
+
+    for prop_name, iv in candidate.predictions.items():
+        tspec = target_by_name.get(prop_name)
+        unit_str = f" {tspec.unit}" if (tspec and tspec.unit) else ""
+        if tspec and tspec.min_limit is not None and tspec.max_limit is not None:
+            lim_str = f"{tspec.min_limit:g} – {tspec.max_limit:g}{unit_str}"
+        elif tspec and tspec.min_limit is not None:
+            lim_str = f">= {tspec.min_limit:g}{unit_str}"
+        elif tspec and tspec.max_limit is not None:
+            lim_str = f"<= {tspec.max_limit:g}{unit_str}"
+        else:
+            lim_str = "—"
+        comp_st = candidate.compliance.get(prop_name, "PASS")
+        ws.cell(row=cur_row, column=1, value=_safe_excel_text(prop_name)).font = _BODY_FONT
+        ws.cell(row=cur_row, column=2, value=_safe_excel_text(lim_str)).font = _BODY_FONT
+        c_hat = ws.cell(row=cur_row, column=3, value=round(float(iv.y_hat), 3))
+        c_hat.number_format = "0.00"
+        c_hat.font = _BOLD_BODY_FONT
+        ws.cell(
+            row=cur_row,
+            column=4,
+            value=f"[{iv.y_low:.2f}; {iv.y_high:.2f}]",
+        ).font = _BODY_FONT
+        c_st = ws.cell(
+            row=cur_row,
+            column=5,
+            value="В допуске" if comp_st == "PASS" else "Риск отклонения",
+        )
+        c_st.fill = _PASS_FILL if comp_st == "PASS" else _RISK_FILL
+        c_st.font = _BODY_FONT
+        c_fact = ws.cell(row=cur_row, column=6, value=None)
+        c_fact.fill = _LAB_INPUT_FILL
+        for col_idx in range(1, len(t_headers) + 1):
+            ws.cell(row=cur_row, column=col_idx).border = _CELL_BORDER
+        cur_row += 1
+
+    ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    _autofit_columns(ws, min_width=13, max_width=38)
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

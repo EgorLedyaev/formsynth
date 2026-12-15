@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import math
+import threading
+from collections import OrderedDict
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
@@ -12,6 +17,12 @@ from uuid import UUID
 
 import openpyxl
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
+from ml_core.contracts.errors import ComputeBackendError
+from ml_core.formulation.what_if import (
+    FormulationWhatIfModel,
+    fit_what_if_model,
+    predict_single_what_if,
+)
 from ml_core.schemas.common import OptimizationDirection
 from ml_core.schemas.formulation import (
     ForbiddenPairSchema,
@@ -20,6 +31,7 @@ from ml_core.schemas.formulation import (
     IngredientConstraintSchema,
     OptimizeRequest,
     ProcessParamBoundsSchema,
+    RatioConstraintSchema,
     TargetSpecSchema,
     compute_cost_per_ton,
 )
@@ -46,10 +58,14 @@ from app.api.schemas import (
     ParetoPointOut,
     PredictionIntervalOut,
     RetrotestMetricOut,
+    WhatIfPredictRequest,
+    WhatIfPredictResponse,
+    WhatIfPropertyPredictionOut,
 )
 from app.api.v1.passport_export import (
     PassportIngredientSpec,
     PassportTargetSpec,
+    build_batch_sheet_xlsx,
     build_passport_pdf,
     build_passport_xlsx,
 )
@@ -63,6 +79,7 @@ from app.db.models import (
     ForbiddenIngredientPair,
     Ingredient,
     IngredientGroupConstraint,
+    IngredientRatioConstraint,
     OptimizationCandidate,
     OptimizationRun,
     ProcessParamDefinition,
@@ -84,6 +101,33 @@ _MIN_TARGET_OBSERVATIONS = 3
 _FOUR_DP = Decimal("0.0001")
 _TWO_DP = Decimal("0.01")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+_WHAT_IF_CACHE_MAX_SIZE = 32
+_WHAT_IF_CACHE_LOCK = threading.Lock()
+_WHAT_IF_MODEL_CACHE: OrderedDict[tuple[str, str, str, float], FormulationWhatIfModel] = (
+    OrderedDict()
+)
+
+
+def _get_cached_what_if_model(
+    cache_key: tuple[str, str, str, float],
+) -> FormulationWhatIfModel | None:
+    with _WHAT_IF_CACHE_LOCK:
+        model = _WHAT_IF_MODEL_CACHE.get(cache_key)
+        if model is not None:
+            _WHAT_IF_MODEL_CACHE.move_to_end(cache_key)
+        return model
+
+
+def _store_cached_what_if_model(
+    cache_key: tuple[str, str, str, float],
+    model: FormulationWhatIfModel,
+) -> None:
+    with _WHAT_IF_CACHE_LOCK:
+        _WHAT_IF_MODEL_CACHE[cache_key] = model
+        _WHAT_IF_MODEL_CACHE.move_to_end(cache_key)
+        while len(_WHAT_IF_MODEL_CACHE) > _WHAT_IF_CACHE_MAX_SIZE:
+            _WHAT_IF_MODEL_CACHE.popitem(last=False)
 
 
 async def _ensure_project(
@@ -228,6 +272,27 @@ def _serialize_summary(
     candidates = list(run.candidates)
     feedback_count = sum(1 for c in candidates if c.feedback_batch_id is not None)
     resolved_engine = actual_engine or _infer_actual_engine(run.model_version)
+
+    best_savings_rub: float | None = None
+    best_savings_pct: float | None = None
+    cands_with_savings = [c for c in candidates if c.savings_rub_per_ton is not None]
+    if cands_with_savings:
+        passing_cands = [
+            c
+            for c in cands_with_savings
+            if isinstance(c.compliance_json, dict)
+            and all(str(v) == "PASS" for v in c.compliance_json.values())
+        ]
+        pool_for_best = passing_cands if passing_cands else cands_with_savings
+        best_cand = max(
+            pool_for_best,
+            key=lambda c: float(c.savings_rub_per_ton or 0.0),
+        )
+        if best_cand.savings_rub_per_ton is not None:
+            best_savings_rub = float(best_cand.savings_rub_per_ton)
+        if best_cand.savings_pct is not None:
+            best_savings_pct = float(best_cand.savings_pct)
+
     return OptimizationRunSummaryOut(
         id=run.id,
         project_id=run.project_id,
@@ -250,6 +315,8 @@ def _serialize_summary(
         n_training_samples=int(run.n_training_samples),
         candidate_count=len(candidates),
         feedback_count=feedback_count,
+        best_savings_rub_per_ton=best_savings_rub,
+        best_savings_pct=best_savings_pct,
         error_message=run.error_message,
         created_at=run.created_at,
         updated_at=run.updated_at,
@@ -382,6 +449,16 @@ async def _launch_optimization_run(
                 select(IngredientGroupConstraint).where(
                     IngredientGroupConstraint.project_id == project_id,
                     IngredientGroupConstraint.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    ratio_constraints_db = list(
+        (
+            await session.execute(
+                select(IngredientRatioConstraint).where(
+                    IngredientRatioConstraint.project_id == project_id,
+                    IngredientRatioConstraint.tenant_id == tenant_id,
                 )
             )
         ).scalars()
@@ -707,6 +784,21 @@ async def _launch_optimization_run(
                 )
             )
 
+    ratio_schemas: list[RatioConstraintSchema] = []
+    for rc in ratio_constraints_db:
+        num_code = code_by_ing_id.get(rc.numerator_ingredient_id)
+        den_code = code_by_ing_id.get(rc.denominator_ingredient_id)
+        if num_code and den_code and num_code != den_code:
+            ratio_schemas.append(
+                RatioConstraintSchema(
+                    name=rc.name,
+                    numerator_code=num_code,
+                    denominator_code=den_code,
+                    min_ratio=float(rc.min_ratio) if rc.min_ratio is not None else None,
+                    max_ratio=float(rc.max_ratio) if rc.max_ratio is not None else None,
+                )
+            )
+
     proc_bounds_schemas = [
         ProcessParamBoundsSchema(
             name=p.name,
@@ -799,6 +891,7 @@ async def _launch_optimization_run(
             ingredients=ing_schemas,
             forbidden_pairs=forbidden_schemas,
             group_constraints=group_schemas,
+            ratio_constraints=ratio_schemas,
             targets=valid_target_schemas,
             historical_samples=historical_samples,
             baseline_cost_per_ton_rub=resolved_baseline_cost,
@@ -1684,4 +1777,472 @@ async def upload_active_learning_feedback_xlsx(
         run=run,
         items=feedback_items,
         trigger_next_iteration=trigger_next_iteration,
+    )
+
+
+@router.post(
+    "/optimizations/predict-single",
+    response_model=WhatIfPredictResponse,
+)
+async def predict_single_formulation(
+    project_id: UUID,
+    payload: WhatIfPredictRequest,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+) -> WhatIfPredictResponse:
+    """Interactive What-If predictor with in-memory LRU surrogate caching (< 200 ms on hit)."""
+    project = await _ensure_project(
+        session, tenant_id=current_user.tenant_id, project_id=project_id
+    )
+    tenant_id = current_user.tenant_id
+
+    ingredients = list(
+        (
+            await session.execute(
+                select(Ingredient)
+                .where(Ingredient.project_id == project_id, Ingredient.tenant_id == tenant_id)
+                .order_by(Ingredient.canonical_code.asc())
+            )
+        ).scalars()
+    )
+    if not ingredients:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Каталог сырья проекта пуст.",
+        )
+    code_by_ing_id = {ing.id: ing.canonical_code for ing in ingredients}
+    prices_by_code = {ing.canonical_code: float(ing.price_rub_per_kg) for ing in ingredients}
+
+    forbidden_pairs_db = list(
+        (
+            await session.execute(
+                select(ForbiddenIngredientPair).where(
+                    ForbiddenIngredientPair.project_id == project_id,
+                    ForbiddenIngredientPair.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    group_constraints_db = list(
+        (
+            await session.execute(
+                select(IngredientGroupConstraint).where(
+                    IngredientGroupConstraint.project_id == project_id,
+                    IngredientGroupConstraint.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    ratio_constraints_db = list(
+        (
+            await session.execute(
+                select(IngredientRatioConstraint).where(
+                    IngredientRatioConstraint.project_id == project_id,
+                    IngredientRatioConstraint.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    target_specs_db = list(
+        (
+            await session.execute(
+                select(TargetSpec)
+                .where(TargetSpec.project_id == project_id, TargetSpec.tenant_id == tenant_id)
+                .order_by(TargetSpec.is_cost_target.asc(), TargetSpec.property_name.asc())
+            )
+        ).scalars()
+    )
+    proc_defs_db = list(
+        (
+            await session.execute(
+                select(ProcessParamDefinition)
+                .where(
+                    ProcessParamDefinition.project_id == project_id,
+                    ProcessParamDefinition.tenant_id == tenant_id,
+                )
+                .order_by(ProcessParamDefinition.name.asc())
+            )
+        ).scalars()
+    )
+    name_by_proc_id = {p.id: p.name for p in proc_defs_db}
+
+    all_batches = list(
+        (
+            await session.execute(
+                select(ExperimentBatch)
+                .options(
+                    selectinload(ExperimentBatch.ingredients),
+                    selectinload(ExperimentBatch.process_params),
+                    selectinload(ExperimentBatch.properties),
+                )
+                .where(
+                    ExperimentBatch.project_id == project_id,
+                    ExperimentBatch.tenant_id == tenant_id,
+                )
+                .order_by(ExperimentBatch.created_at.asc(), ExperimentBatch.batch_code.asc())
+            )
+        ).scalars()
+    )
+    usable_batches = [
+        b for b in all_batches if not b.excluded_from_training and not b.mass_balance_error
+    ]
+    if len(usable_batches) < _MIN_TRAINING_BATCHES:
+        usable_batches = [b for b in all_batches if not b.excluded_from_training]
+    if len(usable_batches) < _MIN_TARGET_OBSERVATIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Недостаточно замесов для прогноза (требуется минимум 3 замеса).",
+        )
+
+    ing_schemas = [
+        IngredientConstraintSchema(
+            canonical_code=ing.canonical_code,
+            price_rub_per_kg=float(ing.price_rub_per_kg),
+            min_pct=float(ing.min_pct),
+            max_pct=float(ing.max_pct),
+            category=ing.category,
+            is_import_replaced=bool(ing.is_import_replaced),
+        )
+        for ing in ingredients
+    ]
+    forbidden_schemas = [
+        ForbiddenPairSchema(
+            ingredient_a_code=min(
+                code_by_ing_id[fp.ingredient_a_id], code_by_ing_id[fp.ingredient_b_id]
+            ),
+            ingredient_b_code=max(
+                code_by_ing_id[fp.ingredient_a_id], code_by_ing_id[fp.ingredient_b_id]
+            ),
+        )
+        for fp in forbidden_pairs_db
+        if fp.ingredient_a_id in code_by_ing_id
+        and fp.ingredient_b_id in code_by_ing_id
+        and fp.ingredient_a_id != fp.ingredient_b_id
+    ]
+    group_schemas: list[GroupConstraintSchema] = []
+    for gc in group_constraints_db:
+        codes = (
+            [code_by_ing_id[i] for i in gc.ingredient_ids if i in code_by_ing_id]
+            if gc.ingredient_ids
+            else [ing.canonical_code for ing in ingredients if ing.category == gc.category]
+        )
+        deduped = list(dict.fromkeys(codes))
+        if deduped:
+            group_schemas.append(
+                GroupConstraintSchema(
+                    name=gc.name,
+                    ingredient_codes=deduped,
+                    min_sum_pct=float(gc.min_sum_pct),
+                    max_sum_pct=float(gc.max_sum_pct),
+                )
+            )
+    ratio_schemas: list[RatioConstraintSchema] = []
+    for rc in ratio_constraints_db:
+        nc = code_by_ing_id.get(rc.numerator_ingredient_id)
+        dc = code_by_ing_id.get(rc.denominator_ingredient_id)
+        if nc and dc and nc != dc:
+            ratio_schemas.append(
+                RatioConstraintSchema(
+                    name=rc.name,
+                    numerator_code=nc,
+                    denominator_code=dc,
+                    min_ratio=float(rc.min_ratio) if rc.min_ratio is not None else None,
+                    max_ratio=float(rc.max_ratio) if rc.max_ratio is not None else None,
+                )
+            )
+    proc_bounds_schemas = [
+        ProcessParamBoundsSchema(
+            name=p.name, min_value=p.min_value, max_value=p.max_value, unit=p.unit
+        )
+        for p in proc_defs_db
+    ]
+
+    obs_counts: dict[str, int] = {}
+    for batch in usable_batches:
+        for prop in batch.properties:
+            if _is_finite_prop(prop):
+                obs_counts[prop.property_name] = obs_counts.get(prop.property_name, 0) + 1
+
+    valid_target_schemas = [
+        TargetSpecSchema(
+            property_name=ts.property_name,
+            unit=ts.unit,
+            min_limit=ts.min_limit,
+            max_limit=ts.max_limit,
+            direction=OptimizationDirection(ts.direction),
+            is_cost_target=bool(ts.is_cost_target),
+        )
+        for ts in target_specs_db
+        if not ts.is_cost_target and obs_counts.get(ts.property_name, 0) >= _MIN_TARGET_OBSERVATIONS
+    ]
+    if not valid_target_schemas:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Нет целевых свойств с >= 3 числовыми замерами для симуляции.",
+        )
+
+    # Fingerprints for safe LRU cache invalidation on any batch/target/ingredient change
+    batches_fp_raw = [
+        {
+            "id": str(b.id),
+            "upd": b.updated_at.isoformat() if b.updated_at else "",
+            "ing": sorted(
+                (code_by_ing_id.get(bi.ingredient_id, ""), float(bi.effective_share_pct))
+                for bi in b.ingredients
+            ),
+            "proc": sorted(
+                (name_by_proc_id.get(bp.param_def_id, ""), bp.value) for bp in b.process_params
+            ),
+            "prop": sorted((p.property_name, p.value, p.is_missing) for p in b.properties),
+        }
+        for b in usable_batches
+    ]
+    batches_fp = hashlib.sha256(
+        json.dumps(batches_fp_raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    targets_fp_raw = {
+        "ingredients": [ing.canonical_code for ing in ingredients],
+        "targets": [
+            (t.property_name, t.min_limit, t.max_limit, t.direction.value)
+            for t in valid_target_schemas
+        ],
+    }
+    targets_fp = hashlib.sha256(
+        json.dumps(targets_fp_raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    cache_key = (str(project_id), batches_fp, targets_fp, round(float(payload.alpha), 6))
+    cached_model = _get_cached_what_if_model(cache_key)
+    cache_hit = cached_model is not None
+
+    if cached_model is None:
+        non_cost_set = {t.property_name for t in valid_target_schemas}
+        historical_samples: list[FormulationSampleSchema] = []
+        for idx, batch in enumerate(usable_batches):
+            s_map: dict[str, float] = {}
+            for bi in batch.ingredients:
+                c = code_by_ing_id.get(bi.ingredient_id)
+                if c:
+                    s_map[c] = s_map.get(c, 0.0) + float(bi.effective_share_pct)
+            p_map: dict[str, float | None] = {}
+            for bp in batch.process_params:
+                pn = name_by_proc_id.get(bp.param_def_id)
+                if pn:
+                    p_map[pn] = (
+                        None
+                        if (bp.is_missing or bp.value is None or not math.isfinite(float(bp.value)))
+                        else float(bp.value)
+                    )
+            t_map: dict[str, float | None] = {}
+            for prop in batch.properties:
+                if prop.property_name in non_cost_set:
+                    t_map[prop.property_name] = (
+                        float(prop.value)
+                        if (_is_finite_prop(prop) and prop.value is not None)
+                        else None
+                    )
+            msum = (
+                float(batch.mass_sum_pct)
+                if batch.mass_sum_pct is not None
+                else float(sum(s_map.values()))
+            )
+            historical_samples.append(
+                FormulationSampleSchema(
+                    sample_index=idx,
+                    experiment_date=batch.experiment_date,
+                    ingredient_shares=s_map,
+                    process_params=p_map,
+                    targets=t_map,
+                    mass_sum_pct=max(0.0, msum),
+                    mass_balance_error=bool(batch.mass_balance_error),
+                    outlier_suspect=bool(batch.outlier_suspect),
+                    passed_spec=batch.passed_spec,
+                )
+            )
+        try:
+            cached_model = await asyncio.to_thread(
+                fit_what_if_model,
+                ingredients=ing_schemas,
+                targets=valid_target_schemas,
+                historical_samples=historical_samples,
+                process_param_bounds=proc_bounds_schemas,
+                alpha=float(payload.alpha),
+                random_seed=42,
+            )
+        except ComputeBackendError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        _store_cached_what_if_model(cache_key, cached_model)
+
+    # Resolve optional baseline batch for delta cost and feature_contributions
+    base_shares: dict[str, float] | None = None
+    base_proc: dict[str, float | None] | None = None
+    base_cost: float | None = None
+    base_obj: ExperimentBatch | None = None
+    if payload.baseline_batch_id is not None:
+        base_obj = next((b for b in all_batches if b.id == payload.baseline_batch_id), None)
+    elif usable_batches:
+        base_obj = next((b for b in usable_batches if b.passed_spec is True), usable_batches[0])
+
+    if base_obj is not None:
+        b_s: dict[str, float] = {}
+        for bi in base_obj.ingredients:
+            c = code_by_ing_id.get(bi.ingredient_id)
+            if c:
+                b_s[c] = b_s.get(c, 0.0) + float(bi.effective_share_pct)
+        if b_s:
+            base_shares = b_s
+        b_p: dict[str, float | None] = {}
+        for bp in base_obj.process_params:
+            pn = name_by_proc_id.get(bp.param_def_id)
+            if pn:
+                b_p[pn] = (
+                    None
+                    if (bp.is_missing or bp.value is None or not math.isfinite(float(bp.value)))
+                    else float(bp.value)
+                )
+        if b_p:
+            base_proc = b_p
+        base_cost = _compute_batch_cost_float(
+            base_obj,
+            code_by_ing_id=code_by_ing_id,
+            prices_by_code=prices_by_code,
+        )
+
+    result = predict_single_what_if(
+        cached_model,
+        ingredient_shares=payload.ingredient_shares,
+        process_params=payload.process_params,
+        ingredients=ing_schemas,
+        forbidden_pairs=forbidden_schemas,
+        group_constraints=group_schemas,
+        ratio_constraints=ratio_schemas,
+        process_param_bounds=proc_bounds_schemas,
+        baseline_shares=base_shares,
+        baseline_process_params=base_proc,
+        baseline_cost_per_ton_rub=base_cost,
+        simplex_tol=float(project.mass_balance_epsilon),
+    )
+
+    return WhatIfPredictResponse(
+        predictions={
+            prop: WhatIfPropertyPredictionOut(
+                y_hat=item.interval.y_hat,
+                y_low=item.interval.y_low,
+                y_high=item.interval.y_high,
+                alpha=item.interval.alpha,
+                status=item.status,
+            )
+            for prop, item in result.predictions.items()
+        },
+        cost_per_ton_rub=result.cost_per_ton_rub,
+        savings_vs_baseline_rub=result.savings_vs_baseline_rub,
+        savings_pct=result.savings_pct,
+        ood_status=cast(OodStatus, result.ood_status.value),
+        ood_distance=result.ood_distance,
+        constraint_violations=result.constraint_violations,
+        feature_contributions=result.feature_contributions,
+        actual_engine=result.actual_engine,
+        cache_hit=cache_hit,
+    )
+
+
+@router.get("/optimizations/{run_id}/candidates/{candidate_id}/batch-sheet")
+async def export_candidate_batch_sheet(
+    project_id: UUID,
+    run_id: UUID,
+    candidate_id: UUID,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+    batch_mass_g: Annotated[float, Query(gt=0.0, le=1_000_000.0)] = 1000.0,
+) -> Response:
+    """Export printable single-candidate Lab Batch Sheet XLSX scaled to ``batch_mass_g``."""
+    project = await _ensure_project(
+        session, tenant_id=current_user.tenant_id, project_id=project_id
+    )
+    run = await _get_optimization_run_or_404(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+        run_id=run_id,
+    )
+    cand_obj = next((c for c in run.candidates if c.id == candidate_id), None)
+    if cand_obj is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Optimization candidate not found in this run.",
+        )
+
+    ingredients_db = list(
+        (
+            await session.execute(
+                select(Ingredient)
+                .where(
+                    Ingredient.project_id == project_id,
+                    Ingredient.tenant_id == current_user.tenant_id,
+                )
+                .order_by(Ingredient.canonical_code.asc())
+            )
+        ).scalars()
+    )
+    ing_specs = [
+        PassportIngredientSpec(
+            canonical_code=ing.canonical_code,
+            canonical_name=ing.canonical_name,
+            category=ing.category,
+            price_rub_per_kg=float(ing.price_rub_per_kg),
+            min_pct=float(ing.min_pct),
+            max_pct=float(ing.max_pct),
+            is_import_replaced=bool(ing.is_import_replaced),
+        )
+        for ing in ingredients_db
+    ]
+    targets_db = list(
+        (
+            await session.execute(
+                select(TargetSpec)
+                .where(
+                    TargetSpec.project_id == project_id,
+                    TargetSpec.tenant_id == current_user.tenant_id,
+                )
+                .order_by(TargetSpec.is_cost_target.asc(), TargetSpec.property_name.asc())
+            )
+        ).scalars()
+    )
+    target_specs = [
+        PassportTargetSpec(
+            property_name=t.property_name,
+            unit=t.unit,
+            min_limit=t.min_limit,
+            max_limit=t.max_limit,
+            direction=t.direction,
+            is_cost_target=bool(t.is_cost_target),
+        )
+        for t in targets_db
+    ]
+
+    candidate_out = _serialize_candidate(cand_obj)
+    xlsx_bytes = build_batch_sheet_xlsx(
+        project_name=project.name,
+        vertical=project.vertical,
+        iteration_number=int(run.iteration_number),
+        candidate=candidate_out,
+        ingredients=ing_specs,
+        targets=target_specs,
+        batch_mass_g=float(batch_mass_g),
+    )
+    safe_code = "".join(
+        ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in candidate_out.candidate_code
+    )
+    mass_int = int(round(batch_mass_g))
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="batch_sheet_{safe_code}_{mass_int}g.xlsx"'
+            ),
+        },
     )

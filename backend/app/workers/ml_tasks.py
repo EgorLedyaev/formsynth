@@ -490,11 +490,15 @@ async def _execute_molecular_design(
                                                 if cand.esol_ood_status is not None
                                                 else None
                                             ),
+                                            "precursor_cost_rub_per_kg": (
+                                                cand.precursor_cost_rub_per_kg
+                                            ),
                                         }
                                     }
                                     if (
                                         cand.max_tanimoto_esol is not None
                                         or cand.esol_ood_status is not None
+                                        or cand.precursor_cost_rub_per_kg is not None
                                     )
                                     else {}
                                 ),

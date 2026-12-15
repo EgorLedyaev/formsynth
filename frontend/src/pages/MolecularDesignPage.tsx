@@ -9,7 +9,7 @@ import type {
 } from "../api/types";
 import { RetrosynthesisTree } from "../components/RetrosynthesisTree";
 import { SafeSvgImage } from "../components/SafeSvgImage";
-import { formatActualEngine } from "../components/StatusBadges";
+import { EsolOodBadge, formatActualEngine } from "../components/StatusBadges";
 import {
   useArrowListNavigation,
   useBodyScrollLock,
@@ -454,7 +454,7 @@ export function MolecularDesignPage({
                     className="inline-row"
                     style={{ justifyContent: "space-between", fontSize: 12.5 }}
                   >
-                    <span className="secondary">{prop} (MAPIE 90%)</span>
+                    <span className="secondary">{prop} (90% интервал)</span>
                     <span className="mono">
                       {formatNum(iv.y_hat, 2)}{" "}
                       <span className="muted">
@@ -463,6 +463,28 @@ export function MolecularDesignPage({
                     </span>
                   </div>
                 ))}
+
+                {validation.esol_ood_status && (
+                  <div
+                    className="inline-row"
+                    style={{ justifyContent: "space-between", fontSize: 12.5 }}
+                  >
+                    <span className="secondary">Домен ESOL</span>
+                    <EsolOodBadge
+                      status={validation.esol_ood_status}
+                      maxTanimoto={validation.max_tanimoto_esol}
+                    />
+                  </div>
+                )}
+
+                {validation.esol_ood_status === "OUT_OF_DOMAIN" && (
+                  <div className="banner banner-warn">
+                    <span>
+                      Вне домена ESOL: прогноз растворимости ориентировочный (max Tanimoto{" "}
+                      {formatNum(validation.max_tanimoto_esol, 2)}).
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -626,8 +648,10 @@ export function MolecularDesignPage({
                     <th className="num">LogP</th>
                     <th className="num">SA</th>
                     <th className="num">Tanimoto</th>
+                    <th>Домен ESOL</th>
                     <th>PAINS</th>
                     <th>Синтез</th>
+                    <th className="num">Сырьё, ₽/кг</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -675,6 +699,13 @@ export function MolecularDesignPage({
                           {formatNum(cand.tanimoto_to_seed, 2)}
                         </td>
                         <td>
+                          <EsolOodBadge
+                            status={cand.esol_ood_status}
+                            maxTanimoto={cand.max_tanimoto_esol}
+                            compact
+                          />
+                        </td>
+                        <td>
                           {cand.pains_alerts.length === 0 ? (
                             <span className="status-tag is-ok">Чисто</span>
                           ) : (
@@ -697,6 +728,13 @@ export function MolecularDesignPage({
                               Сложный
                             </span>
                           )}
+                        </td>
+                        <td className="num mono nowrap">
+                          {cand.is_solved &&
+                          cand.precursor_cost_rub_per_kg !== null &&
+                          cand.precursor_cost_rub_per_kg !== undefined
+                            ? `${Math.round(cand.precursor_cost_rub_per_kg).toLocaleString("ru-RU")} ₽`
+                            : "—"}
                         </td>
                       </tr>
                     );
@@ -846,7 +884,21 @@ export function MolecularDesignPage({
 
               {Object.keys(inspectedCandidate.predicted_properties).length > 0 && (
                 <div className="inspector-section">
-                  <div className="inspector-section-title">Прогноз свойств (MAPIE 90%)</div>
+                  <div className="inspector-section-title">
+                    <span>Прогноз свойств (90% интервал)</span>
+                    <EsolOodBadge
+                      status={inspectedCandidate.esol_ood_status}
+                      maxTanimoto={inspectedCandidate.max_tanimoto_esol}
+                    />
+                  </div>
+                  {inspectedCandidate.esol_ood_status === "OUT_OF_DOMAIN" && (
+                    <div className="banner banner-warn">
+                      <span>
+                        Вне домена ESOL: прогноз растворимости ориентировочный (max Tanimoto{" "}
+                        {formatNum(inspectedCandidate.max_tanimoto_esol, 2)}).
+                      </span>
+                    </div>
+                  )}
                   <div className="surface">
                     <table className="data-table">
                       <tbody>
@@ -887,7 +939,14 @@ export function MolecularDesignPage({
                   <span>Дерево ретросинтеза</span>
                   <span className="muted" style={{ fontWeight: 400 }}>
                     {inspectedCandidate.is_solved
-                      ? `Стадий: ${inspectedCandidate.synthesis_steps ?? 0}`
+                      ? `Стадий: ${inspectedCandidate.synthesis_steps ?? 0}${
+                          inspectedCandidate.precursor_cost_rub_per_kg !== null &&
+                          inspectedCandidate.precursor_cost_rub_per_kg !== undefined
+                            ? ` · Сырьё ~${Math.round(
+                                inspectedCandidate.precursor_cost_rub_per_kg,
+                              ).toLocaleString("ru-RU")} ₽/кг`
+                            : ""
+                        }`
                       : "Маршрут не завершён"}
                   </span>
                 </div>

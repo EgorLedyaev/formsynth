@@ -408,24 +408,60 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         self.is_fitted_ = True
         return self
 
-    def _predict_member_matrix(self, x_arr: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Return matrix of shape ``(n_models, n_samples)`` with each member's full prediction."""
+    def _predict_member_matrix_and_forest_var(
+        self,
+        x_arr: NDArray[np.float64],
+        *,
+        need_forest_var: bool,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+        """Compute ``(n_models, n_samples)`` predictions and optional ExtraTrees variance.
+
+        For small inference batches (``n_samples <= 256``), evaluates ``ExtraTreesRegressor``
+        via direct Cython ``tree_.predict`` to bypass ``joblib`` threadpool dispatch overhead
+        while producing numerically identical mean and variance in a single pass.
+        """
+        n_queries = int(x_arr.shape[0])
         if not self.estimators_:
-            return np.zeros((1, x_arr.shape[0]), dtype=np.float64)
+            return np.zeros((1, n_queries), dtype=np.float64), None
+
+        forest_var: NDArray[np.float64] | None = None
+        use_fast_et = n_queries <= 256
+        x_f32: NDArray[np.float32] | None = None
+
+        def _eval_est(est: Any) -> NDArray[np.float64]:
+            nonlocal forest_var, x_f32
+            if (
+                isinstance(est, ExtraTreesRegressor)
+                and hasattr(est, "estimators_")
+                and (use_fast_et or need_forest_var)
+            ):
+                if x_f32 is None:
+                    x_f32 = np.ascontiguousarray(x_arr, dtype=np.float32)
+                tree_preds = np.vstack(
+                    [
+                        np.asarray(tree.tree_.predict(x_f32), dtype=np.float64).reshape(-1)
+                        for tree in est.estimators_
+                    ]
+                )
+                if need_forest_var and forest_var is None:
+                    forest_var = np.var(tree_preds, axis=0, ddof=0)
+                return np.asarray(np.mean(tree_preds, axis=0), dtype=np.float64).reshape(-1)
+            return np.asarray(est.predict(x_arr), dtype=np.float64).reshape(-1)
 
         if self.residual_mode_ and self.base_linear_ is not None:
             base_pred = np.asarray(self.base_linear_.predict(x_arr), dtype=np.float64).reshape(-1)
             rows: list[NDArray[np.float64]] = [base_pred]
             for tree_est in self.estimators_[1:]:
-                res_pred = np.asarray(tree_est.predict(x_arr), dtype=np.float64).reshape(-1)
-                rows.append(base_pred + res_pred)
-            return np.vstack(rows)
+                rows.append(base_pred + _eval_est(tree_est))
+            return np.vstack(rows), forest_var
 
-        rows = [
-            np.asarray(estimator.predict(x_arr), dtype=np.float64).reshape(-1)
-            for estimator in self.estimators_
-        ]
-        return np.vstack(rows)
+        rows = [_eval_est(estimator) for estimator in self.estimators_]
+        return np.vstack(rows), forest_var
+
+    def _predict_member_matrix(self, x_arr: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Return matrix of shape ``(n_models, n_samples)`` with each member's full prediction."""
+        mat, _ = self._predict_member_matrix_and_forest_var(x_arr, need_forest_var=False)
+        return mat
 
     def predict(self, X: ArrayLike) -> NDArray[np.float64]:
         """Predict target values for query formulations via OOF-stacked convex weights."""
@@ -434,6 +470,59 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         member_preds = self._predict_member_matrix(x_arr)
         weights_arr = np.asarray(self.weights_, dtype=np.float64)
         return np.asarray(weights_arr @ member_preds, dtype=np.float64).reshape(-1)
+
+    def _compute_std_from_member_matrix(
+        self,
+        x_arr: NDArray[np.float64],
+        member_preds: NDArray[np.float64] | None,
+        forest_var: NDArray[np.float64] | None,
+    ) -> NDArray[np.float64]:
+        """Compute per-sample epistemic std given precomputed member predictions."""
+        n_queries = int(x_arr.shape[0])
+        total_var = np.zeros(n_queries, dtype=np.float64)
+
+        if member_preds is None:
+            member_preds, forest_var = self._predict_member_matrix_and_forest_var(
+                x_arr, need_forest_var=True
+            )
+
+        if len(self.estimators_) > 1:
+            n_models = int(member_preds.shape[0])
+            w_raw = np.asarray(self.weights_, dtype=np.float64)
+            w_uniform = np.full(n_models, 1.0 / float(n_models), dtype=np.float64)
+            w_eff = 0.80 * w_raw + 0.20 * w_uniform
+            w_eff = w_eff / float(np.sum(w_eff))
+
+            mean_pred = (w_eff @ member_preds).reshape(1, -1)
+            member_var = np.sum(w_eff.reshape(-1, 1) * ((member_preds - mean_pred) ** 2), axis=0)
+            total_var = total_var + np.clip(member_var, 0.0, None)
+
+        if forest_var is not None:
+            total_var = total_var + 0.25 * np.clip(forest_var, 0.0, None)
+
+        # Bayesian Ridge leverage variance (zero leakage: uses only train-fold Gram inverse).
+        if hasattr(self, "ridge_inv_gram_") and hasattr(self, "oof_noise_scale_"):
+            x_aug = np.hstack([x_arr, np.ones((n_queries, 1), dtype=np.float64)])
+            leverage = np.sum((x_aug @ self.ridge_inv_gram_) * x_aug, axis=1)
+            leverage = np.clip(leverage, 0.0, None)
+            total_var = total_var + (self.oof_noise_scale_**2) * leverage
+
+        return np.asarray(np.sqrt(np.clip(total_var, 0.0, None)), dtype=np.float64).reshape(-1)
+
+    def predict_with_std(
+        self,
+        X: ArrayLike,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Predict point estimates and epistemic std in a single pass over base learners."""
+        check_is_fitted(self, ["n_features_in_", "estimators_", "weights_", "is_fitted_"])
+        x_arr = np.asarray(check_array(X, dtype=np.float64), dtype=np.float64)
+        member_preds, forest_var = self._predict_member_matrix_and_forest_var(
+            x_arr, need_forest_var=True
+        )
+        weights_arr = np.asarray(self.weights_, dtype=np.float64)
+        y_hat = np.asarray(weights_arr @ member_preds, dtype=np.float64).reshape(-1)
+        member_std = self._compute_std_from_member_matrix(x_arr, member_preds, forest_var)
+        return y_hat, member_std
 
     def predict_member_std(self, X: ArrayLike) -> NDArray[np.float64]:
         """Estimate local epistemic uncertainty via ensemble, forest, and leverage spread.
@@ -448,43 +537,7 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         """
         check_is_fitted(self, ["n_features_in_", "estimators_", "weights_", "is_fitted_"])
         x_arr = np.asarray(check_array(X, dtype=np.float64), dtype=np.float64)
-        n_queries = int(x_arr.shape[0])
-
-        total_var = np.zeros(n_queries, dtype=np.float64)
-
-        if len(self.estimators_) > 1:
-            member_preds = self._predict_member_matrix(x_arr)
-            n_models = int(member_preds.shape[0])
-            w_raw = np.asarray(self.weights_, dtype=np.float64)
-            w_uniform = np.full(n_models, 1.0 / float(n_models), dtype=np.float64)
-            w_eff = 0.80 * w_raw + 0.20 * w_uniform
-            w_eff = w_eff / float(np.sum(w_eff))
-
-            mean_pred = (w_eff @ member_preds).reshape(1, -1)
-            member_var = np.sum(w_eff.reshape(-1, 1) * ((member_preds - mean_pred) ** 2), axis=0)
-            total_var = total_var + np.clip(member_var, 0.0, None)
-
-        # Within-forest epistemic variance from ExtraTrees individual decision trees.
-        for estimator in self.estimators_:
-            if isinstance(estimator, ExtraTreesRegressor) and hasattr(estimator, "estimators_"):
-                tree_preds = np.vstack(
-                    [
-                        np.asarray(tree.predict(x_arr), dtype=np.float64).reshape(-1)
-                        for tree in estimator.estimators_
-                    ]
-                )
-                tree_var = np.var(tree_preds, axis=0, ddof=0)
-                total_var = total_var + 0.25 * np.clip(tree_var, 0.0, None)
-                break
-
-        # Bayesian Ridge leverage variance (zero leakage: uses only train-fold Gram inverse).
-        if hasattr(self, "ridge_inv_gram_") and hasattr(self, "oof_noise_scale_"):
-            x_aug = np.hstack([x_arr, np.ones((n_queries, 1), dtype=np.float64)])
-            leverage = np.sum((x_aug @ self.ridge_inv_gram_) * x_aug, axis=1)
-            leverage = np.clip(leverage, 0.0, None)
-            total_var = total_var + (self.oof_noise_scale_**2) * leverage
-
-        return np.asarray(np.sqrt(np.clip(total_var, 0.0, None)), dtype=np.float64).reshape(-1)
+        return self._compute_std_from_member_matrix(x_arr, None, None)
 
 
 def build_formulation_pipeline(

@@ -44,6 +44,7 @@ OodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OOD_HIGH_RISK"]
 EsolOodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OUT_OF_DOMAIN"]
 SplitMode = Literal["kfold", "time_split"]
 GoalComplianceStatus = Literal["PASS", "RISK"]
+WhatIfComplianceStatus = Literal["PASS", "RISK", "FAIL"]
 DataProvenance = Literal["open_real_lab", "synthetic_demo"]
 
 
@@ -225,6 +226,42 @@ class GroupConstraintCreate(BaseModel):
     def _check_sum_bounds(self) -> GroupConstraintCreate:
         if self.min_sum_pct > self.max_sum_pct:
             raise ValueError("min_sum_pct must be <= max_sum_pct")
+        return self
+
+
+class RatioConstraintOut(BaseModel):
+    id: UUID
+    project_id: UUID
+    name: str
+    numerator_ingredient_id: UUID
+    denominator_ingredient_id: UUID
+    numerator_code: str
+    denominator_code: str
+    min_ratio: float | None
+    max_ratio: float | None
+
+
+class RatioConstraintCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    numerator_ingredient_id: UUID
+    denominator_ingredient_id: UUID
+    min_ratio: float | None = Field(default=None, ge=0.0)
+    max_ratio: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _check_ratio_bounds(self) -> RatioConstraintCreate:
+        if self.numerator_ingredient_id == self.denominator_ingredient_id:
+            raise ValueError(
+                "numerator_ingredient_id and denominator_ingredient_id must be distinct"
+            )
+        if self.min_ratio is None and self.max_ratio is None:
+            raise ValueError("At least one of min_ratio or max_ratio must be specified")
+        if (
+            self.min_ratio is not None
+            and self.max_ratio is not None
+            and self.min_ratio > self.max_ratio
+        ):
+            raise ValueError("min_ratio must be <= max_ratio")
         return self
 
 
@@ -589,9 +626,39 @@ class OptimizationRunSummaryOut(BaseModel):
     n_training_samples: int
     candidate_count: int
     feedback_count: int
+    best_savings_rub_per_ton: float | None = None
+    best_savings_pct: float | None = None
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class WhatIfPredictRequest(BaseModel):
+    ingredient_shares: dict[str, float]
+    process_params: dict[str, float] = Field(default_factory=dict)
+    baseline_batch_id: UUID | None = None
+    alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
+
+
+class WhatIfPropertyPredictionOut(BaseModel):
+    y_hat: float
+    y_low: float
+    y_high: float
+    alpha: float
+    status: WhatIfComplianceStatus
+
+
+class WhatIfPredictResponse(BaseModel):
+    predictions: dict[str, WhatIfPropertyPredictionOut]
+    cost_per_ton_rub: float
+    savings_vs_baseline_rub: float | None
+    savings_pct: float | None = None
+    ood_status: OodStatus
+    ood_distance: float
+    constraint_violations: list[str]
+    feature_contributions: dict[str, dict[str, float]]
+    actual_engine: str
+    cache_hit: bool = False
 
 
 class OptimizationRunDetailOut(OptimizationRunSummaryOut):
@@ -765,6 +832,7 @@ class MolecularCandidateOut(BaseModel):
     is_solved: bool
     synthesis_steps: int | None
     precursors: list[str]
+    precursor_cost_rub_per_kg: float | None = None
     route_tree: RetrosynthesisNode | None
     composite_score: float
     created_at: datetime

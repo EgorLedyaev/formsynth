@@ -7,6 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from ml_core.molecules.cheminformatics import parse_and_canonicalize, validate_molecule
+from ml_core.molecules.retrosynthesis import estimate_precursor_cost_rub_per_kg
 from ml_core.molecules.solubility_model import get_esol_predictor
 from ml_core.schemas.molecules import MoleculeGenerateRequest
 from pydantic import ValidationError
@@ -95,6 +96,7 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
     predicted_properties: dict[str, ConformalInterval] = {}
     max_tanimoto_esol: float | None = None
     esol_ood_status: EsolOodStatus | None = None
+    precursor_cost_rub_per_kg: float | None = None
     raw_preds = (
         cand.predicted_properties_json if isinstance(cand.predicted_properties_json, dict) else {}
     )
@@ -106,9 +108,16 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
             raw_st = iv_raw.get("esol_ood_status")
             if raw_st in ("IN_DOMAIN", "BORDERLINE", "OUT_OF_DOMAIN"):
                 esol_ood_status = cast(EsolOodStatus, str(raw_st))
+            raw_cost = iv_raw.get("precursor_cost_rub_per_kg")
+            if raw_cost is not None:
+                precursor_cost_rub_per_kg = float(raw_cost)
             continue
         if isinstance(iv_raw, dict):
             predicted_properties[str(prop_name)] = ConformalInterval.model_validate(iv_raw)
+
+    precursors_list = [str(p) for p in (cand.precursors_json or [])]
+    if precursor_cost_rub_per_kg is None and bool(cand.is_solved) and precursors_list:
+        precursor_cost_rub_per_kg = estimate_precursor_cost_rub_per_kg(precursors_list)
 
     route_tree = (
         RetrosynthesisNode.model_validate(cand.route_tree_json)
@@ -139,7 +148,8 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
         novelty_passed=bool(cand.novelty_passed),
         is_solved=bool(cand.is_solved),
         synthesis_steps=int(cand.synthesis_steps) if cand.synthesis_steps is not None else None,
-        precursors=[str(p) for p in (cand.precursors_json or [])],
+        precursors=precursors_list,
+        precursor_cost_rub_per_kg=precursor_cost_rub_per_kg,
         route_tree=route_tree,
         composite_score=float(cand.composite_score),
         created_at=cand.created_at,
