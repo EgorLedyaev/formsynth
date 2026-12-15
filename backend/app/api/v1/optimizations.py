@@ -74,6 +74,7 @@ from app.db.rls import set_tenant_context
 from app.etl.cleaner import parse_date_value, parse_numeric_value
 from app.etl.synonyms import normalize_synonym_text
 from app.etl.validators import TargetLimitCheck, check_ingredient_bounds, evaluate_passed_spec
+from app.workers.dispatch import dispatch_celery_task
 from app.workers.ml_tasks import run_optimization_task
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["optimizations"])
@@ -129,6 +130,7 @@ async def _get_optimization_run_or_404(
 
 def _serialize_candidate(cand: OptimizationCandidate) -> OptimizationCandidateOut:
     preds: dict[str, PredictionIntervalOut] = {}
+    feature_contributions: dict[str, dict[str, float]] = {}
     raw_preds = cand.predictions_json if isinstance(cand.predictions_json, dict) else {}
     for prop_name, iv_raw in raw_preds.items():
         if isinstance(iv_raw, dict):
@@ -138,6 +140,11 @@ def _serialize_candidate(cand: OptimizationCandidate) -> OptimizationCandidateOu
                 y_high=float(iv_raw["y_high"]),
                 alpha=float(iv_raw.get("alpha", 0.10)),
             )
+            raw_fc = iv_raw.get("feature_contributions")
+            if isinstance(raw_fc, dict):
+                feature_contributions[prop_name] = {
+                    str(code): float(val) for code, val in raw_fc.items()
+                }
 
     raw_comp = cand.compliance_json if isinstance(cand.compliance_json, dict) else {}
     compliance: dict[str, GoalComplianceStatus] = {
@@ -167,6 +174,7 @@ def _serialize_candidate(cand: OptimizationCandidate) -> OptimizationCandidateOu
         ood_status=cast(OodStatus, cand.ood_status),
         ood_distance=float(cand.ood_distance),
         feedback_batch_id=cand.feedback_batch_id,
+        feature_contributions=feature_contributions,
     )
 
 
@@ -763,6 +771,29 @@ async def _launch_optimization_run(
         "FS-2026" if iteration_number == 1 else f"FS-2026-I{iteration_number}"
     )
 
+    baseline_shares_map: dict[str, float] | None = None
+    baseline_proc_map: dict[str, float | None] | None = None
+    if resolved_baseline_batch_id is not None:
+        base_obj = next((b for b in usable_batches if b.id == resolved_baseline_batch_id), None)
+        if base_obj is not None:
+            b_shares: dict[str, float] = {}
+            for bi in base_obj.ingredients:
+                code = code_by_ing_id.get(bi.ingredient_id)
+                if code:
+                    b_shares[code] = b_shares.get(code, 0.0) + float(bi.effective_share_pct)
+            if b_shares:
+                baseline_shares_map = b_shares
+            b_proc: dict[str, float | None] = {}
+            for bp in base_obj.process_params:
+                pname = name_by_proc_id.get(bp.param_def_id)
+                if pname:
+                    if bp.is_missing or bp.value is None or not math.isfinite(float(bp.value)):
+                        b_proc[pname] = None
+                    else:
+                        b_proc[pname] = float(bp.value)
+            if b_proc:
+                baseline_proc_map = b_proc
+
     try:
         optimize_req = OptimizeRequest(
             ingredients=ing_schemas,
@@ -771,6 +802,8 @@ async def _launch_optimization_run(
             targets=valid_target_schemas,
             historical_samples=historical_samples,
             baseline_cost_per_ton_rub=resolved_baseline_cost,
+            baseline_ingredient_shares=baseline_shares_map,
+            baseline_process_params=baseline_proc_map,
             n_candidates=payload.n_candidates,
             alpha=payload.alpha,
             mass_balance_epsilon=float(project.mass_balance_epsilon),
@@ -827,7 +860,8 @@ async def _launch_optimization_run(
     await session.commit()
 
     try:
-        async_result = run_optimization_task.apply_async(
+        async_result = await dispatch_celery_task(
+            run_optimization_task,
             kwargs={
                 "tenant_id": str(tenant_id),
                 "project_id": str(project_id),

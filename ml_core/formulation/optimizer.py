@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 from ml_core.contracts.errors import ComputeBackendError, ComputeBackendUnavailableError
 from ml_core.formulation.conformal import MapieConformalPredictor
 from ml_core.formulation.constraints import (
+    refine_feasible_formulations,
     resolve_process_param_bounds,
     sample_feasible_formulations_with_anchors,
     sample_process_params,
@@ -42,7 +43,13 @@ _GPU_CATBOOST_BOTORCH_MODEL_VERSION = "gpu-catboost-botorch-qnehvi-mapie-v1"
 _GPU_TABPFN_PARETO_MODEL_VERSION = "gpu-tabpfn-pareto-mapie-v1"
 
 _MIN_OPT_SAMPLES = 3
-_DEFAULT_CPU_POOL_SIZE = 1200
+_DEFAULT_CPU_POOL_SIZE = 1800
+_PHASE2_TOP_SEEDS = 30
+_PHASE2_ROUNDS: tuple[tuple[int, float, float], ...] = (
+    (650, 6.0, 0.12),
+    (600, 2.5, 0.06),
+    (550, 1.0, 0.025),
+)
 _LIMIT_TOL = 1e-9
 _COST_LIMIT_TOL = 1e-6
 _ACTIVE_SHARE_EPS = 1e-6
@@ -172,7 +179,11 @@ def _score_with_botorch_qnehvi(
         raise ComputeBackendError(f"BoTorch qNEHVI execution failed: {exc}") from exc
 
 
-def _nondominated_fronts(obj_matrix: NDArray[np.float64]) -> list[list[int]]:
+def _nondominated_fronts(
+    obj_matrix: NDArray[np.float64],
+    *,
+    max_items: int | None = None,
+) -> list[list[int]]:
     """Partition row indices into exact non-dominated Pareto fronts (minimization)."""
     n = int(obj_matrix.shape[0])
     if n == 0:
@@ -183,6 +194,7 @@ def _nondominated_fronts(obj_matrix: NDArray[np.float64]) -> list[list[int]]:
     # Pairwise dominance: i dominates j iff obj[i] <= obj[j] everywhere and < somewhere.
     remaining = np.arange(n, dtype=np.intp)
     fronts: list[list[int]] = []
+    collected = 0
 
     while remaining.size > 0:
         sub = obj_matrix[remaining]
@@ -210,7 +222,11 @@ def _nondominated_fronts(obj_matrix: NDArray[np.float64]) -> list[list[int]]:
             # Numerical safeguard: break cycle by taking all remaining.
             fronts.append([int(idx) for idx in remaining])
             break
-        fronts.append([int(remaining[pos]) for pos in front_local])
+        front_global = [int(remaining[pos]) for pos in front_local]
+        fronts.append(front_global)
+        collected += len(front_global)
+        if max_items is not None and collected >= max_items:
+            break
         remaining = remaining[is_dominated]
 
     return fronts
@@ -311,6 +327,8 @@ def _select_diverse_pareto_batch(
             tier_indices[4 if in_or_border else 5].append(idx)
 
     ordered_fronts: list[list[int]] = []
+    front_budget = max(target_n * 4, 60)
+    collected_total = 0
     for tier_pos, t_idxs in enumerate(tier_indices):
         if not t_idxs:
             continue
@@ -331,9 +349,13 @@ def _select_diverse_pareto_batch(
                 dtype=np.float64,
             )
             sub_obj = np.hstack([sub_obj, tier2_extra])
-        local_fronts = _nondominated_fronts(sub_obj)
+        remaining_budget = max(target_n * 2, front_budget - collected_total)
+        local_fronts = _nondominated_fronts(sub_obj, max_items=remaining_budget)
         for lf in local_fronts:
             ordered_fronts.append([t_idxs[pos] for pos in lf])
+            collected_total += len(lf)
+        if collected_total >= front_budget and not has_forbidden_pairs:
+            break
 
     selected: list[int] = []
     selected_set: set[int] = set()
@@ -511,6 +533,275 @@ def _build_technologist_warnings(
     return warnings
 
 
+def _evaluate_candidate_batch(
+    *,
+    shares_list: Sequence[dict[str, float]],
+    proc_list: Sequence[dict[str, float]],
+    x_batch: NDArray[np.float64],
+    pool_offset: int,
+    predictors: dict[str, MapieConformalPredictor],
+    ood_detector: LedoitWolfKnnOODDetector,
+    non_cost_targets: Sequence[TargetSpecSchema],
+    cost_targets: Sequence[TargetSpecSchema],
+    target_scales: dict[str, float],
+    prices_map: dict[str, float],
+    conflict_codes: Sequence[str],
+    cost_scale: float,
+    alpha: float,
+) -> list[_EvaluatedCandidate]:
+    """Run vectorized surrogate interval predictions & OOD scoring on a candidate batch."""
+    n_batch = len(shares_list)
+    if n_batch == 0:
+        return []
+
+    pred_arrays: dict[
+        str, tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
+    ] = {
+        spec.property_name: predictors[spec.property_name].predict_interval(x_batch)
+        for spec in non_cost_targets
+    }
+    ood_results = ood_detector.score_points(x_batch)
+
+    evaluated: list[_EvaluatedCandidate] = []
+    for i in range(n_batch):
+        shares = shares_list[i]
+        proc = proc_list[i]
+        cost_val = compute_cost_per_ton(shares, prices_map)
+        ood_status, ood_dist = ood_results[i]
+
+        preds_dict: dict[str, PropertyPredictionInterval] = {}
+        comp_dict: dict[str, GoalComplianceStatus] = {}
+        obj_vals: list[float] = [cost_val]
+        hard_viol = 0.0
+        hard_interval_risk = 0.0
+        hard_pass_count = 0
+
+        for spec in non_cost_targets:
+            y_hat_arr, y_low_arr, y_high_arr = pred_arrays[spec.property_name]
+            y_hat = float(y_hat_arr[i])
+            y_low = float(y_low_arr[i])
+            y_high = float(y_high_arr[i])
+            y_scale = target_scales[spec.property_name]
+
+            preds_dict[spec.property_name] = PropertyPredictionInterval(
+                y_hat=y_hat,
+                y_low=y_low,
+                y_high=y_high,
+                alpha=alpha,
+            )
+            obj_v, point_viol = _evaluate_target_objective(spec, y_hat, y_scale)
+            obj_vals.append(obj_v)
+            hard_viol += point_viol
+
+            c_status, c_margin = _evaluate_interval_compliance(spec, y_hat, y_low, y_high, y_scale)
+            comp_dict[spec.property_name] = c_status
+            hard_interval_risk += c_margin
+            if c_status == GoalComplianceStatus.PASS:
+                hard_pass_count += 1
+
+        for c_spec in cost_targets:
+            c_viol = 0.0
+            if c_spec.min_limit is not None and cost_val < c_spec.min_limit - _COST_LIMIT_TOL:
+                c_viol += (c_spec.min_limit - cost_val) / cost_scale
+            if c_spec.max_limit is not None and cost_val > c_spec.max_limit + _COST_LIMIT_TOL:
+                c_viol += (cost_val - c_spec.max_limit) / cost_scale
+            comp_dict[c_spec.property_name] = (
+                GoalComplianceStatus.PASS if c_viol <= _LIMIT_TOL else GoalComplianceStatus.RISK
+            )
+
+        obj_vals.append(hard_viol)
+        all_hard_pass = hard_pass_count == len(non_cost_targets)
+        branch_sig = tuple(
+            code for code in conflict_codes if shares.get(code, 0.0) > _ACTIVE_SHARE_EPS
+        )
+
+        evaluated.append(
+            _EvaluatedCandidate(
+                pool_index=pool_offset + i,
+                ingredient_shares=shares,
+                process_params=proc,
+                predictions=preds_dict,
+                compliance=comp_dict,
+                cost_per_ton_rub=cost_val,
+                ood_status=ood_status,
+                ood_distance=ood_dist,
+                hard_violation=hard_viol,
+                interval_risk_margin=hard_interval_risk,
+                pass_count=hard_pass_count,
+                all_pass=all_hard_pass,
+                branch_signature=branch_sig,
+                objective_vector=np.asarray(obj_vals, dtype=np.float64),
+            )
+        )
+
+    return evaluated
+
+
+def _select_refinement_seeds(
+    evaluated: Sequence[_EvaluatedCandidate],
+    *,
+    top_k: int = _PHASE2_TOP_SEEDS,
+) -> list[tuple[dict[str, float], dict[str, float]]]:
+    """Select up to ``top_k`` best Pareto & feasible candidates as Phase 2 refinement seeds."""
+    if not evaluated:
+        return []
+
+    obj_all = np.vstack([c.objective_vector for c in evaluated])
+    tiers: list[list[int]] = [[], [], [], [], [], []]
+    for idx, cand in enumerate(evaluated):
+        in_or_border = cand.ood_status != OODStatus.OOD_HIGH_RISK
+        if cand.all_pass:
+            tiers[0 if in_or_border else 1].append(idx)
+        elif cand.hard_violation <= _LIMIT_TOL:
+            tiers[2 if in_or_border else 3].append(idx)
+        else:
+            tiers[4 if in_or_border else 5].append(idx)
+
+    chosen_indices: list[int] = []
+    chosen_set: set[int] = set()
+    for t_idxs in tiers:
+        if not t_idxs or len(chosen_indices) >= top_k:
+            continue
+        remaining_slots = top_k - len(chosen_indices)
+        fronts = _nondominated_fronts(obj_all[t_idxs], max_items=remaining_slots)
+        for front in fronts:
+            front_global = [t_idxs[pos] for pos in front]
+            front_global.sort(
+                key=lambda i: (
+                    _OOD_RANK[evaluated[i].ood_status],
+                    -evaluated[i].pass_count,
+                    round(evaluated[i].hard_violation, 6),
+                    round(evaluated[i].interval_risk_margin, 6),
+                    round(evaluated[i].cost_per_ton_rub, 2),
+                )
+            )
+            for g_idx in front_global:
+                if g_idx not in chosen_set:
+                    chosen_indices.append(g_idx)
+                    chosen_set.add(g_idx)
+                    if len(chosen_indices) >= top_k:
+                        break
+            if len(chosen_indices) >= top_k:
+                break
+
+    return [
+        (evaluated[idx].ingredient_shares, evaluated[idx].process_params)
+        for idx in chosen_indices
+    ]
+
+
+def _compute_feature_contributions(
+    *,
+    chosen: Sequence[_EvaluatedCandidate],
+    request: OptimizeRequest,
+    ingredient_codes: Sequence[str],
+    proc_names: Sequence[str],
+    x_hist: NDArray[np.float64],
+    predictors: dict[str, MapieConformalPredictor],
+    non_cost_targets: Sequence[TargetSpecSchema],
+) -> list[dict[str, dict[str, float]]]:
+    """Compute per-ingredient delta contributions vs baseline formulation for each candidate.
+
+    Uses vectorized midpoint perturbation (exact for linear models and efficiency-aligned
+    to ``y_hat(cand_shares, base_proc) - y_hat(base_shares, base_proc)`` for nonlinear
+    tree ensembles) so unchanged ingredients always have ``0.0`` contribution.
+    """
+    n_chosen = len(chosen)
+    n_ing = len(ingredient_codes)
+    if n_chosen == 0 or n_ing == 0 or not non_cost_targets:
+        return [{} for _ in range(n_chosen)]
+
+    # Reference baseline vector (explicit baseline shares if provided, else historical median).
+    hist_medians = np.nanmedian(x_hist, axis=0)
+    hist_medians = np.where(np.isfinite(hist_medians), hist_medians, 0.0)
+    x_base = hist_medians.copy()
+
+    if request.baseline_ingredient_shares is not None:
+        for j, code in enumerate(ingredient_codes):
+            x_base[j] = float(request.baseline_ingredient_shares.get(code, 0.0))
+    if request.baseline_process_params is not None:
+        for p_idx, p_name in enumerate(proc_names):
+            raw_p = request.baseline_process_params.get(p_name)
+            if raw_p is not None and math.isfinite(float(raw_p)):
+                x_base[n_ing + p_idx] = float(raw_p)
+
+    # Assemble single vectorized query matrix for all candidates and changed ingredients.
+    batch_rows: list[NDArray[np.float64]] = [x_base]
+    cand_ing_row_idx: list[int] = []
+    # Per candidate: list of (ingredient_index, plus_row_idx, minus_row_idx)
+    pair_indices: list[list[tuple[int, int, int]]] = []
+
+    for item in chosen:
+        x_cand_ing = x_base.copy()
+        for j, code in enumerate(ingredient_codes):
+            x_cand_ing[j] = float(item.ingredient_shares.get(code, 0.0))
+        cand_ing_row_idx.append(len(batch_rows))
+        batch_rows.append(x_cand_ing)
+
+        x_mid = 0.5 * (x_base + x_cand_ing)
+        cand_pairs: list[tuple[int, int, int]] = []
+        for j in range(n_ing):
+            if abs(float(x_cand_ing[j] - x_base[j])) <= _ACTIVE_SHARE_EPS:
+                continue
+            x_plus = x_mid.copy()
+            x_plus[j] = x_cand_ing[j]
+            x_minus = x_mid.copy()
+            x_minus[j] = x_base[j]
+            plus_idx = len(batch_rows)
+            batch_rows.append(x_plus)
+            minus_idx = len(batch_rows)
+            batch_rows.append(x_minus)
+            cand_pairs.append((j, plus_idx, minus_idx))
+        pair_indices.append(cand_pairs)
+
+    x_attr = np.vstack(batch_rows)
+    out_contribs: list[dict[str, dict[str, float]]] = [{} for _ in range(n_chosen)]
+
+    for spec in non_cost_targets:
+        y_hat_all, _, _ = predictors[spec.property_name].predict_interval(x_attr)
+        y_base = float(y_hat_all[0])
+        for c_idx in range(n_chosen):
+            y_cand_ing = float(y_hat_all[cand_ing_row_idx[c_idx]])
+            total_delta = y_cand_ing - y_base
+            prop_map: dict[str, float] = {code: 0.0 for code in ingredient_codes}
+            pairs = pair_indices[c_idx]
+            if pairs:
+                raw_effects = [
+                    (j, float(y_hat_all[p_idx] - y_hat_all[m_idx]))
+                    for j, p_idx, m_idx in pairs
+                ]
+                raw_sum = sum(eff for _, eff in raw_effects)
+                abs_sum = sum(abs(eff) for _, eff in raw_effects)
+                residual = total_delta - raw_sum
+                if abs_sum > 1e-9:
+                    for j, eff in raw_effects:
+                        adj = eff + residual * (abs(eff) / abs_sum)
+                        prop_map[ingredient_codes[j]] = round(float(adj), 4)
+                else:
+                    # Fallback when midpoint diffs are flat: split by |delta_share|.
+                    deltas = [
+                        (
+                            j,
+                            abs(
+                                float(
+                                    chosen[c_idx].ingredient_shares.get(ingredient_codes[j], 0.0)
+                                    - x_base[j]
+                                )
+                            ),
+                        )
+                        for j, _, _ in pairs
+                    ]
+                    delta_sum = sum(d for _, d in deltas)
+                    if delta_sum > 1e-9:
+                        for j, d in deltas:
+                            prop_map[ingredient_codes[j]] = round(
+                                float(total_delta * (d / delta_sum)), 4
+                            )
+            out_contribs[c_idx][spec.property_name] = prop_map
+
+    return out_contribs
+
+
 def run_multi_objective_optimization(
     request: OptimizeRequest,
     *,
@@ -520,7 +811,7 @@ def run_multi_objective_optimization(
     model_version: str | None = None,
     allow_cpu_fallback: bool = True,
 ) -> OptimizeResponse:
-    """Run constrained multi-objective Pareto optimization with MAPIE v1 and OOD gating."""
+    """Run two-phase constrained multi-objective Pareto optimization with conformal & OOD gating."""
     n_hist = len(request.historical_samples)
     if n_hist < _MIN_OPT_SAMPLES:
         raise ComputeBackendError(
@@ -555,7 +846,7 @@ def run_multi_objective_optimization(
         x_hist_rows.append(row_vals)
     x_hist = np.asarray(x_hist_rows, dtype=np.float64)
 
-    # 2. Fit per-target MAPIE v1 conformal surrogate predictors on all valid historical rows.
+    # 2. Fit per-target heteroscedastic conformal surrogate predictors on all valid historical rows.
     predictors: dict[str, MapieConformalPredictor] = {}
     target_scales: dict[str, float] = {}
     for target_idx, spec in enumerate(non_cost_targets):
@@ -605,45 +896,6 @@ def run_multi_objective_optimization(
     ood_detector = LedoitWolfKnnOODDetector()
     ood_detector.fit(x_hist)
 
-    # 4. Generate strictly feasible candidate pool paired with historical anchor indices
-    #    so anchor-perturbed recipes preserve paired (composition, process_params) regimes.
-    paired_candidates = sample_feasible_formulations_with_anchors(
-        request.ingredients,
-        request.forbidden_pairs,
-        request.group_constraints,
-        historical_shares=[s.ingredient_shares for s in request.historical_samples],
-        n_samples=_DEFAULT_CPU_POOL_SIZE,
-        random_seed=request.random_seed,
-    )
-    candidate_shares_list = [shares for shares, _ in paired_candidates]
-    candidate_anchor_indices = [anchor_idx for _, anchor_idx in paired_candidates]
-    candidate_proc_list = sample_process_params(
-        resolved_proc_bounds,
-        historical_samples=request.historical_samples,
-        n_samples=len(candidate_shares_list),
-        random_seed=request.random_seed + 1009,
-        anchor_indices=candidate_anchor_indices,
-    )
-
-    n_pool = len(candidate_shares_list)
-    x_pool_rows: list[list[float]] = []
-    for shares, proc in zip(candidate_shares_list, candidate_proc_list, strict=True):
-        row_vals = [float(shares[code]) for code in ingredient_codes]
-        for p_name in proc_names:
-            row_vals.append(float(proc[p_name]))
-        x_pool_rows.append(row_vals)
-    x_pool = np.asarray(x_pool_rows, dtype=np.float64)
-
-    # 5. Vectorized MAPIE prediction & OOD evaluation over entire feasible pool.
-    pred_arrays: dict[
-        str, tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
-    ] = {}
-    for spec in non_cost_targets:
-        pred_arrays[spec.property_name] = predictors[spec.property_name].predict_interval(x_pool)
-
-    ood_results = ood_detector.score_points(x_pool)
-
-    # Identify conflict-graph ingredients for branch-diversity tracking.
     conflict_codes = sorted(
         {
             code
@@ -652,86 +904,113 @@ def run_multi_objective_optimization(
             if code in prices_map
         }
     )
+    cost_scale = max(float(request.baseline_cost_per_ton_rub or 0.0), 10_000.0)
 
-    # Evaluate every candidate in the pool.
-    evaluated: list[_EvaluatedCandidate] = []
-    cost_scale = max(
-        float(request.baseline_cost_per_ton_rub or 0.0),
-        10_000.0,
+    def _to_feature_matrix(
+        shares_seq: Sequence[dict[str, float]],
+        proc_seq: Sequence[dict[str, float]],
+    ) -> NDArray[np.float64]:
+        rows: list[list[float]] = []
+        for shares, proc in zip(shares_seq, proc_seq, strict=True):
+            row = [float(shares[code]) for code in ingredient_codes]
+            for p_name in proc_names:
+                row.append(float(proc[p_name]))
+            rows.append(row)
+        return np.asarray(rows, dtype=np.float64)
+
+    # 4. Phase 1: Global feasible simplex coverage (~1,800 Hit-and-Run + historical anchors).
+    paired_phase1 = sample_feasible_formulations_with_anchors(
+        request.ingredients,
+        request.forbidden_pairs,
+        request.group_constraints,
+        historical_shares=[s.ingredient_shares for s in request.historical_samples],
+        n_samples=_DEFAULT_CPU_POOL_SIZE,
+        random_seed=request.random_seed,
     )
+    phase1_shares = [shares for shares, _ in paired_phase1]
+    phase1_anchors = [anchor_idx for _, anchor_idx in paired_phase1]
+    phase1_proc = sample_process_params(
+        resolved_proc_bounds,
+        historical_samples=request.historical_samples,
+        n_samples=len(phase1_shares),
+        random_seed=request.random_seed + 1009,
+        anchor_indices=phase1_anchors,
+    )
+    x_phase1 = _to_feature_matrix(phase1_shares, phase1_proc)
 
-    for i in range(n_pool):
-        shares = candidate_shares_list[i]
-        proc = candidate_proc_list[i]
-        cost_val = compute_cost_per_ton(shares, prices_map)
-        ood_status, ood_dist = ood_results[i]
+    evaluated: list[_EvaluatedCandidate] = _evaluate_candidate_batch(
+        shares_list=phase1_shares,
+        proc_list=phase1_proc,
+        x_batch=x_phase1,
+        pool_offset=0,
+        predictors=predictors,
+        ood_detector=ood_detector,
+        non_cost_targets=non_cost_targets,
+        cost_targets=cost_targets,
+        target_scales=target_scales,
+        prices_map=prices_map,
+        conflict_codes=conflict_codes,
+        cost_scale=cost_scale,
+        alpha=request.alpha,
+    )
+    x_blocks: list[NDArray[np.float64]] = [x_phase1]
 
-        preds_dict: dict[str, PropertyPredictionInterval] = {}
-        comp_dict: dict[str, GoalComplianceStatus] = {}
-        obj_vals: list[float] = [cost_val]
-        hard_viol = 0.0
-        hard_interval_risk = 0.0
-        hard_pass_count = 0
-
-        for spec in non_cost_targets:
-            y_hat_arr, y_low_arr, y_high_arr = pred_arrays[spec.property_name]
-            y_hat = float(y_hat_arr[i])
-            y_low = float(y_low_arr[i])
-            y_high = float(y_high_arr[i])
-            y_scale = target_scales[spec.property_name]
-
-            preds_dict[spec.property_name] = PropertyPredictionInterval(
-                y_hat=y_hat,
-                y_low=y_low,
-                y_high=y_high,
-                alpha=request.alpha,
-            )
-            obj_v, point_viol = _evaluate_target_objective(spec, y_hat, y_scale)
-            obj_vals.append(obj_v)
-            hard_viol += point_viol
-
-            c_status, c_margin = _evaluate_interval_compliance(spec, y_hat, y_low, y_high, y_scale)
-            comp_dict[spec.property_name] = c_status
-            hard_interval_risk += c_margin
-            if c_status == GoalComplianceStatus.PASS:
-                hard_pass_count += 1
-
-        # Soft cost-limit compliance (cost is already minimized directly as objective 0;
-        # soft cost limits must NOT demote ALL_PASS GOST formulations out of Tier 0).
-        for c_spec in cost_targets:
-            c_viol = 0.0
-            if c_spec.min_limit is not None and cost_val < c_spec.min_limit - _COST_LIMIT_TOL:
-                c_viol += (c_spec.min_limit - cost_val) / cost_scale
-            if c_spec.max_limit is not None and cost_val > c_spec.max_limit + _COST_LIMIT_TOL:
-                c_viol += (cost_val - c_spec.max_limit) / cost_scale
-            comp_dict[c_spec.property_name] = (
-                GoalComplianceStatus.PASS if c_viol <= _LIMIT_TOL else GoalComplianceStatus.RISK
-            )
-
-        obj_vals.append(hard_viol)
-        all_hard_pass = hard_pass_count == len(non_cost_targets)
-        branch_sig = tuple(
-            code for code in conflict_codes if shares.get(code, 0.0) > _ACTIVE_SHARE_EPS
+    seen_pool_keys: set[tuple[float, ...]] = {
+        tuple(
+            [round(shares[code], 4) for code in ingredient_codes]
+            + [round(proc[p_name], 2) for p_name in proc_names]
         )
+        for shares, proc in zip(phase1_shares, phase1_proc, strict=True)
+    }
 
-        evaluated.append(
-            _EvaluatedCandidate(
-                pool_index=i,
-                ingredient_shares=shares,
-                process_params=proc,
-                predictions=preds_dict,
-                compliance=comp_dict,
-                cost_per_ton_rub=cost_val,
-                ood_status=ood_status,
-                ood_distance=ood_dist,
-                hard_violation=hard_viol,
-                interval_risk_margin=hard_interval_risk,
-                pass_count=hard_pass_count,
-                all_pass=all_hard_pass,
-                branch_signature=branch_sig,
-                objective_vector=np.asarray(obj_vals, dtype=np.float64),
-            )
+    # 5. Phase 2: Iterative shrinking-radius local refinement around top-30 Pareto/feasible seeds.
+    for round_idx, (round_n, step_rad_pct, proc_ratio) in enumerate(_PHASE2_ROUNDS):
+        seeds = _select_refinement_seeds(evaluated, top_k=_PHASE2_TOP_SEEDS)
+        if not seeds:
+            break
+        refined_pairs = refine_feasible_formulations(
+            seeds,
+            ingredients=request.ingredients,
+            forbidden_pairs=request.forbidden_pairs,
+            group_constraints=request.group_constraints,
+            resolved_proc_bounds=resolved_proc_bounds,
+            n_samples=round_n,
+            step_radius_pct=step_rad_pct,
+            proc_step_ratio=proc_ratio,
+            random_seed=request.random_seed + 4099 + round_idx * 97,
+            existing_keys=seen_pool_keys,
         )
+        if not refined_pairs:
+            continue
+        r_shares = [s for s, _ in refined_pairs]
+        r_proc = [p for _, p in refined_pairs]
+        for s, p in refined_pairs:
+            seen_pool_keys.add(
+                tuple(
+                    [round(s[code], 4) for code in ingredient_codes]
+                    + [round(p[p_name], 2) for p_name in proc_names]
+                )
+            )
+        x_round = _to_feature_matrix(r_shares, r_proc)
+        round_eval = _evaluate_candidate_batch(
+            shares_list=r_shares,
+            proc_list=r_proc,
+            x_batch=x_round,
+            pool_offset=len(evaluated),
+            predictors=predictors,
+            ood_detector=ood_detector,
+            non_cost_targets=non_cost_targets,
+            cost_targets=cost_targets,
+            target_scales=target_scales,
+            prices_map=prices_map,
+            conflict_codes=conflict_codes,
+            cost_scale=cost_scale,
+            alpha=request.alpha,
+        )
+        evaluated.extend(round_eval)
+        x_blocks.append(x_round)
+
+    x_pool = np.vstack(x_blocks)
 
     # 6. Optional lazy BoTorch qNEHVI scoring on GPU/BoTorch runtime.
     qnehvi_scores: NDArray[np.float64] | None = None
@@ -808,9 +1087,22 @@ def run_multi_objective_optimization(
         )
     )
 
+    # 9. Compute per-ingredient delta contributions vs baseline formulation.
+    feature_contribs_list = _compute_feature_contributions(
+        chosen=chosen,
+        request=request,
+        ingredient_codes=ingredient_codes,
+        proc_names=proc_names,
+        x_hist=x_hist,
+        predictors=predictors,
+        non_cost_targets=non_cost_targets,
+    )
+
     baseline_cost = request.baseline_cost_per_ton_rub
     final_candidates: list[CandidateFormulation] = []
-    for rank_idx, item in enumerate(chosen, start=1):
+    for rank_idx, (item, feat_contribs) in enumerate(
+        zip(chosen, feature_contribs_list, strict=True), start=1
+    ):
         violations = validate_candidate_constraints(
             item.ingredient_shares,
             ingredients=request.ingredients,
@@ -818,7 +1110,7 @@ def run_multi_objective_optimization(
             group_constraints=request.group_constraints,
             process_params=item.process_params,
             process_param_bounds=request.process_param_bounds,
-            simplex_tol=1e-3,
+            simplex_tol=1e-4,
         )
         if violations:
             raise ComputeBackendError(
@@ -851,6 +1143,7 @@ def run_multi_objective_optimization(
                 savings_pct=savings_pct,
                 ood_status=item.ood_status,
                 ood_distance=round(float(item.ood_distance), 4),
+                feature_contributions=feat_contribs,
             )
         )
 

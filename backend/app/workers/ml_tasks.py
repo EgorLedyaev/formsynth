@@ -279,7 +279,18 @@ async def _execute_optimization(
                             mass_sum_pct=float(cand.mass_sum_pct),
                             process_params_json=dict(cand.process_params),
                             predictions_json={
-                                prop: interval.model_dump(mode="json")
+                                prop: {
+                                    **interval.model_dump(mode="json"),
+                                    **(
+                                        {
+                                            "feature_contributions": dict(
+                                                cand.feature_contributions[prop]
+                                            )
+                                        }
+                                        if prop in cand.feature_contributions
+                                        else {}
+                                    ),
+                                }
                                 for prop, interval in cand.predictions.items()
                             },
                             compliance_json={

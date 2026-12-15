@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import date
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -51,13 +52,76 @@ def _build_baseline_pipeline() -> Pipeline:
     )
 
 
-def _safe_r2(y_true: NDArray[np.float64], y_pred: NDArray[np.float64]) -> float:
-    """Compute R2 safely even for tiny time-split windows or constant targets."""
+def compute_censored_residuals(
+    y_true: NDArray[np.float64],
+    y_pred: NDArray[np.float64],
+    is_censored: NDArray[np.bool_] | None = None,
+    directions: Sequence[Literal["lt", "gt"] | None] | None = None,
+) -> NDArray[np.float64]:
+    """Compute signed prediction residuals honoring instrument censoring bounds.
+
+    For left-censored measurements (default ``'lt'``, true value ``<= y_true``), any
+    prediction ``y_pred <= y_true`` satisfies the censoring bound and incurs ``0.0`` error.
+    For right-censored measurements (``'gt'``, true value ``>= y_true``), any prediction
+    ``y_pred >= y_true`` incurs ``0.0`` error.
+    """
+    residuals = np.asarray(y_pred - y_true, dtype=np.float64)
+    if is_censored is None or not bool(np.any(is_censored)):
+        return residuals
+
+    cens_arr = np.asarray(is_censored, dtype=np.bool_)
+    out = residuals.copy()
+    for idx in range(out.shape[0]):
+        if not cens_arr[idx]:
+            continue
+        direction = directions[idx] if (directions is not None and idx < len(directions)) else "lt"
+        if direction == "gt":
+            if y_pred[idx] >= y_true[idx]:
+                out[idx] = 0.0
+        else:
+            # Default: left-censored (<= detection limit)
+            if y_pred[idx] <= y_true[idx]:
+                out[idx] = 0.0
+    return out
+
+
+def compute_censored_coverage(
+    y_true: NDArray[np.float64],
+    y_low: NDArray[np.float64],
+    y_high: NDArray[np.float64],
+    is_censored: NDArray[np.bool_] | None = None,
+    directions: Sequence[Literal["lt", "gt"] | None] | None = None,
+) -> NDArray[np.bool_]:
+    """Check conformal interval coverage while honoring censoring bounds."""
+    covered = np.asarray((y_true >= y_low) & (y_true <= y_high), dtype=np.bool_)
+    if is_censored is None or not bool(np.any(is_censored)):
+        return covered
+
+    cens_arr = np.asarray(is_censored, dtype=np.bool_)
+    out = covered.copy()
+    for idx in range(out.shape[0]):
+        if not cens_arr[idx]:
+            continue
+        direction = directions[idx] if (directions is not None and idx < len(directions)) else "lt"
+        if direction == "gt":
+            out[idx] = bool(y_high[idx] >= y_true[idx])
+        else:
+            out[idx] = bool(y_low[idx] <= y_true[idx])
+    return out
+
+
+def _safe_r2_from_residuals(
+    y_true: NDArray[np.float64],
+    residuals: NDArray[np.float64],
+) -> float:
+    """Compute R2 safely from (possibly censored) residuals."""
     if y_true.shape[0] < 2:
-        return 1.0 if np.allclose(y_true, y_pred) else 0.0
-    if float(np.var(y_true)) == 0.0:
-        return 1.0 if np.allclose(y_true, y_pred) else 0.0
-    return float(r2_score(y_true, y_pred))
+        return 1.0 if np.allclose(residuals, 0.0) else 0.0
+    ss_tot = float(np.sum((y_true - float(np.mean(y_true))) ** 2))
+    if ss_tot <= 0.0:
+        return 1.0 if np.allclose(residuals, 0.0) else 0.0
+    ss_res = float(np.sum(residuals**2))
+    return float(1.0 - ss_res / ss_tot)
 
 
 def _build_outer_folds(
@@ -156,6 +220,11 @@ def run_blind_retrotest(
             if request.censored_masks is not None
             else None
         )
+        censored_dir_col: list[Literal["lt", "gt"] | None] | None = (
+            request.censored_directions.get(target_name)
+            if request.censored_directions is not None
+            else None
+        )
 
         outer_folds = _build_outer_folds(
             mode=request.mode,
@@ -170,6 +239,8 @@ def run_blind_retrotest(
         y_low_list: list[float] = []
         y_high_list: list[float] = []
         base_list: list[float] = []
+        cens_flag_list: list[bool] = []
+        cens_dir_list: list[Literal["lt", "gt"] | None] = []
         target_points: list[RetrotestPredictionPoint] = []
 
         for train_idx, val_idx in outer_folds:
@@ -226,12 +297,19 @@ def run_blind_retrotest(
                 is_censored_v = (
                     bool(censored_mask[orig_idx]) if censored_mask is not None else False
                 )
+                cens_dir_v: Literal["lt", "gt"] | None = (
+                    censored_dir_col[orig_idx]
+                    if (censored_dir_col is not None and orig_idx < len(censored_dir_col))
+                    else None
+                )
 
                 y_true_list.append(y_true_v)
                 y_hat_list.append(y_hat_v)
                 y_low_list.append(y_low_v)
                 y_high_list.append(y_high_v)
                 base_list.append(float(base_preds_fold[local_pos]))
+                cens_flag_list.append(is_censored_v)
+                cens_dir_list.append(cens_dir_v)
 
                 prev_ood = row_ood_status.get(orig_idx)
                 if prev_ood is None or _OOD_RANK[ood_status_v] > _OOD_RANK[prev_ood]:
@@ -258,13 +336,20 @@ def run_blind_retrotest(
         y_low_arr = np.asarray(y_low_list, dtype=np.float64)
         y_high_arr = np.asarray(y_high_list, dtype=np.float64)
         base_arr = np.asarray(base_list, dtype=np.float64)
+        cens_arr = np.asarray(cens_flag_list, dtype=np.bool_)
 
-        r2_val = _safe_r2(y_true_arr, y_hat_arr)
-        mae_val = float(mean_absolute_error(y_true_arr, y_hat_arr))
-        rmse_val = float(math.sqrt(mean_squared_error(y_true_arr, y_hat_arr)))
-        picp_val = float(np.mean((y_true_arr >= y_low_arr) & (y_true_arr <= y_high_arr)))
-        baseline_r2 = _safe_r2(y_true_arr, base_arr)
-        baseline_mae = float(mean_absolute_error(y_true_arr, base_arr))
+        model_res = compute_censored_residuals(y_true_arr, y_hat_arr, cens_arr, cens_dir_list)
+        base_res = compute_censored_residuals(y_true_arr, base_arr, cens_arr, cens_dir_list)
+        coverage_arr = compute_censored_coverage(
+            y_true_arr, y_low_arr, y_high_arr, cens_arr, cens_dir_list
+        )
+
+        r2_val = _safe_r2_from_residuals(y_true_arr, model_res)
+        mae_val = float(np.mean(np.abs(model_res)))
+        rmse_val = float(math.sqrt(float(np.mean(model_res**2))))
+        picp_val = float(np.mean(coverage_arr))
+        baseline_r2 = _safe_r2_from_residuals(y_true_arr, base_res)
+        baseline_mae = float(np.mean(np.abs(base_res)))
 
         metrics.append(
             RetrotestMetricRow(

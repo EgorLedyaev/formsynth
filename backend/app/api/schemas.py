@@ -558,6 +558,7 @@ class OptimizationCandidateOut(BaseModel):
     ood_status: OodStatus
     ood_distance: float
     feedback_batch_id: UUID | None
+    feature_contributions: dict[str, dict[str, float]] = Field(default_factory=dict)
 
 
 class ParetoPointOut(BaseModel):

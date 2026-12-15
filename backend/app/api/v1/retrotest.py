@@ -42,6 +42,7 @@ from app.db.models import (
     TargetSpec,
 )
 from app.db.rls import set_tenant_context
+from app.workers.dispatch import dispatch_celery_task
 from app.workers.ml_tasks import run_retrotest_task
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["retrotest"])
@@ -440,6 +441,9 @@ async def create_retrotest_run(
     x_matrix: list[list[float | None]] = []
     y_map: dict[str, list[float | None]] = {tname: [] for tname in selected_targets}
     censored_masks: dict[str, list[bool]] = {tname: [] for tname in selected_targets}
+    censored_directions: dict[str, list[Literal["lt", "gt"] | None]] = {
+        tname: [] for tname in selected_targets
+    }
     dates_list: list[date | None] = []
     batch_id_map: dict[str, dict[str, str | None]] = {}
 
@@ -480,6 +484,13 @@ async def create_retrotest_run(
             censored_masks[tname].append(
                 bool(prop_item is not None and prop_item.censored_flag is not None)
             )
+            raw_flag = prop_item.censored_flag if prop_item is not None else None
+            if raw_flag == "gt":
+                censored_directions[tname].append("gt")
+            elif raw_flag == "lt":
+                censored_directions[tname].append("lt")
+            else:
+                censored_directions[tname].append(None)
 
         dates_list.append(batch.experiment_date)
         batch_id_map[str(row_idx)] = {
@@ -497,6 +508,7 @@ async def create_retrotest_run(
             X=x_matrix,
             y=y_map,
             censored_masks=censored_masks,
+            censored_directions=censored_directions,
             dates=dates_list,
             mode=MlSplitMode(payload.mode),
             alpha=payload.alpha,
@@ -547,7 +559,8 @@ async def create_retrotest_run(
     await session.commit()
 
     try:
-        async_result = run_retrotest_task.apply_async(
+        async_result = await dispatch_celery_task(
+            run_retrotest_task,
             kwargs={
                 "tenant_id": str(current_user.tenant_id),
                 "project_id": str(project_id),

@@ -53,6 +53,7 @@ from app.etl.validators import (
     check_mass_balance,
     normalize_shares_to_100,
 )
+from app.workers.dispatch import dispatch_celery_task
 from app.workers.etl_tasks import process_etl_upload_task
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["etl"])
@@ -486,7 +487,8 @@ async def commit_upload(
 
     commit_dict = payload.model_dump(mode="json")
     try:
-        async_result = process_etl_upload_task.apply_async(
+        async_result = await dispatch_celery_task(
+            process_etl_upload_task,
             kwargs={
                 "tenant_id": str(current_user.tenant_id),
                 "project_id": str(project_id),

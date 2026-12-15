@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -229,6 +230,7 @@ class RetrotestRequest(BaseModel):
     X: list[list[float | None]]
     y: dict[str, list[float | None]]
     censored_masks: dict[str, list[bool]] | None = None
+    censored_directions: dict[str, list[Literal["lt", "gt"] | None]] | None = None
     dates: list[date | None] | None = None
     mode: SplitMode = SplitMode.KFOLD
     alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
@@ -284,6 +286,19 @@ class RetrotestRequest(BaseModel):
                 if len(mask) != n_rows:
                     raise ValueError(
                         f"censored_masks['{target_name}'] has length {len(mask)}, "
+                        f"expected {n_rows}."
+                    )
+
+        if self.censored_directions is not None:
+            for target_name, dirs in self.censored_directions.items():
+                if target_name not in valid_target_set:
+                    raise ValueError(
+                        f"censored_directions contains unknown target '{target_name}'; "
+                        f"expected one of {self.target_names}."
+                    )
+                if len(dirs) != n_rows:
+                    raise ValueError(
+                        f"censored_directions['{target_name}'] has length {len(dirs)}, "
                         f"expected {n_rows}."
                     )
 
@@ -383,6 +398,8 @@ class OptimizeRequest(BaseModel):
     targets: list[TargetSpecSchema] = Field(min_length=1)
     historical_samples: list[FormulationSampleSchema] = Field(min_length=1)
     baseline_cost_per_ton_rub: float | None = Field(default=None, ge=0.0)
+    baseline_ingredient_shares: dict[str, float] | None = None
+    baseline_process_params: dict[str, float | None] | None = None
     n_candidates: int = Field(default=10, ge=5, le=15)
     alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
     mass_balance_epsilon: float = Field(default=DEFAULT_MASS_BALANCE_EPSILON, gt=0.0, le=5.0)
@@ -433,6 +450,7 @@ class CandidateFormulation(BaseModel):
     savings_pct: float | None = None
     ood_status: OODStatus
     ood_distance: float = Field(ge=0.0)
+    feature_contributions: dict[str, dict[str, float]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_simplex_and_shares(self) -> CandidateFormulation:

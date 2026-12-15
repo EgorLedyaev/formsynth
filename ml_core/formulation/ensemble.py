@@ -1,4 +1,4 @@
-"""Leakage-free surrogate ensemble regressor for FormSynth Formulation Engine (Core 1).
+"""Leakage-free adaptive detrended OOF-stacking surrogate ensemble for FormSynth Core 1.
 
 CRITICAL INVARIANT (docs/03_domain_invariants.md Section 4.1):
 This module MUST NEVER import ``torch``, ``torch.cuda``, or ``tabpfn`` at module import time.
@@ -12,21 +12,23 @@ from typing import Any
 import numpy as np
 from catboost import CatBoostRegressor
 from numpy.typing import ArrayLike, NDArray
+from scipy.optimize import nnls
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import Ridge, RidgeCV
+from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import check_array, check_is_fitted, check_X_y
-from xgboost import XGBRegressor
 
 from ml_core.contracts.errors import ComputeBackendUnavailableError
 
-_MIN_FULL_ENSEMBLE_ROWS = 10
+_MIN_OOF_STACK_ROWS = 10
 _MIN_XGB_ROWS = 15
-_MIN_RESIDUAL_TREE_ROWS = 4
+_MIN_TINY_ENSEMBLE_ROWS = 4
 _CONSTANT_TARGET_TOL = 1e-12
+_RIDGE_ALPHAS: NDArray[np.float64] = np.logspace(-2, 4, 13, dtype=np.float64)
 
 
 def _has_tabpfn_package() -> bool:
@@ -34,16 +36,173 @@ def _has_tabpfn_package() -> bool:
     return importlib.util.find_spec("tabpfn") is not None
 
 
+def _has_xgboost_package() -> bool:
+    """Check whether XGBoost is available."""
+    return importlib.util.find_spec("xgboost") is not None
+
+
+def _build_tree_learners(
+    n_samples: int,
+    random_state: int,
+    *,
+    oof_mode: bool = False,
+) -> list[tuple[str, Any]]:
+    """Construct nonlinear tree learners with depth/regularization adapted to ``n_samples``."""
+    if n_samples < 40:
+        cb_iters = 35 if oof_mode else 65
+        cb_depth = 3
+        cb_l2 = 6.0
+        cb_lr = 0.06
+        et_trees = 25 if oof_mode else 55
+        et_depth = 5
+        et_min_leaf = 2
+        xgb_trees = 30 if oof_mode else 60
+        xgb_depth = 2
+        xgb_lr = 0.06
+        xgb_lambda = 5.0
+    elif n_samples < 100:
+        cb_iters = 45 if oof_mode else 90
+        cb_depth = 4
+        cb_l2 = 4.0
+        cb_lr = 0.06
+        et_trees = 30 if oof_mode else 70
+        et_depth = 7
+        et_min_leaf = 2
+        xgb_trees = 40 if oof_mode else 80
+        xgb_depth = 3
+        xgb_lr = 0.06
+        xgb_lambda = 3.5
+    else:
+        cb_iters = 60 if oof_mode else 120
+        cb_depth = 5
+        cb_l2 = 3.0
+        cb_lr = 0.05
+        et_trees = 40 if oof_mode else 85
+        et_depth = 8
+        et_min_leaf = 2
+        xgb_trees = 50 if oof_mode else 100
+        xgb_depth = 3
+        xgb_lr = 0.05
+        xgb_lambda = 3.0
+
+    cb_model = CatBoostRegressor(
+        iterations=cb_iters,
+        depth=cb_depth,
+        learning_rate=cb_lr,
+        l2_leaf_reg=cb_l2,
+        border_count=64,
+        random_seed=random_state,
+        verbose=0,
+        allow_writing_files=False,
+        thread_count=1,
+    )
+    et_model = ExtraTreesRegressor(
+        n_estimators=et_trees,
+        max_depth=et_depth,
+        min_samples_leaf=et_min_leaf,
+        random_state=random_state,
+        n_jobs=1,
+    )
+
+    third_name: str
+    third_model: Any
+    if n_samples >= _MIN_XGB_ROWS and _has_xgboost_package():
+        from xgboost import XGBRegressor  # noqa: PLC0415
+
+        third_name = "xgb"
+        third_model = XGBRegressor(
+            n_estimators=xgb_trees,
+            max_depth=xgb_depth,
+            learning_rate=xgb_lr,
+            reg_lambda=xgb_lambda,
+            subsample=0.85,
+            colsample_bytree=0.85,
+            tree_method="hist",
+            max_bin=64,
+            random_state=random_state,
+            n_jobs=1,
+            verbosity=0,
+        )
+    else:
+        third_name = "hgb"
+        third_model = HistGradientBoostingRegressor(
+            max_iter=45 if oof_mode else 70,
+            max_depth=3,
+            learning_rate=0.05,
+            min_samples_leaf=3,
+            l2_regularization=3.0,
+            random_state=random_state,
+        )
+
+    return [
+        ("catboost", cb_model),
+        ("extra_trees", et_model),
+        (third_name, third_model),
+    ]
+
+
+def _solve_simplex_nnls(oof_preds: NDArray[np.float64], y: NDArray[np.float64]) -> list[float]:
+    """Fit non-negative convex stacking weights summing to 1 via ``scipy.optimize.nnls``."""
+    n_samples, n_models = oof_preds.shape
+    if n_models == 0:
+        return []
+    if n_models == 1:
+        return [1.0]
+
+    y_scale = max(float(np.std(y)), 1.0)
+    penalty = 20.0 * y_scale * float(np.sqrt(max(n_samples, 1)))
+    aug_a = np.vstack([oof_preds, np.full((1, n_models), penalty, dtype=np.float64)])
+    aug_b = np.concatenate([y, np.array([penalty], dtype=np.float64)])
+
+    raw_weights, _ = nnls(aug_a, aug_b)
+    raw_weights = np.clip(np.asarray(raw_weights, dtype=np.float64), 0.0, None)
+    total = float(np.sum(raw_weights))
+    if not np.isfinite(total) or total <= 1e-12:
+        return [1.0 / n_models for _ in range(n_models)]
+
+    norm_weights = raw_weights / total
+    return [float(w) for w in norm_weights]
+
+
+def _fit_ridge_precision_inverse(
+    x_arr: NDArray[np.float64],
+    alpha: float,
+) -> NDArray[np.float64]:
+    """Compute regularized design inverse ``(X_aug^T X_aug + alpha * I)^-1`` for leverage."""
+    n_samples, n_features = x_arr.shape
+    x_aug = np.hstack([x_arr, np.ones((n_samples, 1), dtype=np.float64)])
+    reg = np.eye(n_features + 1, dtype=np.float64) * max(float(alpha), 1e-3)
+    reg[-1, -1] = 1e-6  # minimal penalty on intercept
+    gram = x_aug.T @ x_aug + reg
+    try:
+        inv_gram = np.linalg.pinv(gram, rcond=1e-10)
+    except np.linalg.LinAlgError:
+        inv_gram = np.eye(n_features + 1, dtype=np.float64) / max(float(n_samples), 1.0)
+    return np.asarray(inv_gram, dtype=np.float64)
+
+
 class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
-    """Small-data regularized surrogate ensemble compatible with sklearn clone and MAPIE v1.
+    """Adaptive leakage-free detrended OOF-stacking surrogate ensemble (Core 1).
 
-    In ``local_cpu`` mode (``use_tabpfn=False``), fits a Ridge linear trend backbone plus a
-    diverse nonlinear residual ensemble (CatBoost + ExtraTrees + XGBoost/HistGradientBoosting)
-    regularized for noisy industrial formulation datasets (N=20..500).
+    In ``local_cpu`` mode (``use_tabpfn=False``), builds a 4-member adaptive pool:
+    1. ``RidgeCV(alphas=np.logspace(-2, 4, 13))`` — optimal L2 linear backbone.
+    2. ``CatBoostRegressor`` on ``RidgeCV`` residuals (adaptive depth/L2/iterations).
+    3. ``ExtraTreesRegressor`` on ``RidgeCV`` residuals (smooth randomized forest).
+    4. ``XGBRegressor`` (or ``HistGradientBoostingRegressor`` on small ``N``) on ``RidgeCV``
+       residuals.
 
-    In GPU mode (``use_tabpfn=True``), lazily loads ``TabPFNRegressor`` (0.55 weight) blended
-    with ``CatBoostRegressor`` (0.45 weight). Never imports ``torch`` or ``tabpfn`` at module
-    import time.
+    Every residual model predicts ``RidgeCV(x) + tree_j(x)`` so linear extrapolation is
+    preserved in chronological ``time_split`` while pure nonlinear targets automatically
+    drive ``RidgeCV`` to strong regularization (flat mean) and shift OOF NNLS weights to
+    the tree learners. Non-negative weights summing to 1 are fitted via ``scipy.optimize.nnls``
+    strictly on inner out-of-fold predictions inside the training fold.
+
+    Exposes ``predict_member_std(X)`` combining ensemble member disagreement, ``ExtraTrees``
+    within-forest variance, and Bayesian Ridge leverage uncertainty so heteroscedastic
+    conformal intervals widen smoothly in sparse or extrapolated regions.
+
+    In GPU mode (``use_tabpfn=True``), lazily loads ``TabPFNRegressor`` blended with
+    ``CatBoostRegressor``. Never imports ``torch`` or ``tabpfn`` at module import time.
     """
 
     def __init__(
@@ -59,7 +218,7 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         self.allow_cpu_fallback = allow_cpu_fallback
 
     def fit(self, X: ArrayLike, y: ArrayLike) -> FormulationEnsembleRegressor:
-        """Fit the surrogate ensemble strictly on the provided training fold."""
+        """Fit the OOF-stacked surrogate ensemble strictly on the provided training fold."""
         x_arr_raw, y_arr_raw = check_X_y(
             X,
             y,
@@ -72,12 +231,22 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         n_samples = int(x_arr.shape[0])
         self.n_features_in_: int = int(x_arr.shape[1])
 
-        if float(np.ptp(y_arr)) <= _CONSTANT_TARGET_TOL or n_samples < _MIN_RESIDUAL_TREE_ROWS:
-            base_ridge = Ridge(alpha=1.0)
+        # Constant target or ultra-tiny fold (< 4 rows): regularized linear model only.
+        if float(np.ptp(y_arr)) <= _CONSTANT_TARGET_TOL or n_samples < _MIN_TINY_ENSEMBLE_ROWS:
+            base_ridge: Any = (
+                RidgeCV(alphas=_RIDGE_ALPHAS) if n_samples >= 3 else Ridge(alpha=1.0)
+            )
             base_ridge.fit(x_arr, y_arr)
+            ridge_alpha = float(getattr(base_ridge, "alpha_", 1.0))
             self.base_linear_: Any = base_ridge
-            self.estimators_: list[Any] = []
-            self.weights_: list[float] = []
+            self.estimator_names_: list[str] = ["ridge_cv"]
+            self.estimators_: list[Any] = [base_ridge]
+            self.residual_mode_: bool = False
+            self.weights_: list[float] = [1.0]
+            self.ridge_inv_gram_: NDArray[np.float64] = _fit_ridge_precision_inverse(
+                x_arr, ridge_alpha
+            )
+            self.oof_noise_scale_: float = float(np.std(y_arr))
             self.used_tabpfn_: bool = False
             self.actual_engine_: str = "catboost_et_hgb_cpu"
             self.is_fitted_: bool = True
@@ -102,8 +271,12 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
                 tabpfn_model.fit(x_arr, y_arr)
                 catboost_model.fit(x_arr, y_arr)
                 self.base_linear_ = None
+                self.estimator_names_ = ["tabpfn", "catboost"]
                 self.estimators_ = [tabpfn_model, catboost_model]
+                self.residual_mode_ = False
                 self.weights_ = [0.55, 0.45]
+                self.ridge_inv_gram_ = _fit_ridge_precision_inverse(x_arr, 1.0)
+                self.oof_noise_scale_ = float(np.std(y_arr)) * 0.25
                 self.used_tabpfn_ = True
                 self.actual_engine_ = (
                     "tabpfn_v2_gpu"
@@ -119,104 +292,199 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
                     "Install 'tabpfn' on a GPU worker or run with COMPUTE_BACKEND=local_cpu."
                 )
 
-        # CPU small-data regularized mode: smooth Ridge trend + diverse nonlinear residual trees.
-        base_linear = Ridge(alpha=1.0)
-        base_linear.fit(x_arr, y_arr)
-        linear_preds = np.asarray(base_linear.predict(x_arr), dtype=np.float64).reshape(-1)
-        residuals = y_arr - linear_preds
+        # Safe regularized fallback for ultra-small folds (4 <= n_samples < 10).
+        if n_samples < _MIN_OOF_STACK_ROWS:
+            ridge_tiny = RidgeCV(alphas=_RIDGE_ALPHAS)
+            ridge_tiny.fit(x_arr, y_arr)
+            lin_preds = np.asarray(ridge_tiny.predict(x_arr), dtype=np.float64).reshape(-1)
+            residuals = y_arr - lin_preds
+            ridge_alpha = float(getattr(ridge_tiny, "alpha_", 1.0))
 
-        self.base_linear_ = base_linear
+            if float(np.ptp(residuals)) <= _CONSTANT_TARGET_TOL:
+                self.base_linear_ = ridge_tiny
+                self.estimator_names_ = ["ridge_cv"]
+                self.estimators_ = [ridge_tiny]
+                self.residual_mode_ = False
+                self.weights_ = [1.0]
+            else:
+                et_tiny = ExtraTreesRegressor(
+                    n_estimators=45,
+                    max_depth=3,
+                    min_samples_leaf=2,
+                    random_state=self.random_state,
+                    n_jobs=1,
+                )
+                et_tiny.fit(x_arr, residuals)
+                self.base_linear_ = ridge_tiny
+                self.estimator_names_ = ["ridge_cv", "extra_trees"]
+                self.estimators_ = [ridge_tiny, et_tiny]
+                self.residual_mode_ = True
+                self.weights_ = [0.60, 0.40]
 
-        if float(np.ptp(residuals)) <= _CONSTANT_TARGET_TOL:
-            self.estimators_ = []
-            self.weights_ = []
-            self.used_tabpfn_ = False
-            self.actual_engine_ = "catboost_et_hgb_cpu"
-            self.is_fitted_ = True
-            return self
-
-        if n_samples < _MIN_FULL_ENSEMBLE_ROWS:
-            tiny_et = ExtraTreesRegressor(
-                n_estimators=60,
-                max_depth=4,
-                min_samples_leaf=2,
-                random_state=self.random_state,
-                n_jobs=1,
+            self.ridge_inv_gram_ = _fit_ridge_precision_inverse(x_arr, ridge_alpha)
+            self.oof_noise_scale_ = max(
+                float(np.std(residuals)),
+                1e-6 * max(float(np.std(y_arr)), 1.0),
             )
-            tiny_et.fit(x_arr, residuals)
-            self.estimators_ = [tiny_et]
-            self.weights_ = [1.0]
             self.used_tabpfn_ = False
             self.actual_engine_ = "catboost_et_hgb_cpu"
             self.is_fitted_ = True
             return self
 
-        cb_model = CatBoostRegressor(
-            iterations=120,
-            depth=4,
-            learning_rate=0.06,
-            l2_leaf_reg=5.0,
-            random_seed=self.random_state,
-            verbose=0,
-            allow_writing_files=False,
-            thread_count=1,
-        )
-        et_model = ExtraTreesRegressor(
-            n_estimators=80,
-            max_depth=6,
-            min_samples_leaf=2,
+        # Leakage-free 3-fold inner OOF stacking strictly inside the provided training fold.
+        n_oof_splits = 3
+        oof_splitter = KFold(
+            n_splits=n_oof_splits,
+            shuffle=True,
             random_state=self.random_state,
-            n_jobs=1,
         )
-        third_model: Any
-        if n_samples >= _MIN_XGB_ROWS:
-            third_model = XGBRegressor(
-                n_estimators=80,
-                max_depth=3,
-                learning_rate=0.06,
-                reg_lambda=5.0,
-                subsample=0.85,
-                colsample_bytree=0.85,
-                random_state=self.random_state,
-                n_jobs=1,
-                verbosity=0,
+        template_trees = _build_tree_learners(n_samples, self.random_state, oof_mode=False)
+        n_models = 1 + len(template_trees)  # [ridge_cv, ridge+cb, ridge+et, ridge+xgb/hgb]
+        oof_matrix = np.zeros((n_samples, n_models), dtype=np.float64)
+
+        for fold_idx, (tr_idx, val_idx) in enumerate(oof_splitter.split(x_arr)):
+            x_tr, y_tr = x_arr[tr_idx], y_arr[tr_idx]
+            x_val = x_arr[val_idx]
+
+            fold_ridge = RidgeCV(alphas=_RIDGE_ALPHAS)
+            fold_ridge.fit(x_tr, y_tr)
+            tr_lin = np.asarray(fold_ridge.predict(x_tr), dtype=np.float64).reshape(-1)
+            val_lin = np.asarray(fold_ridge.predict(x_val), dtype=np.float64).reshape(-1)
+            tr_res = y_tr - tr_lin
+            oof_matrix[val_idx, 0] = val_lin
+
+            if float(np.ptp(tr_res)) <= _CONSTANT_TARGET_TOL:
+                for m_idx in range(1, n_models):
+                    oof_matrix[val_idx, m_idx] = val_lin
+                continue
+
+            fold_trees = _build_tree_learners(
+                int(len(tr_idx)),
+                self.random_state + 17 * (fold_idx + 1),
+                oof_mode=True,
             )
+            for t_idx, (_, tree_model) in enumerate(fold_trees, start=1):
+                tree_model.fit(x_tr, tr_res)
+                val_res_pred = np.asarray(
+                    tree_model.predict(x_val), dtype=np.float64
+                ).reshape(-1)
+                oof_matrix[val_idx, t_idx] = val_lin + val_res_pred
+
+        weights = _solve_simplex_nnls(oof_matrix, y_arr)
+        oof_blend = oof_matrix @ np.asarray(weights, dtype=np.float64)
+        oof_noise = float(np.sqrt(np.mean((y_arr - oof_blend) ** 2)))
+
+        # Fit final base linear model + residual tree models on 100% of the training fold.
+        final_ridge = RidgeCV(alphas=_RIDGE_ALPHAS)
+        final_ridge.fit(x_arr, y_arr)
+        final_lin = np.asarray(final_ridge.predict(x_arr), dtype=np.float64).reshape(-1)
+        final_res = y_arr - final_lin
+        final_alpha = float(getattr(final_ridge, "alpha_", 1.0))
+
+        final_names: list[str] = ["ridge_cv"]
+        final_estimators: list[Any] = [final_ridge]
+
+        if float(np.ptp(final_res)) <= _CONSTANT_TARGET_TOL:
+            self.base_linear_ = final_ridge
+            self.estimator_names_ = final_names
+            self.estimators_ = final_estimators
+            self.residual_mode_ = False
+            self.weights_ = [1.0]
         else:
-            third_model = HistGradientBoostingRegressor(
-                max_iter=80,
-                max_depth=4,
-                learning_rate=0.05,
-                min_samples_leaf=3,
-                l2_regularization=2.0,
-                random_state=self.random_state,
-            )
+            for name, tree_model in template_trees:
+                tree_model.fit(x_arr, final_res)
+                final_names.append(name)
+                final_estimators.append(tree_model)
+            self.base_linear_ = final_ridge
+            self.estimator_names_ = final_names
+            self.estimators_ = final_estimators
+            self.residual_mode_ = True
+            self.weights_ = weights
 
-        cb_model.fit(x_arr, residuals)
-        et_model.fit(x_arr, residuals)
-        third_model.fit(x_arr, residuals)
-
-        self.estimators_ = [cb_model, et_model, third_model]
-        self.weights_ = [0.45, 0.30, 0.25]
+        self.ridge_inv_gram_ = _fit_ridge_precision_inverse(x_arr, final_alpha)
+        self.oof_noise_scale_ = max(oof_noise, 1e-6 * max(float(np.std(y_arr)), 1.0))
         self.used_tabpfn_ = False
         self.actual_engine_ = "catboost_et_hgb_cpu"
         self.is_fitted_ = True
         return self
 
+    def _predict_member_matrix(self, x_arr: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Return matrix of shape ``(n_models, n_samples)`` with each member's full prediction."""
+        if not self.estimators_:
+            return np.zeros((1, x_arr.shape[0]), dtype=np.float64)
+
+        if self.residual_mode_ and self.base_linear_ is not None:
+            base_pred = np.asarray(self.base_linear_.predict(x_arr), dtype=np.float64).reshape(-1)
+            rows: list[NDArray[np.float64]] = [base_pred]
+            for tree_est in self.estimators_[1:]:
+                res_pred = np.asarray(tree_est.predict(x_arr), dtype=np.float64).reshape(-1)
+                rows.append(base_pred + res_pred)
+            return np.vstack(rows)
+
+        rows = [
+            np.asarray(estimator.predict(x_arr), dtype=np.float64).reshape(-1)
+            for estimator in self.estimators_
+        ]
+        return np.vstack(rows)
+
     def predict(self, X: ArrayLike) -> NDArray[np.float64]:
-        """Predict target values for query formulations."""
+        """Predict target values for query formulations via OOF-stacked convex weights."""
         check_is_fitted(self, ["n_features_in_", "estimators_", "weights_", "is_fitted_"])
         x_arr = np.asarray(check_array(X, dtype=np.float64), dtype=np.float64)
+        member_preds = self._predict_member_matrix(x_arr)
+        weights_arr = np.asarray(self.weights_, dtype=np.float64)
+        return np.asarray(weights_arr @ member_preds, dtype=np.float64).reshape(-1)
 
-        if self.base_linear_ is not None:
-            pred = np.asarray(self.base_linear_.predict(x_arr), dtype=np.float64).reshape(-1)
-        else:
-            pred = np.zeros(x_arr.shape[0], dtype=np.float64)
+    def predict_member_std(self, X: ArrayLike) -> NDArray[np.float64]:
+        """Estimate local epistemic uncertainty via ensemble, forest, and leverage spread.
 
-        for estimator, weight in zip(self.estimators_, self.weights_, strict=True):
-            est_pred = np.asarray(estimator.predict(x_arr), dtype=np.float64).reshape(-1)
-            pred = pred + weight * est_pred
+        Combines strictly train-fold-fitted epistemic components:
+        1. Weighted disagreement across the OOF-stacked base learners (with a 20% uniform
+           damping floor so single-learner dominance does not collapse spread).
+        2. Individual tree dispersion from ``ExtraTreesRegressor`` (when present).
+        3. Bayesian Ridge leverage variance ``sigma_oof^2 * (x_aug^T H^-1 x_aug)`` so
+           extrapolated/sparse points reliably receive wider uncertainty even on near-linear
+           formulation targets.
+        """
+        check_is_fitted(self, ["n_features_in_", "estimators_", "weights_", "is_fitted_"])
+        x_arr = np.asarray(check_array(X, dtype=np.float64), dtype=np.float64)
+        n_queries = int(x_arr.shape[0])
 
-        return pred
+        total_var = np.zeros(n_queries, dtype=np.float64)
+
+        if len(self.estimators_) > 1:
+            member_preds = self._predict_member_matrix(x_arr)
+            n_models = int(member_preds.shape[0])
+            w_raw = np.asarray(self.weights_, dtype=np.float64)
+            w_uniform = np.full(n_models, 1.0 / float(n_models), dtype=np.float64)
+            w_eff = 0.80 * w_raw + 0.20 * w_uniform
+            w_eff = w_eff / float(np.sum(w_eff))
+
+            mean_pred = (w_eff @ member_preds).reshape(1, -1)
+            member_var = np.sum(w_eff.reshape(-1, 1) * ((member_preds - mean_pred) ** 2), axis=0)
+            total_var = total_var + np.clip(member_var, 0.0, None)
+
+        # Within-forest epistemic variance from ExtraTrees individual decision trees.
+        for estimator in self.estimators_:
+            if isinstance(estimator, ExtraTreesRegressor) and hasattr(estimator, "estimators_"):
+                tree_preds = np.vstack(
+                    [
+                        np.asarray(tree.predict(x_arr), dtype=np.float64).reshape(-1)
+                        for tree in estimator.estimators_
+                    ]
+                )
+                tree_var = np.var(tree_preds, axis=0, ddof=0)
+                total_var = total_var + 0.25 * np.clip(tree_var, 0.0, None)
+                break
+
+        # Bayesian Ridge leverage variance (zero leakage: uses only train-fold Gram inverse).
+        if hasattr(self, "ridge_inv_gram_") and hasattr(self, "oof_noise_scale_"):
+            x_aug = np.hstack([x_arr, np.ones((n_queries, 1), dtype=np.float64)])
+            leverage = np.sum((x_aug @ self.ridge_inv_gram_) * x_aug, axis=1)
+            leverage = np.clip(leverage, 0.0, None)
+            total_var = total_var + (self.oof_noise_scale_**2) * leverage
+
+        return np.asarray(np.sqrt(np.clip(total_var, 0.0, None)), dtype=np.float64).reshape(-1)
 
 
 def build_formulation_pipeline(

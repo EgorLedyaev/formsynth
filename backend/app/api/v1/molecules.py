@@ -36,6 +36,7 @@ from app.api.v1.molecular_export import (
 from app.core.config import get_settings
 from app.db.models import BackgroundJob, MolecularCandidate, MolecularRun, Project
 from app.db.rls import set_tenant_context
+from app.workers.dispatch import dispatch_celery_task
 from app.workers.ml_tasks import run_molecular_design_task
 
 router = APIRouter(tags=["molecules"])
@@ -336,7 +337,8 @@ async def start_molecular_design_run(
     await session.commit()
 
     try:
-        async_result = run_molecular_design_task.apply_async(
+        async_result = await dispatch_celery_task(
+            run_molecular_design_task,
             kwargs={
                 "tenant_id": str(current_user.tenant_id),
                 "project_id": str(project.id),

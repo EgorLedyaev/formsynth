@@ -1,4 +1,4 @@
-"""MAPIE v1 cross-conformal prediction intervals (CV+) for FormSynth Formulation Engine."""
+"""Heteroscedastic & MAPIE v1 cross-conformal prediction intervals (CV+) for Core 1."""
 
 from __future__ import annotations
 
@@ -15,13 +15,56 @@ from ml_core.formulation.physics import clip_non_negative_predictions
 
 _MIN_RESIDUAL_SCALE_RATIO = 1e-6
 _MIN_RESIDUAL_ABS_FLOOR = 1e-9
+_SIGMA_STD_FLOOR_RATIO = 0.30
+_SIGMA_RESIDUAL_FLOOR_RATIO = 0.20
+
+
+def _unwrap_terminal_model(estimator: Any) -> Any:
+    """Return the terminal regressor inside an sklearn Pipeline (or the estimator itself)."""
+    named_steps = getattr(estimator, "named_steps", None)
+    if isinstance(named_steps, dict) and "model" in named_steps:
+        return named_steps["model"]
+    if hasattr(estimator, "steps") and estimator.steps:
+        return estimator.steps[-1][1]
+    return estimator
+
+
+def _supports_member_std(estimator: Any) -> bool:
+    """Return True if the estimator (or its Pipeline terminal step) exposes predict_member_std."""
+    terminal = _unwrap_terminal_model(estimator)
+    return callable(getattr(terminal, "predict_member_std", None))
+
+
+def _predict_estimator_member_std(
+    fitted_estimator: Any,
+    x_arr: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Compute per-sample epistemic std through any preceding Pipeline transformers."""
+    if hasattr(fitted_estimator, "steps") and len(fitted_estimator.steps) >= 1:
+        x_transformed: Any = x_arr
+        for _, transformer in fitted_estimator.steps[:-1]:
+            if transformer is not None and transformer != "passthrough":
+                x_transformed = transformer.transform(x_transformed)
+        terminal = fitted_estimator.steps[-1][1]
+        std_vals = terminal.predict_member_std(x_transformed)
+    else:
+        std_vals = fitted_estimator.predict_member_std(x_arr)
+    return np.clip(np.asarray(std_vals, dtype=np.float64).reshape(-1), 0.0, None)
 
 
 class MapieConformalPredictor:
-    """Wrapper around MAPIE v1 ``CrossConformalRegressor`` (CV+ method="plus").
+    """Locally-adaptive (heteroscedastic) CV+ and MAPIE v1 conformal predictor.
 
-    Calibrates finite-sample distribution-free prediction intervals strictly on the
-    provided training fold ``(X_train, y_train)`` with zero test-set leakage.
+    When the wrapped estimator exposes ``predict_member_std(X)`` (such as
+    ``FormulationEnsembleRegressor`` inside ``build_formulation_pipeline``), performs
+    leakage-free locally-weighted CV+ calibration using normalized residuals
+    ``s_i = |y_i - y_hat_{-k(i)}(x_i)| / sigma_{-k(i)}(x_i)``, where ``sigma(x)`` combines
+    per-sample ensemble dispersion with a robust floor estimated strictly on the training fold.
+
+    For plain sklearn regressors without ``predict_member_std`` (e.g., standalone ``Ridge``),
+    delegates to MAPIE v1 ``CrossConformalRegressor(conformity_score="absolute", method="plus")``.
+    Ultra-small folds (``n_train < 1/alpha``) fall back cleanly to inner-CV finite-sample
+    conformal quantiles without touching test rows.
     """
 
     def __init__(
@@ -32,6 +75,7 @@ class MapieConformalPredictor:
         cv: int = 5,
         random_state: int = 42,
         lower_bound: float | None = None,
+        heteroscedastic: bool = True,
     ) -> None:
         if not (0.0 < alpha < 1.0):
             raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}.")
@@ -43,23 +87,36 @@ class MapieConformalPredictor:
         self.cv = cv
         self.random_state = random_state
         self.lower_bound = lower_bound
+        self.heteroscedastic = heteroscedastic
 
         self._mapie_model: CrossConformalRegressor | None = None
+        self._cv_fold_models: list[Any] = []
+        self._cv_sample_folds: NDArray[np.int64] = np.empty(0, dtype=np.int64)
+        self._cv_norm_scores: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._sigma_floor: float = 1.0
         self._fallback_model: Any = None
         self._fallback_radius: float = 0.0
         self._y_train_std: float = 0.0
         self._used_mapie: bool = False
+        self._used_heteroscedastic: bool = False
         self._is_fitted: bool = False
 
     @property
     def used_mapie(self) -> bool:
-        """Whether MAPIE v1 CrossConformalRegressor was used (vs tiny-fold fallback)."""
+        """Whether full CV+ conformal calibration was used (vs tiny-fold fallback)."""
         return self._used_mapie
+
+    @property
+    def is_heteroscedastic(self) -> bool:
+        """Whether locally-adaptive normalized residuals were calibrated on this fit."""
+        return self._used_heteroscedastic
 
     def _iter_fitted_inner_models(self) -> list[Any]:
         """Extract all fitted inner estimators (unwrapping sklearn Pipelines)."""
         raw_estimators: list[Any] = []
-        if self._mapie_model is not None:
+        if self._cv_fold_models:
+            raw_estimators.extend(self._cv_fold_models)
+        elif self._mapie_model is not None:
             inner_reg = getattr(self._mapie_model, "_mapie_regressor", None)
             ens = getattr(inner_reg, "estimator_", None)
             fold_ests = getattr(ens, "estimators_", None)
@@ -71,16 +128,7 @@ class MapieConformalPredictor:
         elif self._fallback_model is not None:
             raw_estimators.append(self._fallback_model)
 
-        unwrapped: list[Any] = []
-        for est in raw_estimators:
-            named_steps = getattr(est, "named_steps", None)
-            if isinstance(named_steps, dict) and "model" in named_steps:
-                unwrapped.append(named_steps["model"])
-            elif hasattr(est, "steps") and est.steps:
-                unwrapped.append(est.steps[-1][1])
-            else:
-                unwrapped.append(est)
-        return unwrapped
+        return [_unwrap_terminal_model(est) for est in raw_estimators]
 
     @property
     def used_tabpfn(self) -> bool:
@@ -103,10 +151,64 @@ class MapieConformalPredictor:
         return engines[0] if engines else "catboost_et_hgb_cpu"
 
     def _min_mapie_samples(self) -> int:
-        """Minimum training sample count required by MAPIE v1 finite-sample quantile."""
+        """Minimum training sample count required by finite-sample CV+ quantiles."""
         confidence_level = 1.0 - self.alpha
         required = max(1.0 / confidence_level, 1.0 / self.alpha)
         return max(2, math.ceil(required))
+
+    def _compute_sigma(self, raw_std: NDArray[np.float64], floor: float) -> NDArray[np.float64]:
+        """Combine raw epistemic std with a strictly positive train-fold floor."""
+        return np.asarray(
+            np.sqrt(np.clip(raw_std, 0.0, None) ** 2 + (floor**2)),
+            dtype=np.float64,
+        )
+
+    def _fit_heteroscedastic_cv_plus(
+        self,
+        x_arr: NDArray[np.float64],
+        y_arr: NDArray[np.float64],
+        inner_cv: int,
+    ) -> None:
+        """Fit locally-weighted CV+ strictly inside ``(x_arr, y_arr)``."""
+        n_train = int(x_arr.shape[0])
+        splitter = KFold(n_splits=inner_cv, shuffle=True, random_state=self.random_state)
+
+        fold_models: list[Any] = []
+        oof_preds = np.empty(n_train, dtype=np.float64)
+        oof_raw_std = np.empty(n_train, dtype=np.float64)
+        sample_folds = np.empty(n_train, dtype=np.int64)
+
+        for fold_idx, (tr_idx, val_idx) in enumerate(splitter.split(x_arr)):
+            fold_model = clone(self.estimator)
+            fold_model.fit(x_arr[tr_idx], y_arr[tr_idx])
+            fold_models.append(fold_model)
+
+            oof_preds[val_idx] = np.asarray(
+                fold_model.predict(x_arr[val_idx]), dtype=np.float64
+            ).reshape(-1)
+            oof_raw_std[val_idx] = _predict_estimator_member_std(fold_model, x_arr[val_idx])
+            sample_folds[val_idx] = fold_idx
+
+        abs_residuals = np.abs(y_arr - oof_preds)
+        positive_stds = oof_raw_std[oof_raw_std > _MIN_RESIDUAL_ABS_FLOOR]
+        med_std = float(np.median(positive_stds)) if positive_stds.size > 0 else 0.0
+        med_res = float(np.median(abs_residuals)) if abs_residuals.size > 0 else 0.0
+        scale_floor = max(
+            _SIGMA_STD_FLOOR_RATIO * med_std,
+            _SIGMA_RESIDUAL_FLOOR_RATIO * med_res,
+            _MIN_RESIDUAL_SCALE_RATIO * max(self._y_train_std, 1.0),
+            _MIN_RESIDUAL_ABS_FLOOR,
+        )
+
+        oof_sigma = self._compute_sigma(oof_raw_std, scale_floor)
+        norm_scores = abs_residuals / oof_sigma
+
+        self._cv_fold_models = fold_models
+        self._cv_sample_folds = sample_folds
+        self._cv_norm_scores = norm_scores
+        self._sigma_floor = scale_floor
+        self._used_mapie = True
+        self._used_heteroscedastic = True
 
     def fit(self, X_train: ArrayLike, y_train: ArrayLike) -> MapieConformalPredictor:
         """Fit estimator and calibrate conformal intervals strictly inside training data."""
@@ -126,14 +228,24 @@ class MapieConformalPredictor:
         n_train = int(x_arr.shape[0])
         self._y_train_std = float(np.std(y_arr)) if n_train > 1 else 0.0
         self._mapie_model = None
+        self._cv_fold_models = []
+        self._cv_sample_folds = np.empty(0, dtype=np.int64)
+        self._cv_norm_scores = np.empty(0, dtype=np.float64)
+        self._sigma_floor = 1.0
         self._fallback_model = None
         self._fallback_radius = 0.0
         self._used_mapie = False
+        self._used_heteroscedastic = False
 
         inner_cv = min(self.cv, n_train)
-        can_try_mapie = n_train >= self._min_mapie_samples() and inner_cv >= 2
+        can_run_cv_plus = n_train >= self._min_mapie_samples() and inner_cv >= 2
 
-        if can_try_mapie:
+        if can_run_cv_plus and self.heteroscedastic and _supports_member_std(self.estimator):
+            self._fit_heteroscedastic_cv_plus(x_arr, y_arr, inner_cv)
+            self._is_fitted = True
+            return self
+
+        if can_run_cv_plus:
             confidence_level = 1.0 - self.alpha
             mapie_reg = CrossConformalRegressor(
                 estimator=clone(self.estimator),
@@ -203,7 +315,38 @@ class MapieConformalPredictor:
         if x_arr.ndim == 1:
             x_arr = x_arr.reshape(1, -1)
 
-        if self._mapie_model is not None:
+        if self._cv_fold_models:
+            n_folds = len(self._cv_fold_models)
+            n_queries = int(x_arr.shape[0])
+            fold_preds = np.empty((n_folds, n_queries), dtype=np.float64)
+            fold_sigmas = np.empty((n_folds, n_queries), dtype=np.float64)
+
+            for fold_idx, fold_model in enumerate(self._cv_fold_models):
+                fold_preds[fold_idx] = np.asarray(
+                    fold_model.predict(x_arr), dtype=np.float64
+                ).reshape(-1)
+                raw_std = _predict_estimator_member_std(fold_model, x_arr)
+                fold_sigmas[fold_idx] = self._compute_sigma(raw_std, self._sigma_floor)
+
+            y_hat = np.mean(fold_preds, axis=0)
+
+            # Locally-weighted finite-sample CV+ bounds (Barber et al., 2021):
+            # lower_i(x) = pred_{k(i)}(x) - s_i * sigma_{k(i)}(x)
+            # upper_i(x) = pred_{k(i)}(x) + s_i * sigma_{k(i)}(x)
+            n_cal = int(self._cv_norm_scores.shape[0])
+            sample_preds = fold_preds[self._cv_sample_folds]
+            sample_radii = (
+                self._cv_norm_scores.reshape(-1, 1) * fold_sigmas[self._cv_sample_folds]
+            )
+            lower_candidates = sample_preds - sample_radii
+            upper_candidates = sample_preds + sample_radii
+
+            low_rank = max(0, math.floor(self.alpha * (n_cal + 1)) - 1)
+            high_rank = min(n_cal - 1, math.ceil((1.0 - self.alpha) * (n_cal + 1)) - 1)
+
+            y_low = np.partition(lower_candidates, low_rank, axis=0)[low_rank]
+            y_high = np.partition(upper_candidates, high_rank, axis=0)[high_rank]
+        elif self._mapie_model is not None:
             y_pred_raw, y_pis_raw = self._mapie_model.predict_interval(
                 x_arr,
                 aggregate_point_predictions="mean",

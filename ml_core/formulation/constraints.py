@@ -737,7 +737,7 @@ def sample_feasible_formulations_with_anchors(
                 ingredients=ingredients,
                 forbidden_pairs=forbidden_pairs,
                 group_constraints=group_constraints,
-                simplex_tol=1e-3,
+                simplex_tol=1e-4,
             )
             if violations:
                 continue
@@ -969,3 +969,221 @@ def sample_process_params(
         samples.append(row)
 
     return samples
+
+
+def refine_feasible_formulations(
+    seed_candidates: Sequence[tuple[Mapping[str, float], Mapping[str, float]]],
+    *,
+    ingredients: Sequence[IngredientConstraintSchema],
+    forbidden_pairs: Sequence[ForbiddenPairSchema] = (),
+    group_constraints: Sequence[GroupConstraintSchema] = (),
+    resolved_proc_bounds: Mapping[str, tuple[float, float]] | None = None,
+    n_samples: int = 600,
+    step_radius_pct: float = 4.0,
+    proc_step_ratio: float = 0.08,
+    random_seed: int = 42,
+    existing_keys: set[tuple[float, ...]] | None = None,
+) -> list[tuple[dict[str, float], dict[str, float]]]:
+    """Generate local shrinking-radius simplex refinements around top Pareto/feasible seeds.
+
+    Every generated candidate stays strictly inside its seed's LP-feasible active polytope:
+    - ``abs(sum(x_i) - 100.0) <= 1e-4``
+    - ``min_pct <= x_i <= max_pct``
+    - ``min_sum_pct <= sum(group) <= max_sum_pct``
+    - zero forbidden-pair violations (inactive ingredients stay strictly ``0.0``)
+    - process parameters clipped strictly within ``resolved_proc_bounds``
+    """
+    if n_samples < 1 or not seed_candidates:
+        return []
+
+    feasible_subsets = enumerate_feasible_active_subsets(
+        ingredients,
+        forbidden_pairs,
+        group_constraints,
+    )
+    ing_by_code = {ing.canonical_code: ing for ing in ingredients}
+    all_codes = [ing.canonical_code for ing in ingredients]
+    proc_bounds_map: Mapping[str, tuple[float, float]] = resolved_proc_bounds or {}
+    proc_names = list(proc_bounds_map.keys())
+    rng = np.random.default_rng(random_seed)
+
+    # Assign each seed to the first feasible active subset covering all positive shares.
+    seeds_by_subset: dict[
+        tuple[str, ...], list[tuple[Mapping[str, float], Mapping[str, float]]]
+    ] = {}
+    for shares_map, proc_map in seed_candidates:
+        positive_codes = {
+            code for code in all_codes if float(shares_map.get(code, 0.0)) > _FORBIDDEN_TOL
+        }
+        for active_tuple in feasible_subsets:
+            if positive_codes.issubset(active_tuple):
+                seeds_by_subset.setdefault(active_tuple, []).append((shares_map, proc_map))
+                break
+
+    if not seeds_by_subset:
+        return []
+
+    seen_keys: set[tuple[float, ...]] = set(existing_keys) if existing_keys is not None else set()
+    active_subset_list = list(seeds_by_subset.keys())
+    per_subset_budget = max(12, math.ceil(n_samples / len(active_subset_list)))
+    refined: list[tuple[dict[str, float], dict[str, float]]] = []
+
+    def _perturb_proc(base_proc: Mapping[str, float]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for p_name in proc_names:
+            lo, hi = proc_bounds_map[p_name]
+            if hi - lo <= _EQ_TOL:
+                out[p_name] = float(lo)
+            else:
+                raw_v = base_proc.get(p_name)
+                cur_v = (
+                    float(raw_v)
+                    if (raw_v is not None and math.isfinite(float(raw_v)))
+                    else 0.5 * (lo + hi)
+                )
+                delta = float(rng.normal(0.0, max(proc_step_ratio, 1e-4) * (hi - lo)))
+                out[p_name] = float(np.clip(round(cur_v + delta, 2), lo, hi))
+        return out
+
+    def _blend_proc(
+        proc_a: Mapping[str, float],
+        proc_b: Mapping[str, float],
+        lam: float,
+    ) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for p_name in proc_names:
+            lo, hi = proc_bounds_map[p_name]
+            if hi - lo <= _EQ_TOL:
+                out[p_name] = float(lo)
+            else:
+                va = float(proc_a.get(p_name, 0.5 * (lo + hi)))
+                vb = float(proc_b.get(p_name, 0.5 * (lo + hi)))
+                blended = lam * va + (1.0 - lam) * vb
+                jitter = float(rng.normal(0.0, 0.5 * max(proc_step_ratio, 1e-4) * (hi - lo)))
+                out[p_name] = float(np.clip(round(blended + jitter, 2), lo, hi))
+        return out
+
+    for active_tuple in active_subset_list:
+        subset_seeds = seeds_by_subset[active_tuple]
+        active_ings = [ing_by_code[code] for code in active_tuple]
+        m = len(active_ings)
+        lows = np.asarray([float(ing.min_pct) for ing in active_ings], dtype=np.float64)
+        highs = np.asarray([float(ing.max_pct) for ing in active_ings], dtype=np.float64)
+
+        a_eq, b_eq, a_ub, b_ub, bounds, group_specs = _build_active_lp_matrices(
+            active_ings, group_constraints
+        )
+
+        # Project any seed strictly inside P_k if numerical drift occurred.
+        feasible_seeds: list[tuple[NDArray[np.float64], Mapping[str, float]]] = []
+        for s_shares, s_proc in subset_seeds:
+            vec = np.asarray(
+                [float(s_shares.get(code, 0.0)) for code in active_tuple], dtype=np.float64
+            )
+            if _is_active_point_feasible(vec, lows, highs, group_specs, tol=1e-5):
+                feasible_seeds.append((vec, s_proc))
+            else:
+                proj = _l1_project_onto_polytope(vec, a_eq, b_eq, a_ub, b_ub, bounds)
+                if proj is not None and _is_active_point_feasible(
+                    proj, lows, highs, group_specs, tol=1e-5
+                ):
+                    feasible_seeds.append((proj, s_proc))
+
+        if not feasible_seeds:
+            continue
+
+        # Null-space basis of active equality constraints for analytical ray-bounded steps.
+        eq_rows: list[NDArray[np.float64]] = [np.ones(m, dtype=np.float64)]
+        free_box_mask = (highs - lows) > _EQ_TOL
+        for j in range(m):
+            if not free_box_mask[j]:
+                e_j = np.zeros(m, dtype=np.float64)
+                e_j[j] = 1.0
+                eq_rows.append(e_j)
+
+        ineq_groups: list[tuple[NDArray[np.float64], float, float]] = []
+        for row, g_min, g_max in group_specs:
+            if g_max - g_min <= _EQ_TOL:
+                eq_rows.append(row)
+            else:
+                ineq_groups.append((row, g_min, g_max))
+
+        basis = null_space(np.vstack(eq_rows))
+        eff_dim = int(basis.shape[1])
+
+        subset_added = 0
+        max_attempts = per_subset_budget * 3
+        for _ in range(max_attempts):
+            if subset_added >= per_subset_budget or len(refined) >= n_samples:
+                break
+
+            use_crossover = len(feasible_seeds) >= 2 and rng.random() < 0.30
+            if use_crossover:
+                idx_a = int(rng.integers(0, len(feasible_seeds)))
+                idx_b = int(rng.integers(0, len(feasible_seeds) - 1))
+                if idx_b >= idx_a:
+                    idx_b += 1
+                vec_a, proc_a = feasible_seeds[idx_a]
+                vec_b, proc_b = feasible_seeds[idx_b]
+                lam = float(rng.uniform(0.15, 0.85))
+                cand_vec = lam * vec_a + (1.0 - lam) * vec_b
+                cand_proc = _blend_proc(proc_a, proc_b, lam)
+                jitter_rad = 0.35 * step_radius_pct
+            else:
+                seed_idx = int(rng.integers(0, len(feasible_seeds)))
+                base_vec, base_proc = feasible_seeds[seed_idx]
+                cand_vec = base_vec.copy()
+                cand_proc = _perturb_proc(base_proc)
+                jitter_rad = step_radius_pct
+
+            if eff_dim >= 1 and jitter_rad > 1e-6:
+                n_hops = 2 if (not use_crossover and rng.random() < 0.40) else 1
+                for _hop in range(n_hops):
+                    w = rng.normal(0.0, 1.0, size=eff_dim)
+                    d = basis @ w
+                    norm = float(np.linalg.norm(d))
+                    if norm <= _RAY_SLOPE_EPS:
+                        continue
+                    d = d / norm
+                    t_min, t_max = _ray_bounds(
+                        cand_vec, d, lows, highs, free_box_mask, ineq_groups
+                    )
+                    if t_max > t_min + 1e-12:
+                        lo_step = max(t_min, -jitter_rad)
+                        hi_step = min(t_max, jitter_rad)
+                        if hi_step > lo_step + 1e-12:
+                            raw_step = float(rng.normal(0.0, 0.55 * jitter_rad))
+                            if not (lo_step <= raw_step <= hi_step):
+                                raw_step = float(rng.uniform(lo_step, hi_step))
+                            cand_vec = cand_vec + raw_step * d
+
+            rounded = _round_active_vector_exact(cand_vec, lows, highs, group_specs)
+            shares_out: dict[str, float] = {code: 0.0 for code in all_codes}
+            for code, val in zip(active_tuple, rounded, strict=True):
+                shares_out[code] = float(val)
+
+            violations = validate_candidate_constraints(
+                shares_out,
+                ingredients=ingredients,
+                forbidden_pairs=forbidden_pairs,
+                group_constraints=group_constraints,
+                process_params=cand_proc,
+                simplex_tol=1e-4,
+            )
+            if violations:
+                continue
+
+            key = tuple(
+                [round(shares_out[code], _ROUND_DECIMALS) for code in all_codes]
+                + [round(cand_proc[p_name], 2) for p_name in proc_names]
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            refined.append((shares_out, cand_proc))
+            subset_added += 1
+
+        if len(refined) >= n_samples:
+            break
+
+    return refined
