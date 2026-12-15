@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ml_core.schemas.formulation import PropertyPredictionInterval as ConformalInterval
+
+
+class EsolOODStatus(StrEnum):
+    """Tanimoto applicability-domain status relative to the ESOL training set."""
+
+    IN_DOMAIN = "IN_DOMAIN"
+    BORDERLINE = "BORDERLINE"
+    OUT_OF_DOMAIN = "OUT_OF_DOMAIN"
 
 
 class MoleculeDescriptors(BaseModel):
@@ -69,6 +79,8 @@ class MoleculeValidateResponse(BaseModel):
     brenk_alerts: list[str] = Field(default_factory=list)
     tanimoto_to_reference: float | None = None
     max_tanimoto_excluded: float | None = None
+    max_tanimoto_esol: float | None = Field(default=None, ge=0.0, le=1.0)
+    esol_ood_status: EsolOODStatus | None = None
     predicted_properties: dict[str, ConformalInterval] = Field(default_factory=dict)
 
 
@@ -152,6 +164,8 @@ class MoleculeCandidate(BaseModel):
     brenk_alerts: list[str] = Field(default_factory=list)
     tanimoto_similarity: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tanimoto_excluded: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_tanimoto_esol: float | None = Field(default=None, ge=0.0, le=1.0)
+    esol_ood_status: EsolOODStatus | None = None
     novelty_passed: bool = True
     composite_score: float = 0.0
 
@@ -172,6 +186,7 @@ RetrosynthesisNode.model_rebuild()
 
 __all__ = [
     "ConformalInterval",
+    "EsolOODStatus",
     "MoleculeCandidate",
     "MoleculeDescriptors",
     "MoleculeGenerateRequest",

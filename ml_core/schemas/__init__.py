@@ -28,6 +28,7 @@ from ml_core.schemas.formulation import (
     compute_cost_per_ton,
 )
 from ml_core.schemas.molecules import (
+    EsolOODStatus,
     MoleculeCandidate,
     MoleculeGenerateRequest,
     MoleculeGenerateResponse,
@@ -44,6 +45,7 @@ __all__ = [
     "CandidatePassportPayload",
     "CensoredOperator",
     "ComputeBackendType",
+    "EsolOODStatus",
     "ForbiddenPairSchema",
     "FormulationSampleSchema",
     "GoalComplianceStatus",

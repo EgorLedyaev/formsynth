@@ -22,8 +22,9 @@ frontend/.vite/
 .env.*
 !.env.example
 
-# Runtime uploads & local databases (keep data/samples/ tracked)
+# Runtime uploads, model caches & local databases (keep data/samples/ tracked)
 data/uploads/
+ml_core/.cache/
 .local_dev/
 *.sqlite
 *.sqlite3

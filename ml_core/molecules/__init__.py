@@ -29,8 +29,10 @@ from ml_core.molecules.retrosynthesis import (
 from ml_core.molecules.solubility_model import (
     DEFAULT_ESOL_CSV_PATH,
     EsolSolubilityPredictor,
+    classify_esol_ood_status,
     get_esol_predictor,
     is_chemprop_available,
+    resolve_esol_cache_dir,
 )
 
 __all__ = [
@@ -41,6 +43,7 @@ __all__ = [
     "BuildingBlockRecord",
     "BuildingBlockStock",
     "EsolSolubilityPredictor",
+    "classify_esol_ood_status",
     "compute_descriptors",
     "compute_ml_descriptor_vector",
     "compute_morgan_fingerprint",
@@ -55,6 +58,7 @@ __all__ = [
     "is_reinvent_available",
     "parse_and_canonicalize",
     "render_molecule_svg",
+    "resolve_esol_cache_dir",
     "screen_structural_alerts",
     "solve_retrosynthesis",
     "validate_molecule",

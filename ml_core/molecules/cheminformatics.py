@@ -31,6 +31,7 @@ from ml_core.molecules._rdkit_loader import (
 )
 from ml_core.schemas.molecules import (
     ConformalInterval,
+    EsolOODStatus,
     MoleculeDescriptors,
     MoleculeValidateRequest,
     MoleculeValidateResponse,
@@ -295,6 +296,8 @@ def validate_molecule(
             max_tanimoto_excluded = round(max(sims), 4)
 
     predicted_properties: dict[str, ConformalInterval] = {}
+    max_tanimoto_esol: float | None = None
+    esol_ood_status: EsolOODStatus | None = None
     if request.predict_properties:
         active_predictor = predictor
         if active_predictor is None:
@@ -305,6 +308,7 @@ def validate_molecule(
             mol,
             alpha=request.alpha,
         )
+        max_tanimoto_esol, esol_ood_status = active_predictor.score_ood(mol)
 
     return MoleculeValidateResponse(
         valid=True,
@@ -318,5 +322,7 @@ def validate_molecule(
         brenk_alerts=brenk_alerts,
         tanimoto_to_reference=tanimoto_to_ref,
         max_tanimoto_excluded=max_tanimoto_excluded,
+        max_tanimoto_esol=max_tanimoto_esol,
+        esol_ood_status=esol_ood_status,
         predicted_properties=predicted_properties,
     )

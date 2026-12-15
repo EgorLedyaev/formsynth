@@ -18,6 +18,7 @@ from app.api.deps import CurrentUserDep, TenantSessionDep, WriteUserDep
 from app.api.schemas import (
     ComputeBackendMode,
     ConformalInterval,
+    EsolOodStatus,
     JobStatus,
     MolecularCandidateOut,
     MolecularDesignRunCreateRequest,
@@ -92,10 +93,20 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
     )
 
     predicted_properties: dict[str, ConformalInterval] = {}
+    max_tanimoto_esol: float | None = None
+    esol_ood_status: EsolOodStatus | None = None
     raw_preds = (
         cand.predicted_properties_json if isinstance(cand.predicted_properties_json, dict) else {}
     )
     for prop_name, iv_raw in raw_preds.items():
+        if prop_name == "_esol_ood" and isinstance(iv_raw, dict):
+            raw_tan = iv_raw.get("max_tanimoto_esol")
+            if raw_tan is not None:
+                max_tanimoto_esol = float(raw_tan)
+            raw_st = iv_raw.get("esol_ood_status")
+            if raw_st in ("IN_DOMAIN", "BORDERLINE", "OUT_OF_DOMAIN"):
+                esol_ood_status = cast(EsolOodStatus, str(raw_st))
+            continue
         if isinstance(iv_raw, dict):
             predicted_properties[str(prop_name)] = ConformalInterval.model_validate(iv_raw)
 
@@ -123,6 +134,8 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
         max_tanimoto_excluded=(
             float(cand.max_tanimoto_excluded) if cand.max_tanimoto_excluded is not None else None
         ),
+        max_tanimoto_esol=max_tanimoto_esol,
+        esol_ood_status=esol_ood_status,
         novelty_passed=bool(cand.novelty_passed),
         is_solved=bool(cand.is_solved),
         synthesis_steps=int(cand.synthesis_steps) if cand.synthesis_steps is not None else None,

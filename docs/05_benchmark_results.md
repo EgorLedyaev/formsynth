@@ -221,3 +221,59 @@
    - На хронологическом hold-out зафиксированы кейсы просадки покрытия ниже 75%: `concrete_compressive_uci`/Прочность при сжатии, МПа N=120 (PICP 62.5%), `oleogel_emulsions_zenodo`/Модуль потерь G'' LVE, Па N=50 (PICP 70.0%).
 3. **Физические инварианты и Парето-оптимизация:** на всех 13 датасетах соблюдены жёсткий симплекс-баланс (`max |Σxᵢ − 100%| <= 0.001%`) и **0 нарушений запретных пар**. Строгий конформный критерий `ГОСТ PASS` выполнен у **94 из 104** кандидатов.
 4. **Наблюдаемые ограничения на реальном шуме:** в отдельных срезах зафиксирован отрицательный R² (`boxcrete_sustainable_meta` time_split N=50 `Прочность при сжатии, МПа` (R²=-0.207), `oleogel_emulsions_zenodo` time_split N=50 `Модуль упругости G' LVE, Па` (R²=-0.564), `oleogel_emulsions_zenodo` time_split N=50 `Модуль потерь G'' LVE, Па` (R²=-1.108)). Для GPU-ускорения используйте `--backend colab_api` (`TabPFN v2 + BoTorch qNEHVI`).
+
+---
+
+## 5. Ядро 2 (Molecular Design Engine): сравнение «ДО / ПОСЛЕ» (Пакет Б)
+
+Честный замер в одном окружении (`local_cpu`, Windows 11, Python 3.11.8, RDKit, CatBoost + MAPIE v1) на фиксированном наборе из **20 реальных промышленных молекул** (ПАВ, ингибиторы коррозии, фармсубстанции, агрохимия, мономеры/эпоксиды, пластификаторы, эфиры фосфорной кислоты, пищевые и косметические добавки) и открытом датасете растворимости **MoleculeNet ESOL** (`data/benchmarks/esol_solubility/delaney-processed.csv`, 1 128 записей, 1 117 уникальных `InChIKey`).
+
+### 5.1. Сводные метрики «ДО / ПОСЛЕ»
+
+| Метрика | ДО (`d288545`) | ПОСЛЕ (Пакет Б) | Изменение |
+| --- | ---: | ---: | ---: |
+| Именных SMARTS-шаблонов ретросинтеза | 14 | **48** | +34 (+242.9%) |
+| Локальный сток реагентов (`building_blocks_stock.csv`) | 177 | **722** | +545 (+307.9%) |
+| Решённых маршрутов (`is_solved=True`) из 20 молекул | 10 / 20 (50.0%) | **20 / 20 (100.0%)** | **+10 (+50.0 п.п.)** |
+| Доля именных SMARTS-шагов (без `BRICS`-fallback) | 25 / 32 (78.1%) | **29 / 29 (100.0%)** | **+21.9 п.п. (0 BRICS)** |
+| Медианное / макс. время ретросинтеза (на молекулу) | 5.87 / 30.73 мс | **6.95 / 268.46 мс** | +1.08 мс медиана |
+| ESOL 5-fold GroupKFold (`InChIKey`): `R²` | 0.9067 | **0.9067** | 0.0000 (без деградации) |
+| ESOL 5-fold GroupKFold (`InChIKey`): `MAE` / `RMSE` | 0.4786 / 0.6402 | **0.4786 / 0.6402** | 0.0000 |
+| ESOL 5-fold GroupKFold (`InChIKey`): `PICP` (MAPIE 90%) | 91.49% | **91.49%** | 0.00 п.п. |
+| ESOL Tanimoto OOD (ECFP4 2048 бит) | отсутствовал | **включён (`IN_DOMAIN` / `BORDERLINE` / `OUT_OF_DOMAIN`)** | пороги 0.45 / 0.25 |
+| ESOL холодный старт (обучение с нуля, CPU) | 6.725 с | 7.099 с | +0.374 с (сохранение FP + дампа) |
+| ESOL тёплый старт (свежий процесс, дисковый кэш) | — (переобучение 6.73 с) | **0.050 с** | **~142× быстрее** (`< 1.5 с`) |
+
+### 5.2. Детализация ретросинтеза по 20 промышленным молекулам
+
+| Молекула | Категория | ДО (`is_solved`, шаги, BRICS) | ПОСЛЕ (`is_solved`, шаги, BRICS) | Основные SMARTS-реакции (ПОСЛЕ) |
+| --- | --- | --- | --- | --- |
+| Sodium dodecyl sulfate (SDS) | ПАВ | SOLVED (2, BRICS=0) | **SOLVED (2, BRICS=0)** | Salt neutralization + Sulfate ester hydrolysis |
+| Sodium laureth-2 sulfate (SLES-2) | ПАВ | SOLVED (3, BRICS=0) | **SOLVED (3, BRICS=0)** | Salt neutralization + Sulfate ester + Williamson ether |
+| Cocamidopropyl betaine (C12 CAPB) | ПАВ | UNSOLVED (BRICS=1) | **SOLVED (2, BRICS=0)** | Carboxymethyl betaine + Amide (acid + amine) |
+| Benzalkonium chloride (C12 BAC) | ПАВ | UNSOLVED (BRICS=1) | **SOLVED (2, BRICS=0)** | Salt neutralization + Quaternary ammonium N-benzylation |
+| Lauramide MEA | Нефтехимия | SOLVED (1, BRICS=0) | **SOLVED (1, BRICS=0)** | Amide bond disconnection (acid + amine) |
+| 2-Phenylbenzimidazole | Ингибитор коррозии | UNSOLVED (BRICS=1) | **SOLVED (1, BRICS=0)** | Benzimidazole synthesis (o-phenylenediamine + acid) |
+| N,N'-Diphenylurea (Carbanilide) | Спецхимия | UNSOLVED (BRICS=0) | **SOLVED (1, BRICS=0)** | Urea disconnection (isocyanate + amine) |
+| Paracetamol (Acetaminophen) | Фарма | SOLVED (1, BRICS=0) | **SOLVED (1, BRICS=0)** | Amide bond disconnection (acid + amine) |
+| Benzocaine | Фарма | SOLVED (2, BRICS=1) | **SOLVED (1, BRICS=0)** | Nitro group reduction (FGI) |
+| Lidocaine | Фарма | UNSOLVED (BRICS=0) | **SOLVED (1, BRICS=0)** | Amine N-alkylation disconnection |
+| Ibuprofen | Фарма | SOLVED (1, BRICS=0) | **SOLVED (1, BRICS=0)** | Alpha-aryl propionic acid disconnection |
+| 2,4-D | Агрохимия | UNSOLVED (BRICS=0) | **SOLVED (1, BRICS=0)** | Aryl-alkyl ether cleavage (Williamson, halide) |
+| Propanil | Агрохимия | UNSOLVED (BRICS=0) | **SOLVED (1, BRICS=0)** | Amide bond disconnection (acid + amine) |
+| Diuron | Агрохимия | UNSOLVED (BRICS=0) | **SOLVED (1, BRICS=0)** | Urea disconnection (isocyanate + amine) |
+| BADGE (DGEBA epoxy) | Мономер / эпоксид | SOLVED (4, BRICS=2) | **SOLVED (2, BRICS=0)** | 2× Aryl-alkyl ether cleavage (Williamson, halide) |
+| Bis(2-ethylhexyl) adipate (DOA) | Пластификатор | SOLVED (2, BRICS=0) | **SOLVED (2, BRICS=0)** | 2× Transesterification (methyl ester + alcohol) |
+| Tributyl phosphate (TBP) | Эфир фосфорной к-ты | UNSOLVED (0 шагов) | **SOLVED (3, BRICS=0)** | 3× Phosphate ester hydrolysis |
+| Propyl gallate (E310) | Пищевая добавка | UNSOLVED (BRICS=1) | **SOLVED (1, BRICS=0)** | Carboxylic ester hydrolysis |
+| Methylparaben (E218) | Пищевая добавка | SOLVED (1, BRICS=0) | **SOLVED (1, BRICS=0)** | Carboxylic ester hydrolysis |
+| Isopropyl myristate (IPM) | Косметический эфир | SOLVED (1, BRICS=0) | **SOLVED (1, BRICS=0)** | Carboxylic ester hydrolysis |
+
+### 5.3. Калибровка домена применимости ESOL (Tanimoto ECFP4, 2048 бит)
+
+| Контрольная молекула | Класс химии | `max_tanimoto_esol` | `esol_ood_status` |
+| --- | --- | ---: | --- |
+| Paracetamol / Phenol / Caffeine / Naphthalene | Органика ESOL | 1.0000 | `IN_DOMAIN` (`>= 0.45`) |
+| Benzoic acid / Salicylic acid / Ibuprofen | Ароматические кислоты | 0.6471 / 0.6087 / 0.5000 | `IN_DOMAIN` (`>= 0.45`) |
+| Aspirin (ацетилсалициловая кислота) | Сложный эфир фенола | 0.4000 | `BORDERLINE` (`0.25–0.45`) |
+| PFOS / PDMS-олигомер / Перфтордекалин | Перфторированные и силоксаны | 0.1628 / 0.1875 / 0.0909 | `OUT_OF_DOMAIN` (`< 0.25`) |

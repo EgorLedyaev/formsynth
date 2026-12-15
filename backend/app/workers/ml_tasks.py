@@ -477,8 +477,27 @@ async def _execute_molecular_design(
                                 else None
                             ),
                             predicted_properties_json={
-                                prop: interval.model_dump(mode="json")
-                                for prop, interval in cand.predicted_intervals.items()
+                                **{
+                                    prop: interval.model_dump(mode="json")
+                                    for prop, interval in cand.predicted_intervals.items()
+                                },
+                                **(
+                                    {
+                                        "_esol_ood": {
+                                            "max_tanimoto_esol": cand.max_tanimoto_esol,
+                                            "esol_ood_status": (
+                                                str(cand.esol_ood_status.value)
+                                                if cand.esol_ood_status is not None
+                                                else None
+                                            ),
+                                        }
+                                    }
+                                    if (
+                                        cand.max_tanimoto_esol is not None
+                                        or cand.esol_ood_status is not None
+                                    )
+                                    else {}
+                                ),
                             },
                             pains_alerts_json=list(cand.pains_alerts),
                             brenk_alerts_json=list(cand.brenk_alerts),

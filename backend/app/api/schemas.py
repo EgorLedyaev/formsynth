@@ -41,6 +41,7 @@ CensoredFlag = Literal["lt", "gt"]
 JobQueueName = Literal["cpu_etl", "gpu_compute"]
 JobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
 OodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OOD_HIGH_RISK"]
+EsolOodStatus = Literal["IN_DOMAIN", "BORDERLINE", "OUT_OF_DOMAIN"]
 SplitMode = Literal["kfold", "time_split"]
 GoalComplianceStatus = Literal["PASS", "RISK"]
 DataProvenance = Literal["open_real_lab", "synthetic_demo"]
@@ -758,6 +759,8 @@ class MolecularCandidateOut(BaseModel):
     brenk_alerts: list[str]
     tanimoto_to_seed: float | None
     max_tanimoto_excluded: float | None
+    max_tanimoto_esol: float | None = None
+    esol_ood_status: EsolOodStatus | None = None
     novelty_passed: bool
     is_solved: bool
     synthesis_steps: int | None

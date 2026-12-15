@@ -48,6 +48,7 @@ from ml_core.molecules.solubility_model import (
 )
 from ml_core.schemas.molecules import (
     ConformalInterval,
+    EsolOODStatus,
     MoleculeCandidate,
     MoleculeDescriptors,
     MoleculeGenerateRequest,
@@ -205,6 +206,8 @@ class _EvaluatedDraft:
     brenk_alerts: list[str]
     tanimoto_similarity: float
     max_tanimoto_excluded: float | None
+    max_tanimoto_esol: float | None
+    esol_ood_status: EsolOODStatus | None
     novelty_passed: bool
     logs_interval: ConformalInterval
     predicted_properties: dict[str, float]
@@ -771,13 +774,16 @@ def generate_molecular_candidates(
             candidates=[],
         )
 
-    # 4. Batch-predict ESOL logS conformal intervals via local CatBoost + MAPIE ESOL model.
+    # 4. Batch-predict ESOL logS conformal intervals & Tanimoto applicability domain.
     filtered_mols = [item[0] for item in filtered_items]
     intervals = active_predictor.predict_intervals_batch(filtered_mols, alpha=request.alpha)
+    esol_ood_results = active_predictor.score_ood_batch(filtered_mols)
 
     has_constraints = bool(request.target_constraints)
     drafts: list[_EvaluatedDraft] = []
-    for item, logs_iv in zip(filtered_items, intervals, strict=True):
+    for item, logs_iv, (max_tan_esol, ood_status_esol) in zip(
+        filtered_items, intervals, esol_ood_results, strict=True
+    ):
         (
             c_mol,
             c_can,
@@ -832,6 +838,8 @@ def generate_molecular_candidates(
                 brenk_alerts=brenk_alerts,
                 tanimoto_similarity=tanimoto_to_seed,
                 max_tanimoto_excluded=max_tan_excl,
+                max_tanimoto_esol=max_tan_esol,
+                esol_ood_status=ood_status_esol,
                 novelty_passed=novelty_passed,
                 logs_interval=logs_iv,
                 predicted_properties=predicted_props,
@@ -913,6 +921,8 @@ def generate_molecular_candidates(
                 brenk_alerts=draft.brenk_alerts,
                 tanimoto_similarity=draft.tanimoto_similarity,
                 max_tanimoto_excluded=draft.max_tanimoto_excluded,
+                max_tanimoto_esol=draft.max_tanimoto_esol,
+                esol_ood_status=draft.esol_ood_status,
                 novelty_passed=draft.novelty_passed,
                 composite_score=draft.composite_score,
             )
