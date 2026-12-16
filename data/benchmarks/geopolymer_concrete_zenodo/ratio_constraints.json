@@ -1,0 +1,16 @@
+[
+  {
+    "name": "Отношение жидкое стекло / NaOH",
+    "numerator_code": "NA2SIO3_SOL",
+    "denominator_code": "NAOH_SOL",
+    "min_ratio": 0.4,
+    "max_ratio": 3.0
+  },
+  {
+    "name": "Силикатный активатор / зола-уноса",
+    "numerator_code": "NA2SIO3_SOL",
+    "denominator_code": "FLY_ASH",
+    "min_ratio": 0.15,
+    "max_ratio": 0.55
+  }
+]

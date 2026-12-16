@@ -102,6 +102,7 @@ export interface IngredientOut {
   max_pct: number;
   is_import_replaced: boolean;
   synonyms: string[];
+  properties: Record<string, number>;
 }
 
 export interface IngredientCreate {
@@ -113,9 +114,34 @@ export interface IngredientCreate {
   max_pct: number;
   is_import_replaced?: boolean;
   synonyms?: string[];
+  properties?: Record<string, number>;
 }
 
 export type IngredientUpdate = Partial<IngredientCreate>;
+
+export interface DoeGenerateRequest {
+  n_experiments: number;
+  random_seed?: number;
+}
+
+export interface DoeExperimentPointOut {
+  run_order: number;
+  experiment_code: string;
+  ingredient_shares: Record<string, number>;
+  mass_sum_pct: number;
+  process_params: Record<string, number>;
+  cost_per_ton_rub: number;
+  min_dist_to_others: number;
+}
+
+export interface DoeGenerateResponse {
+  n_experiments: number;
+  experiments: DoeExperimentPointOut[];
+  min_pairwise_distance: number;
+  mean_nearest_neighbor_distance: number;
+  space_filling_score: number;
+  warnings: string[];
+}
 
 export interface IngredientCsvImportOut {
   imported_ingredients: number;
@@ -682,8 +708,33 @@ export interface RetrosynthesisNode {
   children: RetrosynthesisNode[];
 }
 
+export interface CustomQsarModelOut {
+  model_id: string;
+  property_name: string;
+  target_column: string;
+  smiles_column: string;
+  unit: string | null;
+  alpha: number;
+  n_samples: number;
+  n_unique_inchikeys: number;
+  cv_r2: number;
+  cv_mae: number;
+  cv_rmse: number;
+  cv_picp: number;
+  created_at: string;
+}
+
+export interface CustomQsarPredictionOut {
+  property_name: string;
+  unit: string | null;
+  interval: ConformalInterval;
+  max_tanimoto: number;
+  ood_status: EsolOodStatus;
+}
+
 export interface MoleculeValidateRequest {
   smiles: string;
+  project_id?: string | null;
   reference_smiles?: string | null;
   excluded_smiles?: string[];
   predict_properties?: boolean;
@@ -705,6 +756,7 @@ export interface MoleculeValidateResponse {
   max_tanimoto_esol?: number | null;
   esol_ood_status?: EsolOodStatus | null;
   predicted_properties: Record<string, ConformalInterval>;
+  custom_qsar_predictions?: Record<string, CustomQsarPredictionOut>;
 }
 
 export interface MolecularDesignRunCreateRequest {
@@ -755,6 +807,7 @@ export interface MolecularCandidateOut {
   svg_markup: string;
   descriptors: MoleculeDescriptors | null;
   predicted_properties: Record<string, ConformalInterval>;
+  custom_qsar_predictions?: Record<string, CustomQsarPredictionOut>;
   pains_alerts: string[];
   brenk_alerts: string[];
   tanimoto_to_seed: number | null;

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile, status
 from ml_core.molecules.cheminformatics import parse_and_canonicalize, validate_molecule
+from ml_core.molecules.custom_qsar import (
+    CustomMolecularQsarPredictor,
+    list_project_custom_qsar_models,
+    predict_project_custom_qsar,
+)
 from ml_core.molecules.retrosynthesis import estimate_precursor_cost_rub_per_kg
 from ml_core.molecules.solubility_model import get_esol_predictor
 from ml_core.schemas.molecules import MoleculeGenerateRequest
@@ -19,6 +26,8 @@ from app.api.deps import CurrentUserDep, TenantSessionDep, WriteUserDep
 from app.api.schemas import (
     ComputeBackendMode,
     ConformalInterval,
+    CustomQsarModelOut,
+    CustomQsarPredictionOut,
     EsolOodStatus,
     JobStatus,
     MolecularCandidateOut,
@@ -27,6 +36,7 @@ from app.api.schemas import (
     MolecularDesignRunSummaryOut,
     MolecularDesignStartResponse,
     MoleculeDescriptors,
+    MoleculeValidateApiRequest,
     MoleculeValidateRequest,
     MoleculeValidateResponse,
     RetrosynthesisNode,
@@ -42,6 +52,7 @@ from app.workers.dispatch import dispatch_celery_task
 from app.workers.ml_tasks import run_molecular_design_task
 
 router = APIRouter(tags=["molecules"])
+_MAX_QSAR_CSV_BYTES = 15 * 1024 * 1024
 
 
 async def _ensure_project(
@@ -94,6 +105,7 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
     )
 
     predicted_properties: dict[str, ConformalInterval] = {}
+    custom_qsar_predictions: dict[str, CustomQsarPredictionOut] = {}
     max_tanimoto_esol: float | None = None
     esol_ood_status: EsolOodStatus | None = None
     precursor_cost_rub_per_kg: float | None = None
@@ -111,6 +123,13 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
             raw_cost = iv_raw.get("precursor_cost_rub_per_kg")
             if raw_cost is not None:
                 precursor_cost_rub_per_kg = float(raw_cost)
+            continue
+        if prop_name == "_custom_qsar" and isinstance(iv_raw, dict):
+            for c_prop, c_data in iv_raw.items():
+                if isinstance(c_data, dict):
+                    custom_qsar_predictions[str(c_prop)] = CustomQsarPredictionOut.model_validate(
+                        c_data
+                    )
             continue
         if isinstance(iv_raw, dict):
             predicted_properties[str(prop_name)] = ConformalInterval.model_validate(iv_raw)
@@ -145,6 +164,7 @@ def _serialize_candidate(cand: MolecularCandidate) -> MolecularCandidateOut:
         ),
         max_tanimoto_esol=max_tanimoto_esol,
         esol_ood_status=esol_ood_status,
+        custom_qsar_predictions=custom_qsar_predictions,
         novelty_passed=bool(cand.novelty_passed),
         is_solved=bool(cand.is_solved),
         synthesis_steps=int(cand.synthesis_steps) if cand.synthesis_steps is not None else None,
@@ -254,19 +274,129 @@ def _serialize_detail(
 
 @router.post("/molecules/validate", response_model=MoleculeValidateResponse)
 async def validate_single_molecule(
-    payload: MoleculeValidateRequest,
+    payload: MoleculeValidateApiRequest,
     current_user: CurrentUserDep,
+    session: TenantSessionDep,
 ) -> MoleculeValidateResponse:
     """Validate SMILES via RDKit, screen PAINS/Brenk, render air-gapped SVG, and predict logS."""
-    _ = current_user
-    predictor = get_esol_predictor(alpha=payload.alpha) if payload.predict_properties else None
+    if payload.project_id is not None:
+        await _ensure_project(
+            session,
+            tenant_id=current_user.tenant_id,
+            project_id=payload.project_id,
+        )
+
+    core_payload = MoleculeValidateRequest(**payload.model_dump(exclude={"project_id"}))
+    predictor = (
+        get_esol_predictor(alpha=core_payload.alpha) if core_payload.predict_properties else None
+    )
     try:
-        return validate_molecule(payload, predictor=predictor)
+        resp = validate_molecule(core_payload, predictor=predictor)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Invalid reference SMILES: {exc}",
         ) from exc
+
+    if (
+        payload.project_id is not None
+        and resp.valid
+        and core_payload.predict_properties
+        and resp.canonical_smiles
+    ):
+        mol, _, _ = parse_and_canonicalize(resp.canonical_smiles)
+        storage_dir = Path(get_settings().storage_dir)
+        custom_preds_batch = await asyncio.to_thread(
+            predict_project_custom_qsar,
+            str(payload.project_id),
+            [mol],
+            storage_dir=storage_dir,
+        )
+        if custom_preds_batch and custom_preds_batch[0]:
+            for prop_name, pred in custom_preds_batch[0].items():
+                resp.custom_qsar_predictions[prop_name] = pred
+                resp.predicted_properties[prop_name] = pred.interval
+
+    return resp
+
+
+@router.get(
+    "/projects/{project_id}/molecules/qsar",
+    response_model=list[CustomQsarModelOut],
+)
+async def list_custom_qsar_models(
+    project_id: UUID,
+    current_user: CurrentUserDep,
+    session: TenantSessionDep,
+) -> list[CustomQsarModelOut]:
+    """List persisted project-specific custom CSV QSAR models (newest first)."""
+    await _ensure_project(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+    storage_dir = Path(get_settings().storage_dir)
+    models = list_project_custom_qsar_models(str(project_id), storage_dir=storage_dir)
+    return [CustomQsarModelOut.model_validate(m.model_dump()) for m in models]
+
+
+@router.post(
+    "/projects/{project_id}/molecules/qsar/train",
+    response_model=CustomQsarModelOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def train_custom_qsar_model(
+    project_id: UUID,
+    current_user: WriteUserDep,
+    session: TenantSessionDep,
+    file: Annotated[UploadFile, File(...)],
+    target_column: Annotated[str, Form(...)],
+    property_name: Annotated[str, Form(...)],
+    unit: Annotated[str | None, Form()] = None,
+    smiles_column: Annotated[str | None, Form()] = None,
+    alpha: Annotated[float, Form()] = 0.10,
+) -> CustomQsarModelOut:
+    """Train a leakage-free 5-fold GroupKFold CatBoost+MAPIE custom QSAR model from CSV."""
+    await _ensure_project(
+        session,
+        tenant_id=current_user.tenant_id,
+        project_id=project_id,
+    )
+    csv_bytes = await file.read()
+    if len(csv_bytes) > _MAX_QSAR_CSV_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded QSAR CSV exceeds the 15 MB limit.",
+        )
+    if not csv_bytes.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded QSAR CSV file is empty.",
+        )
+
+    try:
+        predictor = await asyncio.to_thread(
+            CustomMolecularQsarPredictor.train_from_csv,
+            csv_bytes,
+            target_column=target_column,
+            property_name=property_name,
+            unit=unit,
+            smiles_column=smiles_column,
+            alpha=alpha,
+        )
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Ошибка обучения пользовательской QSAR-модели: {exc}",
+        ) from exc
+
+    storage_dir = Path(get_settings().storage_dir)
+    await asyncio.to_thread(
+        predictor.save_for_project,
+        str(project_id),
+        storage_dir=storage_dir,
+    )
+    return CustomQsarModelOut.model_validate(predictor.metadata.model_dump())
 
 
 @router.post(

@@ -1,0 +1,5 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+PC_SOLV;Пропиленкарбонат (PC, battery grade);"PC;Пропиленкарбонат;Propylene carbonate";Растворитель;310.0;2.24;45.86;false;
+EC_SOLV;Этиленкарбонат (EC, battery grade);"EC;Этиленкарбонат;Ethylene carbonate";Растворитель;285.0;0.0;36.74;false;
+EMC_SOLV;Этилметилкарбонат (EMC, battery grade);"EMC;Этилметилкарбонат;Ethyl methyl carbonate";Растворитель;360.0;40.3;68.58;false;
+LIPF6_SALT;Гексафторфосфат лития (LiPF6);"LiPF_6;LiPF6;Соль LiPF6";Электролитная_соль;3850.0;2.86;24.34;false;

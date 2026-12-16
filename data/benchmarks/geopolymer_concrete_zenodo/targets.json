@@ -1,0 +1,26 @@
+[
+  {
+    "property_name": "Прочность при сжатии 7 сут, МПа",
+    "unit": "МПа",
+    "min_limit": 30.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Прочность при сжатии 28 сут, МПа",
+    "unit": "МПа",
+    "min_limit": 40.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость смеси, ₽/т",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": null,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

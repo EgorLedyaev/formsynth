@@ -11,6 +11,9 @@ from ml_core.schemas.common import (
 )
 from ml_core.schemas.formulation import (
     CandidateFormulation,
+    DoeExperimentPoint,
+    DoeRequest,
+    DoeResponse,
     ForbiddenPairSchema,
     FormulationSampleSchema,
     GroupConstraintSchema,
@@ -29,6 +32,8 @@ from ml_core.schemas.formulation import (
     compute_cost_per_ton,
 )
 from ml_core.schemas.molecules import (
+    CustomQsarModelMetadata,
+    CustomQsarPrediction,
     EsolOODStatus,
     MoleculeCandidate,
     MoleculeGenerateRequest,
@@ -46,6 +51,11 @@ __all__ = [
     "CandidatePassportPayload",
     "CensoredOperator",
     "ComputeBackendType",
+    "CustomQsarModelMetadata",
+    "CustomQsarPrediction",
+    "DoeExperimentPoint",
+    "DoeRequest",
+    "DoeResponse",
     "EsolOODStatus",
     "ForbiddenPairSchema",
     "FormulationSampleSchema",

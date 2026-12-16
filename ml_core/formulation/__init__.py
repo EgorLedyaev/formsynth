@@ -8,6 +8,12 @@ from ml_core.formulation.constraints import (
     sample_process_params,
     validate_candidate_constraints,
 )
+from ml_core.formulation.descriptors import (
+    augment_feature_matrix_with_descriptors,
+    compute_mixture_descriptor_matrix,
+    resolve_eligible_mixture_properties,
+)
+from ml_core.formulation.doe import generate_cold_start_doe
 from ml_core.formulation.ensemble import FormulationEnsembleRegressor, build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
 from ml_core.formulation.optimizer import (
@@ -34,11 +40,15 @@ __all__ = [
     "FormulationEnsembleRegressor",
     "LedoitWolfKnnOODDetector",
     "MapieConformalPredictor",
+    "augment_feature_matrix_with_descriptors",
     "build_formulation_pipeline",
     "build_pareto_points",
     "clip_non_negative_predictions",
+    "compute_mixture_descriptor_matrix",
     "enumerate_feasible_active_subsets",
+    "generate_cold_start_doe",
     "is_non_negative_physical_property",
+    "resolve_eligible_mixture_properties",
     "resolve_process_param_bounds",
     "run_blind_retrotest",
     "run_multi_objective_optimization",

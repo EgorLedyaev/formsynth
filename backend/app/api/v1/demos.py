@@ -35,6 +35,7 @@ from app.db.models import (
     ExperimentBatch,
     ForbiddenIngredientPair,
     Ingredient,
+    IngredientRatioConstraint,
     IngredientSynonym,
     ProcessParamDefinition,
     Project,
@@ -90,6 +91,7 @@ class _DemoTemplateSpec:
     demo_slice_rel: str
     prices_limits_rel: str
     targets_rel: str | None
+    ratio_constraints_rel: str | None = None
 
     def to_out(self) -> DemoTemplateOut:
         return DemoTemplateOut(
@@ -222,6 +224,7 @@ def _load_demo_manifest() -> tuple[Path, list[_DemoTemplateSpec]]:
             )
         raw_source_url = item.get("source_url")
         raw_targets_rel = files_obj.get("targets")
+        raw_ratio_rel = files_obj.get("ratio_constraints")
         specs.append(
             _DemoTemplateSpec(
                 template_id=str(item["template_id"]),
@@ -248,6 +251,7 @@ def _load_demo_manifest() -> tuple[Path, list[_DemoTemplateSpec]]:
                 demo_slice_rel=str(files_obj["demo_slice"]),
                 prices_limits_rel=str(files_obj["prices_limits"]),
                 targets_rel=str(raw_targets_rel) if raw_targets_rel is not None else None,
+                ratio_constraints_rel=str(raw_ratio_rel) if raw_ratio_rel is not None else None,
             )
         )
     return repo_root, specs
@@ -358,6 +362,56 @@ async def _import_catalog_from_csv(
 
     await session.flush()
     return by_code, catalog_entries
+
+
+async def _import_ratio_constraints_from_json(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    project_id: UUID,
+    repo_root: Path,
+    ratio_constraints_rel: str,
+    ingredients_by_code: dict[str, Ingredient],
+) -> int:
+    """Persist IngredientRatioConstraint rows from a local manifest-referenced JSON file."""
+    ratio_path = _resolve_local_file(repo_root, ratio_constraints_rel)
+    raw_items = json.loads(ratio_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_items, list):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Malformed ratio_constraints JSON: {ratio_constraints_rel}",
+        )
+
+    created = 0
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        num_code = str(item.get("numerator_code") or "").strip()
+        den_code = str(item.get("denominator_code") or "").strip()
+        num_ing = ingredients_by_code.get(num_code)
+        den_ing = ingredients_by_code.get(den_code)
+        if not name or num_ing is None or den_ing is None or num_ing.id == den_ing.id:
+            continue
+        min_ratio = float(item["min_ratio"]) if item.get("min_ratio") is not None else None
+        max_ratio = float(item["max_ratio"]) if item.get("max_ratio") is not None else None
+        if min_ratio is None and max_ratio is None:
+            continue
+        session.add(
+            IngredientRatioConstraint(
+                tenant_id=tenant_id,
+                project_id=project_id,
+                name=name,
+                numerator_ingredient_id=num_ing.id,
+                denominator_ingredient_id=den_ing.id,
+                min_ratio=min_ratio,
+                max_ratio=max_ratio,
+            )
+        )
+        created += 1
+
+    await session.flush()
+    return created
 
 
 async def _persist_staged_batches(
@@ -906,6 +960,17 @@ async def create_project_from_demo(
         project_id=project_id,
         csv_bytes=prices_path.read_bytes(),
     )
+
+    # 2b. Import optional ingredient ratio constraints (e.g. Na2SiO3/NaOH in geopolymer concrete)
+    if template.ratio_constraints_rel is not None:
+        await _import_ratio_constraints_from_json(
+            session,
+            tenant_id=current_user.tenant_id,
+            project_id=project_id,
+            repo_root=repo_root,
+            ratio_constraints_rel=template.ratio_constraints_rel,
+            ingredients_by_code=ingredients_by_code,
+        )
 
     # 3. Import target specs, process param defs, and experiment batches locally from disk
     if template.data_provenance == "open_real_lab":

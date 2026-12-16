@@ -1,0 +1,13 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+WATER_BASE;Вода техническая (основа);"Water_Volume_mL;Вода";Основа;0.2;47.455;91.975;false;
+BENTONITE;Бентонит буровой (API);"Bentonite_ppb;Бентонит";Структурообразователь;18.0;0.794;8.575;false;
+BARITE;Барит утяжелитель;"Barite_ppb;Барит";Утяжелитель;24.0;0.135;41.43;false;
+CMC_HV;КМЦ высоковязкая (HV);"CMC_HV_ppb;КМЦ HV";Полимер;320.0;0.102;1.024;false;
+CMC_LV;КМЦ низковязкая (LV);"CMC_LV_ppb;КМЦ LV";Полимер;295.0;0.11;0.948;false;
+PAC_R;ПАЦ регулярный (PAC-R);"PAC_R_ppb;ПАЦ-Р";Полимер;460.0;0.004;1.034;false;
+PAC_L;ПАЦ низковязкий (PAC-L);"PAC_L_ppb;ПАЦ-Н";Полимер;440.0;0.002;1.006;false;
+XCD_POLYMER;Ксантановая камедь (XCD);"XCD_Polymer_ppb;Ксантан";Биополимер;780.0;0.0;0.708;false;
+KCL;Хлорид калия (KCl);"KCl_ppb;KCl";Ингибитор;45.0;0.013;11.055;false;
+NACL;Хлорид натрия (NaCl);"NaCl_ppb;NaCl";Ингибитор;16.0;0.0;14.843;false;
+KOH;Гидроксид калия (KOH);"KOH_ppb;KOH";Регулятор_pH;145.0;0.094;0.505;false;
+LUBRICANT;Смазывающая добавка (Lubricant);"Lubricant_ppb;Смазка";Смазка;390.0;0.004;1.459;false;

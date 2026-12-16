@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -37,6 +38,65 @@ _TARGET_LIMIT_TOKENS: frozenset[str] = frozenset(
     }
 )
 _COST_KEYWORDS: tuple[str, ...] = ("себестоим", "cost", "цена", "руб", "₽")
+_UTILITY_SHEET_KEYWORDS: tuple[str, ...] = (
+    "data_dictionary",
+    "data dictionary",
+    "dictionary",
+    "readme",
+    "read_me",
+    "metadata",
+    "meta_data",
+    "notes",
+    "cover",
+    "cover_page",
+    "info",
+    "bibliography",
+    "references",
+    "statistical_summary",
+    "formulation_summary",
+    "temperature_analysis",
+    "family_by_temperature",
+    "summary",
+    "glossary",
+    "описание",
+    "справка",
+    "инструкция",
+    "легенда",
+    "примечания",
+)
+_SUMMARY_ROW_MARKERS: tuple[str, ...] = (
+    "statistical overview",
+    "number of data",
+    "minimum value",
+    "maximum value",
+    "10-th percentile",
+    "25-th percentile",
+    "50-th percentile",
+    "75-th percentile",
+    "90-th percentile",
+    "standard deviation",
+)
+_SUBHEADER_FIRST_CELL_TOKENS: frozenset[str] = frozenset(
+    {"symbol", "unit", "units", "ед.", "единица", "единицы", "размерность", "обозначение"}
+)
+_UNIT_TOKEN_RE = re.compile(
+    r"^(?:-|—|–|°c|°f|°|%|wt%|mol%|vol%|g|kg|mg|ml|l|mm|cm|m|hz|ohm|s/cm|ms/cm|"
+    r"mpa|gpa|kpa|pa|cp|ppb|ppm|mj/mol|ln\([^)]+\)|g/cm3|kg/m3|k|n/mm2|n/mm²)$",
+    re.IGNORECASE,
+)
+_PDF_FOOTER_RE = re.compile(
+    r"^\s*(?:page\s+\d+(?:\s*(?:of|/)\s*\d+)?|стр\.?\s*\d+(?:\s*(?:из|/)\s*\d+)?|\d+\s*/\s*\d+)\s*$",
+    re.IGNORECASE,
+)
+_PDF_FOOTNOTE_PREFIXES: tuple[str, ...] = (
+    "*",
+    "note:",
+    "notes:",
+    "source:",
+    "table ",
+    "примечание",
+    "источник",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +207,77 @@ def _expand_worksheet_grid(
     return grid, horizontal_merge_counts
 
 
+def _is_utility_sheet_name(sheet_name: str) -> bool:
+    """Return True if a workbook sheet name denotes documentation/dictionary/summary metadata."""
+    norm = " ".join(sheet_name.strip().lower().replace("-", "_").split())
+    norm_underscored = norm.replace(" ", "_")
+    for kw in _UTILITY_SHEET_KEYWORDS:
+        kw_u = kw.replace(" ", "_")
+        if norm == kw or norm_underscored == kw_u or kw_u in norm_underscored:
+            return True
+    return False
+
+
+def _is_summary_overview_row(row: list[Any]) -> bool:
+    """Detect statistical-overview summary rows placed above a real table (e.g. FA-ACC)."""
+    joined = " ".join(
+        " ".join(str(v).split()).strip().lower() for v in row[:6] if _cell_is_non_empty(v)
+    )
+    return any(marker in joined for marker in _SUMMARY_ROW_MARKERS)
+
+
+def _is_metadata_subheader_row(row: list[Any]) -> bool:
+    """Detect symbol/unit metadata sub-header rows immediately under the header row."""
+    non_empty = [" ".join(str(v).split()).strip() for v in row if _cell_is_non_empty(v)]
+    if not non_empty:
+        return False
+    numeric_cnt = sum(1 for v in non_empty if _cell_looks_numeric(v))
+    if numeric_cnt > 0:
+        return False
+    first_low = non_empty[0].lower()
+    if first_low in _SUBHEADER_FIRST_CELL_TOKENS:
+        return True
+    unit_hits = sum(1 for v in non_empty if _UNIT_TOKEN_RE.match(v) is not None)
+    return len(non_empty) >= 3 and (unit_hits / len(non_empty)) >= 0.60
+
+
+def _skip_and_fuse_subheaders(
+    grid: list[list[Any]],
+    header_row_index: int,
+    columns: list[str],
+) -> tuple[list[str], int]:
+    """Skip up to 2 symbol/unit sub-header rows beneath header_row_index, fusing units."""
+    data_start = header_row_index + 1
+    fused = list(columns)
+    for _ in range(2):
+        if data_start >= len(grid):
+            break
+        sub = grid[data_start]
+        if not _is_metadata_subheader_row(sub):
+            break
+        first_cell = (
+            " ".join(str(sub[0]).split()).strip().lower()
+            if sub and _cell_is_non_empty(sub[0])
+            else ""
+        )
+        is_unit_row = first_cell in {"unit", "units", "ед.", "единица", "единицы"} or (
+            first_cell not in {"symbol", "обозначение"}
+        )
+        if is_unit_row:
+            for idx, col_name in enumerate(fused):
+                if idx >= len(sub) or not _cell_is_non_empty(sub[idx]):
+                    continue
+                unit_txt = " ".join(str(sub[idx]).split()).strip()
+                if (
+                    unit_txt not in {"-", "—", "–", "unit", "units"}
+                    and len(unit_txt) <= 16
+                    and unit_txt.lower() not in col_name.lower()
+                ):
+                    fused[idx] = f"{col_name} ({unit_txt})"
+        data_start += 1
+    return _deduplicate_columns(fused), data_start
+
+
 def _detect_header_row_index(
     grid: list[list[Any]],
     horizontal_merge_counts: list[int] | None = None,
@@ -155,7 +286,7 @@ def _detect_header_row_index(
     if not grid:
         return 0
 
-    scan_limit = min(20, len(grid))
+    scan_limit = min(30, len(grid))
     best_idx = 0
     best_score = -1e9
 
@@ -163,6 +294,8 @@ def _detect_header_row_index(
         row = grid[idx]
         non_empty_vals = [v for v in row if _cell_is_non_empty(v)]
         if not non_empty_vals:
+            continue
+        if _is_summary_overview_row(row):
             continue
 
         distinct_strings = {
@@ -181,11 +314,20 @@ def _detect_header_row_index(
         if horizontal_merge_counts is not None and horizontal_merge_counts[idx] > 0:
             merge_penalty = float(horizontal_merge_counts[idx]) * 1.5
 
+        # Look ahead past optional symbol/unit sub-headers to score real numeric data density.
+        look_start = idx + 1
+        while look_start < len(grid) and look_start <= idx + 2 and _is_metadata_subheader_row(
+            grid[look_start]
+        ):
+            look_start += 1
+
         next_row_numeric_bonus = 0.0
-        if idx + 1 < len(grid):
-            next_non_empty = [v for v in grid[idx + 1] if _cell_is_non_empty(v)]
-            next_num = sum(1 for v in next_non_empty if _cell_looks_numeric(v))
-            next_row_numeric_bonus = float(next_num) * 1.2
+        if look_start < len(grid):
+            next_row = grid[look_start]
+            if not _is_summary_overview_row(next_row):
+                next_non_empty = [v for v in next_row if _cell_is_non_empty(v)]
+                next_num = sum(1 for v in next_non_empty if _cell_looks_numeric(v))
+                next_row_numeric_bonus = float(next_num) * 1.2
 
         # Prefer rows rich in distinct string labels, low numeric content, low merges,
         # immediately followed by numeric data rows.
@@ -350,11 +492,11 @@ def _parse_targets_from_grid(grid: list[list[Any]]) -> list[DetectedTarget]:
 
 def _grid_to_rows(
     grid: list[list[Any]],
-    header_row_index: int,
+    data_start_index: int,
     columns: list[str],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for raw_row in grid[header_row_index + 1 :]:
+    for raw_row in grid[data_start_index:]:
         if not any(_cell_is_non_empty(v) for v in raw_row):
             continue
         record: dict[str, Any] = {}
@@ -363,6 +505,22 @@ def _grid_to_rows(
             record[col_name] = val
         rows.append(record)
     return rows
+
+
+def _count_numeric_data_rows(
+    grid: list[list[Any]],
+    merges: list[int] | None = None,
+) -> int:
+    """Count rows below the detected header containing at least 2 valid numeric cells."""
+    if len(grid) <= 1:
+        return 0
+    hdr_idx = _detect_header_row_index(grid, merges)
+    count = 0
+    for row in grid[hdr_idx + 1 :]:
+        num_cells = sum(1 for v in row if _cell_looks_numeric(v))
+        if num_cells >= 2:
+            count += 1
+    return count
 
 
 def parse_excel(
@@ -394,14 +552,32 @@ def parse_excel(
                 )
             selected = sheet_name
         else:
-            # Prefer non-target-spec sheet with the most rows
-            candidates = [
+            # Prefer primary tabular data sheets: skip target-spec sheets and metadata/dictionary
+            # sheets (Data_Dictionary, README, Cover_Page, Statistical_Summary, Bibliography, ...),
+            # then pick the sheet with the most valid numeric data rows.
+            primary_candidates = [
+                name
+                for name in sheet_names
+                if not _is_target_spec_sheet(expanded_sheets[name][0])
+                and not _is_utility_sheet_name(name)
+            ]
+            non_target_candidates = [
                 name
                 for name in sheet_names
                 if not _is_target_spec_sheet(expanded_sheets[name][0])
             ]
-            pool = candidates if candidates else sheet_names
-            selected = max(pool, key=lambda n: len(expanded_sheets[n][0]))
+            pool = (
+                primary_candidates
+                if primary_candidates
+                else (non_target_candidates if non_target_candidates else sheet_names)
+            )
+            selected = max(
+                pool,
+                key=lambda n: (
+                    _count_numeric_data_rows(expanded_sheets[n][0], expanded_sheets[n][1]),
+                    len(expanded_sheets[n][0]),
+                ),
+            )
 
         sel_grid, sel_merges = expanded_sheets[selected]
         if not sel_grid:
@@ -427,9 +603,13 @@ def parse_excel(
                 f"({len(sel_grid)} rows)."
             )
 
-        columns = _deduplicate_columns(sel_grid[resolved_header])
+        raw_columns = _deduplicate_columns(sel_grid[resolved_header])
+        if header_row_index is None:
+            columns, data_start = _skip_and_fuse_subheaders(sel_grid, resolved_header, raw_columns)
+        else:
+            columns, data_start = raw_columns, resolved_header + 1
         group_headers = _extract_group_headers(sel_grid, resolved_header, columns, sel_merges)
-        rows = _grid_to_rows(sel_grid, resolved_header, columns)
+        rows = _grid_to_rows(sel_grid, data_start, columns)
 
         return ParsedTable(
             file_format="xlsx",
@@ -456,17 +636,35 @@ def _decode_csv_bytes(data: bytes) -> str:
 
 
 def _detect_csv_delimiter(text: str) -> str:
-    """Detect CSV delimiter among ';', ',', and '\\t'."""
+    """Detect CSV delimiter among ';', ',', and '\\t', resilient to lists/tuples inside cells."""
     sample_lines = [line for line in text.splitlines() if line.strip()][:10]
-    sample = "\n".join(sample_lines)
-    if not sample:
+    if not sample_lines:
         return ","
 
     candidates = (";", ",", "\t")
+
+    # Prefer any delimiter with consistent positive frequency across sampled lines
+    # (prevents csv.Sniffer from picking ',' when cells contain Python lists '[1.0, 2.0, ...]').
+    best_consistent: tuple[int, str] | None = None
+    for delim in candidates:
+        counts = [line.count(delim) for line in sample_lines]
+        if (
+            counts[0] >= 2
+            and min(counts) == max(counts)
+            and (best_consistent is None or counts[0] > best_consistent[0])
+        ):
+            best_consistent = (counts[0], delim)
+    if best_consistent is not None:
+        return best_consistent[1]
+
+    sample = "\n".join(sample_lines)
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters="".join(candidates))
         if dialect.delimiter in candidates:
-            return dialect.delimiter
+            # Guard against Sniffer choosing ',' when header clearly uses ';' or '\t'
+            header_counts = {d: sample_lines[0].count(d) for d in candidates}
+            if header_counts[dialect.delimiter] >= max(header_counts.values()):
+                return dialect.delimiter
     except csv.Error:
         pass
 
@@ -512,9 +710,13 @@ def parse_csv(
             f"header_row_index={resolved_header} is out of bounds for CSV ({len(grid)} rows)."
         )
 
-    columns = _deduplicate_columns(grid[resolved_header])
+    raw_columns = _deduplicate_columns(grid[resolved_header])
+    if header_row_index is None:
+        columns, data_start = _skip_and_fuse_subheaders(grid, resolved_header, raw_columns)
+    else:
+        columns, data_start = raw_columns, resolved_header + 1
     group_headers = _extract_group_headers(grid, resolved_header, columns)
-    rows = _grid_to_rows(grid, resolved_header, columns)
+    rows = _grid_to_rows(grid, data_start, columns)
 
     return ParsedTable(
         file_format="csv",
@@ -528,18 +730,71 @@ def parse_csv(
     )
 
 
+def _is_pdf_noise_row(row: list[Any], table_width: int) -> bool:
+    """Detect page footers, footnotes, or single-cell prose lines inside extracted PDF tables."""
+    non_empty = [" ".join(str(v).split()).strip() for v in row if _cell_is_non_empty(v)]
+    if not non_empty:
+        return True
+    if len(non_empty) == 1:
+        text = non_empty[0]
+        if _PDF_FOOTER_RE.match(text):
+            return True
+        low = text.lower()
+        if any(low.startswith(pref) for pref in _PDF_FOOTNOTE_PREFIXES):
+            return True
+        if table_width >= 3 and not _cell_looks_numeric(text) and len(text) >= 12:
+            return True
+    first_low = non_empty[0].lower()
+    if any(first_low.startswith(pref) for pref in _PDF_FOOTNOTE_PREFIXES):
+        num_cnt = sum(1 for v in non_empty if _cell_looks_numeric(v))
+        if num_cnt == 0:
+            return True
+    return False
+
+
+def _is_repeated_pdf_header(row: list[Any], header_tokens: list[set[str]]) -> bool:
+    """Return True if a row repeats the PDF header on a continuation page (>= 60% overlap)."""
+    n_cols = len(header_tokens)
+    if n_cols == 0:
+        return False
+    non_empty = [v for v in row[:n_cols] if _cell_is_non_empty(v)]
+    if not non_empty:
+        return False
+    numeric_cnt = sum(1 for v in non_empty if _cell_looks_numeric(v))
+    if numeric_cnt >= max(2, len(non_empty) // 2):
+        return False
+    matches = 0
+    for idx, h_toks in enumerate(header_tokens):
+        cell_val = row[idx] if idx < len(row) else None
+        if not _cell_is_non_empty(cell_val):
+            continue
+        cell_toks = set(re.findall(r"[a-zа-яё0-9]+", str(cell_val).lower()))
+        if h_toks and cell_toks and (h_toks == cell_toks or len(h_toks & cell_toks) >= 1):
+            matches += 1
+    return (matches / n_cols) >= 0.60
+
+
 def parse_pdf(
     data: bytes,
     *,
     header_row_index: int | None = None,
 ) -> ParsedTable:
-    """Extract structured laboratory protocol tables from a PDF using pdfplumber."""
-    extracted_rows: list[list[Any]] = []
+    """Extract structured laboratory protocol tables from a multi-page PDF using pdfplumber."""
+    bordered_rows: list[list[Any]] = []
+    text_rows: list[list[Any]] = []
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page in pdf.pages:
-            tables = page.extract_tables() or []
-            if not tables:
-                tables = (
+            page_bordered = page.extract_tables() or []
+            for table in page_bordered:
+                for raw_row in table:
+                    cleaned_row = [
+                        " ".join(cell.split()).strip() if isinstance(cell, str) else cell
+                        for cell in raw_row
+                    ]
+                    if any(_cell_is_non_empty(v) for v in cleaned_row):
+                        bordered_rows.append(cleaned_row)
+            if not page_bordered:
+                page_text = (
                     page.extract_tables(
                         table_settings={
                             "vertical_strategy": "text",
@@ -548,15 +803,16 @@ def parse_pdf(
                     )
                     or []
                 )
-            for table in tables:
-                for raw_row in table:
-                    cleaned_row = [
-                        " ".join(cell.split()).strip() if isinstance(cell, str) else cell
-                        for cell in raw_row
-                    ]
-                    if any(_cell_is_non_empty(v) for v in cleaned_row):
-                        extracted_rows.append(cleaned_row)
+                for table in page_text:
+                    for raw_row in table:
+                        cleaned_row = [
+                            " ".join(cell.split()).strip() if isinstance(cell, str) else cell
+                            for cell in raw_row
+                        ]
+                        if any(_cell_is_non_empty(v) for v in cleaned_row):
+                            text_rows.append(cleaned_row)
 
+    extracted_rows = bordered_rows if bordered_rows else text_rows
     if not extracted_rows:
         raise ValueError("No tabular data could be extracted from the PDF document.")
 
@@ -574,19 +830,17 @@ def parse_pdf(
         )
 
     columns = _deduplicate_columns(grid[resolved_header])
-    # Skip repeated header rows on subsequent pages
-    header_signature = [c.lower() for c in columns]
+    header_tokens = [set(re.findall(r"[a-zа-яё0-9]+", c.lower())) for c in columns]
+
     data_grid: list[list[Any]] = []
     for row in grid[resolved_header + 1 :]:
-        row_sig = [
-            " ".join(str(v).split()).strip().lower() if v is not None else ""
-            for v in row[: len(columns)]
-        ]
-        if row_sig == header_signature:
+        if _is_pdf_noise_row(row, len(columns)):
+            continue
+        if _is_repeated_pdf_header(row, header_tokens):
             continue
         data_grid.append(row)
 
-    rows = _grid_to_rows([grid[resolved_header], *data_grid], 0, columns)
+    rows = _grid_to_rows([grid[resolved_header], *data_grid], 1, columns)
 
     return ParsedTable(
         file_format="pdf",

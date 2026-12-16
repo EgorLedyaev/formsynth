@@ -1,0 +1,18 @@
+[
+  {
+    "property_name": "Ионная проводимость (EIS), мСм/см",
+    "unit": "мСм/см",
+    "min_limit": 5.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость электролита, ₽/т",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": null,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -22,6 +22,10 @@ from ml_core.formulation.conformal import MapieConformalPredictor
 from ml_core.formulation.constraints import (
     resolve_process_param_bounds,
     validate_candidate_constraints,
+)
+from ml_core.formulation.descriptors import (
+    augment_feature_matrix_with_descriptors,
+    resolve_eligible_mixture_properties,
 )
 from ml_core.formulation.ensemble import build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
@@ -58,6 +62,8 @@ class FormulationWhatIfModel:
     hist_medians: NDArray[np.float64]
     alpha: float
     actual_engine: str
+    ingredient_properties: dict[str, dict[str, float]] = field(default_factory=dict)
+    eligible_prop_names: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -122,6 +128,12 @@ def fit_what_if_model(
         raise ComputeBackendError("At least one non-cost target is required for What-If.")
 
     ingredient_codes = [ing.canonical_code for ing in ingredients]
+    ing_props: dict[str, dict[str, float]] = {
+        ing.canonical_code: dict(ing.properties) for ing in ingredients if ing.properties
+    }
+    eligible_props = resolve_eligible_mixture_properties(ingredient_codes, ing_props)
+    ing_col_indices = list(range(len(ingredient_codes)))
+
     resolved_proc = resolve_process_param_bounds(historical_samples, process_param_bounds)
     proc_names = list(resolved_proc.keys())
 
@@ -134,7 +146,14 @@ def fit_what_if_model(
                 float(raw_p) if (raw_p is not None and math.isfinite(raw_p)) else math.nan
             )
         x_hist_rows.append(row_vals)
-    x_hist = np.asarray(x_hist_rows, dtype=np.float64)
+    x_hist_base = np.asarray(x_hist_rows, dtype=np.float64)
+    x_hist, _ = augment_feature_matrix_with_descriptors(
+        x_hist_base,
+        ing_col_indices,
+        ingredient_codes,
+        ing_props,
+        prop_names=eligible_props,
+    )
 
     hist_medians = np.nanmedian(x_hist, axis=0)
     hist_medians = np.where(np.isfinite(hist_medians), hist_medians, 0.0)
@@ -154,7 +173,8 @@ def fit_what_if_model(
 
         x_valid = x_hist[valid_rows]
         y_valid = np.asarray(valid_vals, dtype=np.float64)
-        inner_cv = max(2, min(5, len(valid_rows)))
+        n_valid = len(valid_rows)
+        inner_cv = 3 if n_valid >= 1200 else max(2, min(5, n_valid))
         pipe = build_formulation_pipeline(
             use_tabpfn=False,
             device="cpu",
@@ -198,6 +218,8 @@ def fit_what_if_model(
         hist_medians=hist_medians,
         alpha=alpha,
         actual_engine="catboost_et_hgb_cpu",
+        ingredient_properties=ing_props,
+        eligible_prop_names=eligible_props,
     )
 
 
@@ -218,12 +240,14 @@ def predict_single_what_if(
 ) -> WhatIfPredictionResult:
     """Evaluate a single hypothetical formulation in < 200 ms using a cached What-If model."""
     n_ing = len(model.ingredient_codes)
+    n_base = n_ing + len(model.proc_names)
     proc_input = process_params or {}
 
     full_shares: dict[str, float] = {
         code: max(0.0, float(ingredient_shares.get(code, 0.0))) for code in model.ingredient_codes
     }
-    x_query = model.hist_medians.copy()
+    base_medians = model.hist_medians[:n_base]
+    x_query = base_medians.copy()
     for j, code in enumerate(model.ingredient_codes):
         x_query[j] = full_shares[code]
     effective_proc: dict[str, float] = {}
@@ -237,7 +261,7 @@ def predict_single_what_if(
             effective_proc[p_name] = float(x_query[n_ing + p_idx])
 
     # Baseline vector for midpoint per-ingredient contributions
-    x_base = model.hist_medians.copy()
+    x_base = base_medians.copy()
     if baseline_shares is not None:
         for j, code in enumerate(model.ingredient_codes):
             x_base[j] = float(baseline_shares.get(code, 0.0))
@@ -268,7 +292,17 @@ def predict_single_what_if(
         batch_rows.append(x_minus)
         changed_pairs.append((j, p_idx, m_idx))
 
-    x_batch = np.vstack(batch_rows)
+    x_batch_base = np.vstack(batch_rows)
+    if model.eligible_prop_names and model.ingredient_properties:
+        x_batch, _ = augment_feature_matrix_with_descriptors(
+            x_batch_base,
+            list(range(n_ing)),
+            model.ingredient_codes,
+            model.ingredient_properties,
+            prop_names=model.eligible_prop_names,
+        )
+    else:
+        x_batch = x_batch_base
 
     predictions: dict[str, WhatIfPropertyResult] = {}
     feature_contributions: dict[str, dict[str, float]] = {}
@@ -317,7 +351,7 @@ def predict_single_what_if(
                         )
         feature_contributions[spec.property_name] = prop_contrib
 
-    ood_status, ood_distance = model.ood_detector.score_points(x_query.reshape(1, -1))[0]
+    ood_status, ood_distance = model.ood_detector.score_points(x_batch[0:1])[0]
 
     prices_map = {ing.canonical_code: float(ing.price_rub_per_kg) for ing in ingredients}
     cost_val = round(compute_cost_per_ton(full_shares, prices_map), 2)

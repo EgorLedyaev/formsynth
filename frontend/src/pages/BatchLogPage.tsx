@@ -4,6 +4,7 @@ import type {
   BatchOut,
   ProjectOut,
 } from "../api/types";
+import { DoeGeneratorModal } from "../components/DoeGeneratorModal";
 import { EtlImportDrawer } from "../components/EtlImportDrawer";
 import {
   useArrowListNavigation,
@@ -59,6 +60,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [importOpen, setImportOpen] = useState<boolean>(false);
+  const [doeOpen, setDoeOpen] = useState<boolean>(false);
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
   const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
 
@@ -90,6 +92,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
 
   useEffect(() => {
     setSelectedBatchId(null);
+    setDoeOpen(false);
     setFilter("all");
     void loadData(false);
   }, [loadData]);
@@ -132,7 +135,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
     setSelectedBatchId(null);
   }, []);
 
-  useEscapeKey(selectedBatch !== null && !importOpen, closeBatchDrawer);
+  useEscapeKey(selectedBatch !== null && !importOpen && !doeOpen, closeBatchDrawer);
   useBodyScrollLock(selectedBatch !== null);
 
   const getBatchKey = useCallback((item: BatchOut): string => item.id, []);
@@ -145,7 +148,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
     selectedBatchId,
     getBatchKey,
     handleArrowSelect,
-    selectedBatch !== null && !importOpen,
+    selectedBatch !== null && !importOpen && !doeOpen,
   );
 
   async function handleToggleExclude(batch: BatchOut): Promise<void> {
@@ -223,13 +226,22 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
           </span>
         </div>
 
-        <button
-          type="button"
-          className="btn-primary btn-sm"
-          onClick={() => setImportOpen(true)}
-        >
-          Импорт Excel/CSV
-        </button>
+        <div className="inline-row">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => setDoeOpen(true)}
+          >
+            План эксперимента (DoE)
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            onClick={() => setImportOpen(true)}
+          >
+            Импорт Excel/CSV
+          </button>
+        </div>
       </div>
 
       {errorMessage !== null && (
@@ -292,15 +304,24 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
           <div className="empty-block">
             <p>
               В проекте пока нет замесов. Загрузите лабораторный журнал Excel или CSV,
-              чтобы проверить баланс масс и подготовить данные к обучению.
+              либо сформируйте стартовый план эксперимента (DoE) для первых варок.
             </p>
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              onClick={() => setImportOpen(true)}
-            >
-              Импорт Excel/CSV
-            </button>
+            <div className="inline-row">
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setImportOpen(true)}
+              >
+                Импорт Excel/CSV
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => setDoeOpen(true)}
+              >
+                План эксперимента (DoE)
+              </button>
+            </div>
           </div>
         ) : filteredBatches.length === 0 ? (
           <div className="empty-block">
@@ -660,6 +681,13 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
         onClose={() => setImportOpen(false)}
         onImported={handleImported}
         onJobsUpdated={onJobsUpdated}
+      />
+
+      <DoeGeneratorModal
+        open={doeOpen}
+        project={project}
+        ingredients={ingredients}
+        onClose={() => setDoeOpen(false)}
       />
     </div>
   );

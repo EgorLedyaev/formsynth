@@ -56,6 +56,30 @@ class IngredientConstraintSchema(BaseModel):
     max_pct: float = Field(default=100.0, ge=0.0, le=100.0)
     category: str | None = None
     is_import_replaced: bool = False
+    properties: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("properties")
+    @classmethod
+    def _validate_properties(cls, value: dict[str, float]) -> dict[str, float]:
+        cleaned: dict[str, float] = {}
+        for raw_key, raw_val in value.items():
+            key = raw_key.strip()
+            if not key:
+                raise ValueError(
+                    "IngredientConstraintSchema.properties keys must be non-empty after stripping."
+                )
+            if key in cleaned:
+                raise ValueError(
+                    f"IngredientConstraintSchema.properties contains duplicate key '{key}'."
+                )
+            val = float(raw_val)
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"IngredientConstraintSchema.properties['{key}'] must be finite "
+                    f"(got {raw_val})."
+                )
+            cleaned[key] = val
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> IngredientConstraintSchema:
@@ -279,6 +303,39 @@ class RetrotestRequest(BaseModel):
     mode: SplitMode = SplitMode.KFOLD
     alpha: float = Field(default=0.10, gt=0.0, lt=1.0)
     n_splits: int = Field(default=5, ge=2, le=20)
+    ingredient_properties: dict[str, dict[str, float]] | None = None
+
+    @field_validator("ingredient_properties")
+    @classmethod
+    def _validate_ingredient_properties(
+        cls,
+        value: dict[str, dict[str, float]] | None,
+    ) -> dict[str, dict[str, float]] | None:
+        if value is None:
+            return None
+        cleaned_outer: dict[str, dict[str, float]] = {}
+        for raw_code, raw_props in value.items():
+            code = raw_code.strip()
+            if not code:
+                raise ValueError(
+                    "RetrotestRequest.ingredient_properties ingredient codes must not be empty."
+                )
+            cleaned_props: dict[str, float] = {}
+            for raw_k, raw_v in raw_props.items():
+                key = raw_k.strip()
+                if not key:
+                    raise ValueError(
+                        f"RetrotestRequest.ingredient_properties['{code}'] contains blank key."
+                    )
+                val = float(raw_v)
+                if not math.isfinite(val):
+                    raise ValueError(
+                        f"RetrotestRequest.ingredient_properties['{code}']['{key}'] "
+                        f"must be finite (got {raw_v})."
+                    )
+                cleaned_props[key] = val
+            cleaned_outer[code] = cleaned_props
+        return cleaned_outer
 
     @model_validator(mode="after")
     def _validate_matrix_consistency(self) -> RetrotestRequest:
@@ -531,4 +588,95 @@ class OptimizeResponse(BaseModel):
     actual_engine: str = Field(default="catboost_pareto_cpu", min_length=1)
     n_training_samples: int = Field(ge=1)
     candidates: list[CandidateFormulation]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class DoeRequest(BaseModel):
+    """Cold-start Design of Experiments (DoE) request for constrained simplex space-filling."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ingredients: list[IngredientConstraintSchema] = Field(min_length=1)
+    forbidden_pairs: list[ForbiddenPairSchema] = Field(default_factory=list)
+    group_constraints: list[GroupConstraintSchema] = Field(default_factory=list)
+    ratio_constraints: list[RatioConstraintSchema] = Field(default_factory=list)
+    process_param_bounds: list[ProcessParamBoundsSchema] = Field(default_factory=list)
+    n_experiments: int = Field(default=12, ge=8, le=30)
+    mass_balance_epsilon: float = Field(default=DEFAULT_MASS_BALANCE_EPSILON, gt=0.0, le=5.0)
+    random_seed: int = Field(default=42, ge=0)
+    experiment_id_prefix: str = Field(default="DOE-2026", min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_simplex_feasibility(self) -> DoeRequest:
+        codes = [item.canonical_code for item in self.ingredients]
+        if len(set(codes)) != len(codes):
+            raise ValueError("DoeRequest.ingredients canonical_code values must be unique.")
+
+        proc_names = [item.name for item in self.process_param_bounds]
+        if len(set(proc_names)) != len(proc_names):
+            raise ValueError("DoeRequest.process_param_bounds name values must be unique.")
+
+        min_total = sum(item.min_pct for item in self.ingredients)
+        max_total = sum(item.max_pct for item in self.ingredients)
+        if min_total > 100.0 + self.mass_balance_epsilon:
+            raise ValueError(
+                f"Infeasible simplex bounds: sum(min_pct)={min_total:.3f}% exceeds "
+                f"100% + epsilon ({100.0 + self.mass_balance_epsilon:.3f}%)."
+            )
+        if max_total < 100.0 - self.mass_balance_epsilon:
+            raise ValueError(
+                f"Infeasible simplex bounds: sum(max_pct)={max_total:.3f}% is below "
+                f"100% - epsilon ({100.0 - self.mass_balance_epsilon:.3f}%)."
+            )
+        return self
+
+
+class DoeExperimentPoint(BaseModel):
+    """Single cold-start DoE formulation experiment obeying the 100% simplex invariant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_order: int = Field(ge=1)
+    experiment_code: str = Field(min_length=1)
+    ingredient_shares: dict[str, float]
+    mass_sum_pct: float
+    process_params: dict[str, float] = Field(default_factory=dict)
+    cost_per_ton_rub: float = Field(ge=0.0)
+    min_dist_to_others: float = Field(ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_simplex_and_shares(self) -> DoeExperimentPoint:
+        if not self.ingredient_shares:
+            raise ValueError("DoeExperimentPoint.ingredient_shares must not be empty.")
+        for code, share in self.ingredient_shares.items():
+            if not math.isfinite(share) or not (0.0 <= share <= 100.0):
+                raise ValueError(
+                    f"Experiment '{self.experiment_code}' ingredient '{code}' share "
+                    f"must satisfy 0 <= x <= 100 (got {share})."
+                )
+        computed_sum = sum(self.ingredient_shares.values())
+        if abs(self.mass_sum_pct - computed_sum) > _MASS_SUM_CONSISTENCY_TOL:
+            raise ValueError(
+                f"Experiment '{self.experiment_code}' mass_sum_pct ({self.mass_sum_pct:.4f}) "
+                f"does not match sum(ingredient_shares) ({computed_sum:.4f})."
+            )
+        if abs(self.mass_sum_pct - 100.0) > DEFAULT_MASS_BALANCE_EPSILON:
+            raise ValueError(
+                f"Experiment '{self.experiment_code}' violates mass balance invariant: "
+                f"mass_sum_pct={self.mass_sum_pct:.4f}% is outside 100.0 +/- "
+                f"{DEFAULT_MASS_BALANCE_EPSILON}%."
+            )
+        return self
+
+
+class DoeResponse(BaseModel):
+    """Output payload of Cold-Start Design of Experiments (Maximin Space-Filling)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    n_experiments: int = Field(ge=1)
+    experiments: list[DoeExperimentPoint]
+    min_pairwise_distance: float = Field(ge=0.0)
+    mean_nearest_neighbor_distance: float = Field(ge=0.0)
+    space_filling_score: float = Field(ge=0.0, le=1.0)
     warnings: list[str] = Field(default_factory=list)

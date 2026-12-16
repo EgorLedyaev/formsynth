@@ -7,8 +7,11 @@ import type {
   BatchUpdateRequest,
   CreateDemoProjectRequest,
   CreateDemoProjectResponse,
+  CustomQsarModelOut,
   DemoTemplateFilters,
   DemoTemplateOut,
+  DoeGenerateRequest,
+  DoeGenerateResponse,
   EtlSummaryOut,
   ForbiddenPairCreate,
   ForbiddenPairOut,
@@ -256,18 +259,35 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return parsed as T;
 }
 
-async function requestBlob(path: string, retryOn401 = true): Promise<Blob> {
+interface BlobRequestOptions {
+  method?: "GET" | "POST";
+  body?: unknown;
+  retryOn401?: boolean;
+}
+
+async function requestBlob(
+  path: string,
+  options: BlobRequestOptions = {},
+): Promise<Blob> {
+  const { method = "GET", body, retryOn401 = true } = options;
   const headers: Record<string, string> = {};
   const token = getStoredAccessToken();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  let fetchBody: BodyInit | undefined;
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    fetchBody = JSON.stringify(body);
+  }
+
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
-      method: "GET",
+      method,
       headers,
+      body: fetchBody,
     });
   } catch (err: unknown) {
     const targetLabel = API_BASE_URL || window.location.origin;
@@ -281,7 +301,7 @@ async function requestBlob(path: string, retryOn401 = true): Promise<Blob> {
   if (response.status === 401 && retryOn401) {
     const refreshed = await attemptTokenRefresh();
     if (refreshed) {
-      return requestBlob(path, false);
+      return requestBlob(path, { ...options, retryOn401: false });
     }
     clearTokens();
     if (onUnauthorizedCallback) {
@@ -762,6 +782,51 @@ export const apiClient = {
   ): Promise<Blob> {
     return requestBlob(
       `/api/v1/projects/${projectId}/molecules/design/${runId}/export?format=${format}`,
+    );
+  },
+
+  generateDoe(
+    projectId: string,
+    payload: DoeGenerateRequest,
+  ): Promise<DoeGenerateResponse> {
+    return request<DoeGenerateResponse>(
+      `/api/v1/projects/${projectId}/doe/generate?format=json`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  downloadDoeXlsx(
+    projectId: string,
+    payload: DoeGenerateRequest,
+  ): Promise<Blob> {
+    return requestBlob(
+      `/api/v1/projects/${projectId}/doe/generate?format=xlsx`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    );
+  },
+
+  listCustomQsarModels(projectId: string): Promise<CustomQsarModelOut[]> {
+    return request<CustomQsarModelOut[]>(
+      `/api/v1/projects/${projectId}/molecules/qsar`,
+    );
+  },
+
+  trainCustomQsar(
+    projectId: string,
+    formData: FormData,
+  ): Promise<CustomQsarModelOut> {
+    return request<CustomQsarModelOut>(
+      `/api/v1/projects/${projectId}/molecules/qsar/train`,
+      {
+        method: "POST",
+        formData,
+      },
     );
   },
 };

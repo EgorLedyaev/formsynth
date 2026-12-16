@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -135,6 +136,23 @@ class ProjectUpdate(BaseModel):
 # --- Ingredients & Constraints ---
 
 
+def _clean_ingredient_properties(value: dict[str, float]) -> dict[str, float]:
+    cleaned: dict[str, float] = {}
+    for raw_key, raw_val in value.items():
+        key = raw_key.strip()
+        if not key:
+            raise ValueError("Ingredient property keys must be non-empty after stripping.")
+        if key in cleaned:
+            raise ValueError(f"Ingredient properties contain duplicate key '{key}'.")
+        if isinstance(raw_val, bool):
+            raise ValueError(f"Ingredient property '{key}' must be a finite number, not bool.")
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValueError(f"Ingredient property '{key}' must be finite (got {raw_val}).")
+        cleaned[key] = val
+    return cleaned
+
+
 class IngredientOut(BaseModel):
     id: UUID
     project_id: UUID
@@ -146,6 +164,7 @@ class IngredientOut(BaseModel):
     max_pct: float
     is_import_replaced: bool
     synonyms: list[str]
+    properties: dict[str, float] = Field(default_factory=dict)
 
 
 class IngredientCreate(BaseModel):
@@ -157,6 +176,12 @@ class IngredientCreate(BaseModel):
     max_pct: float = Field(default=100.0, ge=0.0, le=100.0)
     is_import_replaced: bool = False
     synonyms: list[str] = Field(default_factory=list)
+    properties: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("properties")
+    @classmethod
+    def _validate_properties(cls, value: dict[str, float]) -> dict[str, float]:
+        return _clean_ingredient_properties(value)
 
     @model_validator(mode="after")
     def _check_bounds(self) -> IngredientCreate:
@@ -174,6 +199,14 @@ class IngredientUpdate(BaseModel):
     max_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     is_import_replaced: bool | None = None
     synonyms: list[str] | None = None
+    properties: dict[str, float] | None = None
+
+    @field_validator("properties")
+    @classmethod
+    def _validate_properties(cls, value: dict[str, float] | None) -> dict[str, float] | None:
+        if value is None:
+            return None
+        return _clean_ingredient_properties(value)
 
 
 class IngredientCsvImportOut(BaseModel):
@@ -689,6 +722,33 @@ class ActiveLearningFeedbackOut(BaseModel):
     next_run: OptimizationRunAcceptedOut | None = None
 
 
+# --- Cold-Start Design of Experiments (DoE) ---
+
+
+class DoeGenerateRequest(BaseModel):
+    n_experiments: int = Field(default=12, ge=8, le=30)
+    random_seed: int = Field(default=42, ge=0)
+
+
+class DoeExperimentPointOut(BaseModel):
+    run_order: int = Field(ge=1)
+    experiment_code: str
+    ingredient_shares: dict[str, float]
+    mass_sum_pct: float
+    process_params: dict[str, float] = Field(default_factory=dict)
+    cost_per_ton_rub: float
+    min_dist_to_others: float
+
+
+class DoeGenerateResponse(BaseModel):
+    n_experiments: int
+    experiments: list[DoeExperimentPointOut]
+    min_pairwise_distance: float
+    mean_nearest_neighbor_distance: float
+    space_filling_score: float
+    warnings: list[str] = Field(default_factory=list)
+
+
 # --- Demo Templates & Benchmark Projects (Stage 3.5) ---
 
 
@@ -732,6 +792,34 @@ class CreateDemoProjectResponse(BaseModel):
 
 
 # --- Molecular Design Engine (Stage 4 / Core 2) ---
+
+
+class CustomQsarModelOut(BaseModel):
+    model_id: str
+    property_name: str
+    target_column: str
+    smiles_column: str
+    unit: str | None = None
+    alpha: float
+    n_samples: int
+    n_unique_inchikeys: int
+    cv_r2: float
+    cv_mae: float
+    cv_rmse: float
+    cv_picp: float
+    created_at: str
+
+
+class CustomQsarPredictionOut(BaseModel):
+    property_name: str
+    unit: str | None = None
+    interval: ConformalInterval
+    max_tanimoto: float
+    ood_status: EsolOodStatus
+
+
+class MoleculeValidateApiRequest(MoleculeValidateRequest):
+    project_id: UUID | None = None
 
 
 class MolecularDesignRunCreateRequest(BaseModel):
@@ -828,6 +916,7 @@ class MolecularCandidateOut(BaseModel):
     max_tanimoto_excluded: float | None
     max_tanimoto_esol: float | None = None
     esol_ood_status: EsolOodStatus | None = None
+    custom_qsar_predictions: dict[str, CustomQsarPredictionOut] = Field(default_factory=dict)
     novelty_passed: bool
     is_solved: bool
     synthesis_steps: int | None

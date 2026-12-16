@@ -61,6 +61,11 @@ async def _ensure_project(
 
 
 def _to_ingredient_out(ing: Ingredient) -> IngredientOut:
+    props = (
+        {str(k): float(v) for k, v in ing.properties_json.items()}
+        if isinstance(ing.properties_json, dict)
+        else {}
+    )
     return IngredientOut(
         id=ing.id,
         project_id=ing.project_id,
@@ -72,6 +77,7 @@ def _to_ingredient_out(ing: Ingredient) -> IngredientOut:
         max_pct=float(ing.max_pct),
         is_import_replaced=ing.is_import_replaced,
         synonyms=[syn.synonym_text for syn in ing.synonyms],
+        properties=props,
     )
 
 
@@ -151,6 +157,7 @@ async def create_ingredient(
         min_pct=Decimal(str(payload.min_pct)),
         max_pct=Decimal(str(payload.max_pct)),
         is_import_replaced=payload.is_import_replaced,
+        properties_json=dict(payload.properties) if payload.properties else None,
     )
     session.add(ing)
     await session.flush()
@@ -260,6 +267,9 @@ async def update_ingredient(
 
     if payload.is_import_replaced is not None:
         ing.is_import_replaced = payload.is_import_replaced
+
+    if payload.properties is not None:
+        ing.properties_json = dict(payload.properties) if payload.properties else None
 
     if payload.synonyms is not None:
         await session.execute(

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -22,6 +22,10 @@ from ml_core.formulation.constraints import (
     sample_feasible_formulations_with_anchors,
     sample_process_params,
     validate_candidate_constraints,
+)
+from ml_core.formulation.descriptors import (
+    augment_feature_matrix_with_descriptors,
+    resolve_eligible_mixture_properties,
 )
 from ml_core.formulation.ensemble import build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
@@ -49,6 +53,12 @@ _PHASE2_ROUNDS: tuple[tuple[int, float, float], ...] = (
     (650, 6.0, 0.12),
     (600, 2.5, 0.06),
     (550, 1.0, 0.025),
+)
+_LARGE_N_CPU_POOL_SIZE = 1200
+_LARGE_N_PHASE2_ROUNDS: tuple[tuple[int, float, float], ...] = (
+    (400, 6.0, 0.12),
+    (350, 2.5, 0.06),
+    (300, 1.0, 0.025),
 )
 _LIMIT_TOL = 1e-9
 _COST_LIMIT_TOL = 1e-6
@@ -699,20 +709,25 @@ def _compute_feature_contributions(
     x_hist: NDArray[np.float64],
     predictors: dict[str, MapieConformalPredictor],
     non_cost_targets: Sequence[TargetSpecSchema],
+    ingredient_properties: Mapping[str, Mapping[str, float]] | None = None,
+    eligible_prop_names: Sequence[str] | None = None,
 ) -> list[dict[str, dict[str, float]]]:
     """Compute per-ingredient delta contributions vs baseline formulation for each candidate.
 
     Uses vectorized midpoint perturbation (exact for linear models and efficiency-aligned
     to ``y_hat(cand_shares, base_proc) - y_hat(base_shares, base_proc)`` for nonlinear
     tree ensembles) so unchanged ingredients always have ``0.0`` contribution.
+    When ingredient passport properties are active, mixture descriptor columns are
+    recomputed consistently on every perturbed row so attributions capture physical transfer.
     """
     n_chosen = len(chosen)
     n_ing = len(ingredient_codes)
     if n_chosen == 0 or n_ing == 0 or not non_cost_targets:
         return [{} for _ in range(n_chosen)]
 
-    # Reference baseline vector (explicit baseline shares if provided, else historical median).
-    hist_medians = np.nanmedian(x_hist, axis=0)
+    # Reference baseline vector in base [ingredient_shares, process_params] coordinates.
+    n_base = n_ing + len(proc_names)
+    hist_medians = np.nanmedian(x_hist[:, :n_base], axis=0)
     hist_medians = np.where(np.isfinite(hist_medians), hist_medians, 0.0)
     x_base = hist_medians.copy()
 
@@ -754,7 +769,17 @@ def _compute_feature_contributions(
             cand_pairs.append((j, plus_idx, minus_idx))
         pair_indices.append(cand_pairs)
 
-    x_attr = np.vstack(batch_rows)
+    x_attr_base = np.vstack(batch_rows)
+    if eligible_prop_names and ingredient_properties:
+        x_attr, _ = augment_feature_matrix_with_descriptors(
+            x_attr_base,
+            list(range(n_ing)),
+            ingredient_codes,
+            ingredient_properties,
+            prop_names=eligible_prop_names,
+        )
+    else:
+        x_attr = x_attr_base
     out_contribs: list[dict[str, dict[str, float]]] = [{} for _ in range(n_chosen)]
 
     for spec in non_cost_targets:
@@ -827,6 +852,13 @@ def run_multi_objective_optimization(
 
     ingredient_codes = [ing.canonical_code for ing in request.ingredients]
     prices_map = {ing.canonical_code: float(ing.price_rub_per_kg) for ing in request.ingredients}
+    ing_props: dict[str, dict[str, float]] = {
+        ing.canonical_code: dict(ing.properties)
+        for ing in request.ingredients
+        if ing.properties
+    }
+    eligible_props = resolve_eligible_mixture_properties(ingredient_codes, ing_props)
+    ing_col_indices = list(range(len(ingredient_codes)))
 
     resolved_proc_bounds = resolve_process_param_bounds(
         request.historical_samples,
@@ -834,7 +866,7 @@ def run_multi_objective_optimization(
     )
     proc_names = list(resolved_proc_bounds.keys())
 
-    # 1. Build historical feature matrix X_hist (ingredient shares + process params).
+    # 1. Build historical feature matrix X_hist (ingredient shares + process params + descriptors).
     x_hist_rows: list[list[float]] = []
     for sample in request.historical_samples:
         row_vals = [float(sample.ingredient_shares.get(code, 0.0)) for code in ingredient_codes]
@@ -844,7 +876,14 @@ def run_multi_objective_optimization(
                 float(raw_p) if (raw_p is not None and math.isfinite(raw_p)) else math.nan
             )
         x_hist_rows.append(row_vals)
-    x_hist = np.asarray(x_hist_rows, dtype=np.float64)
+    x_hist_base = np.asarray(x_hist_rows, dtype=np.float64)
+    x_hist, _ = augment_feature_matrix_with_descriptors(
+        x_hist_base,
+        ing_col_indices,
+        ingredient_codes,
+        ing_props,
+        prop_names=eligible_props,
+    )
 
     # 2. Fit per-target heteroscedastic conformal surrogate predictors on all valid historical rows.
     predictors: dict[str, MapieConformalPredictor] = {}
@@ -865,7 +904,8 @@ def run_multi_objective_optimization(
 
         x_valid = x_hist[valid_rows]
         y_valid = np.asarray(valid_vals, dtype=np.float64)
-        inner_cv = max(2, min(5, len(valid_rows)))
+        n_valid = len(valid_rows)
+        inner_cv = 3 if n_valid >= 1200 else max(2, min(5, n_valid))
         pipe = build_formulation_pipeline(
             use_tabpfn=use_tabpfn,
             device=device,
@@ -916,16 +956,25 @@ def run_multi_objective_optimization(
             for p_name in proc_names:
                 row.append(float(proc[p_name]))
             rows.append(row)
-        return np.asarray(rows, dtype=np.float64)
+        x_base = np.asarray(rows, dtype=np.float64)
+        x_aug, _ = augment_feature_matrix_with_descriptors(
+            x_base,
+            ing_col_indices,
+            ingredient_codes,
+            ing_props,
+            prop_names=eligible_props,
+        )
+        return x_aug
 
     # 4. Phase 1: Global feasible simplex coverage (~1,800 Hit-and-Run + historical anchors).
+    phase1_pool_size = _LARGE_N_CPU_POOL_SIZE if n_hist >= 1000 else _DEFAULT_CPU_POOL_SIZE
     paired_phase1 = sample_feasible_formulations_with_anchors(
         request.ingredients,
         request.forbidden_pairs,
         request.group_constraints,
         request.ratio_constraints,
         historical_shares=[s.ingredient_shares for s in request.historical_samples],
-        n_samples=_DEFAULT_CPU_POOL_SIZE,
+        n_samples=phase1_pool_size,
         random_seed=request.random_seed,
     )
     phase1_shares = [shares for shares, _ in paired_phase1]
@@ -965,7 +1014,8 @@ def run_multi_objective_optimization(
     }
 
     # 5. Phase 2: Iterative shrinking-radius local refinement around top-30 Pareto/feasible seeds.
-    for round_idx, (round_n, step_rad_pct, proc_ratio) in enumerate(_PHASE2_ROUNDS):
+    phase2_rounds = _LARGE_N_PHASE2_ROUNDS if n_hist >= 1000 else _PHASE2_ROUNDS
+    for round_idx, (round_n, step_rad_pct, proc_ratio) in enumerate(phase2_rounds):
         seeds = _select_refinement_seeds(evaluated, top_k=_PHASE2_TOP_SEEDS)
         if not seeds:
             break
@@ -1098,6 +1148,8 @@ def run_multi_objective_optimization(
         x_hist=x_hist,
         predictors=predictors,
         non_cost_targets=non_cost_targets,
+        ingredient_properties=ing_props,
+        eligible_prop_names=eligible_props,
     )
 
     baseline_cost = request.baseline_cost_per_ton_rub

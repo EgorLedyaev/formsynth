@@ -1,0 +1,8 @@
+canonical_id;canonical_name;synonyms;category;price_rub_per_kg;min_pct;max_pct;is_import_replaced;forbidden_with
+FLY_ASH;Зола-уноса (Fly Ash, класс F);"FA;Fly Ash;Зола-уноса";Вяжущее;3.2;10.43;28.51;false;
+COARSE_AGGR;Крупный заполнитель (щебень);"Coarse aggregate;Щебень";Заполнитель;1.4;34.44;66.62;false;
+FINE_AGGR;Мелкий заполнитель (песок);"Fine aggregate;Песок";Заполнитель;1.1;13.63;39.04;false;
+NA2SIO3_SOL;Жидкое стекло Na2SiO3 (раствор);"Total Na2SiO3;Na2SiO3;Жидкое стекло";Щелочной_активатор;38.0;1.49;15.22;false;
+NAOH_SOL;Гидроксид натрия NaOH (раствор);"Total NaOH;NaOH;Щёлочь";Щелочной_активатор;52.0;1.08;8.5;false;
+WATER_ADD;Вода затворения дополнительная;"Additional water;Вода";Растворитель;0.2;0.0;4.75;false;
+SUPERPLASTICIZER;Суперпластификатор поликарбоксилатный;"Superplasticizer;СП";Добавка;195.0;0.0;1.99;false;

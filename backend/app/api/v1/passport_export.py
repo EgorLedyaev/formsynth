@@ -18,6 +18,7 @@ from pathlib import Path
 
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
+from ml_core.schemas.formulation import DoeResponse
 from ml_core.schemas.passport import PASSPORT_XLSX_SHEETS
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -1469,6 +1470,139 @@ def build_batch_sheet_xlsx(
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
     _autofit_columns(ws, min_width=13, max_width=38)
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def build_doe_logbook_xlsx(
+    *,
+    project_name: str,
+    doe_response: DoeResponse,
+    ingredients: Sequence[PassportIngredientSpec],
+    process_param_names: Sequence[str],
+    targets: Sequence[PassportTargetSpec],
+) -> bytes:
+    """Build an ETL-compatible Cold-Start DoE laboratory logbook XLSX.
+
+    Sheet 1 (`Журнал_варок`) places clean machine-readable headers on row 1 (index 0) so the
+    completed workbook can be uploaded directly back into ``POST /etl/upload`` without manual
+    reformatting. Optional Sheet 2 (`Допуски_ГОСТ_ТУ`) carries GOST/TU limits and is
+    auto-recognized as a target specification sheet by ``parse_excel``.
+    """
+    wb = Workbook()
+    wb.properties.title = _safe_excel_text(f"ФормСинтез — План DoE ({project_name})")
+
+    ws_log = wb.active
+    assert ws_log is not None
+    ws_log.title = "Журнал_варок"
+
+    ing_codes: list[str] = [ing.canonical_code for ing in ingredients]
+    seen_codes = set(ing_codes)
+    for exp in doe_response.experiments:
+        for code in sorted(exp.ingredient_shares.keys()):
+            if code not in seen_codes:
+                ing_codes.append(code)
+                seen_codes.add(code)
+
+    ordered_proc_names: list[str] = list(dict.fromkeys(process_param_names))
+    seen_proc = set(ordered_proc_names)
+    for exp in doe_response.experiments:
+        for pname in sorted(exp.process_params.keys()):
+            if pname not in seen_proc:
+                ordered_proc_names.append(pname)
+                seen_proc.add(pname)
+
+    non_cost_targets: list[PassportTargetSpec] = [t for t in targets if not t.is_cost_target]
+
+    headers: list[str] = ["Код замеса", "Дата"]
+    headers.extend(ing_codes)
+    headers.extend(ordered_proc_names)
+    headers.extend(t.property_name for t in non_cost_targets)
+    headers.append("Примечание")
+
+    for col_idx, header in enumerate(headers, start=1):
+        ws_log.cell(row=1, column=col_idx, value=_safe_excel_text(header))
+    _style_header_row(ws_log, 1, len(headers))
+
+    for row_idx, exp in enumerate(doe_response.experiments, start=2):
+        col = 1
+        c_code = ws_log.cell(row=row_idx, column=col, value=_safe_excel_text(exp.experiment_code))
+        c_code.font = _BOLD_BODY_FONT
+        c_code.border = _CELL_BORDER
+        col += 1
+
+        c_date = ws_log.cell(row=row_idx, column=col, value=None)
+        c_date.font = _BODY_FONT
+        c_date.border = _CELL_BORDER
+        c_date.fill = _LAB_INPUT_FILL
+        c_date.number_format = "YYYY-MM-DD"
+        col += 1
+
+        for code in ing_codes:
+            share_val = round(float(exp.ingredient_shares.get(code, 0.0)), 4)
+            c_ing = ws_log.cell(row=row_idx, column=col, value=share_val)
+            c_ing.font = _BODY_FONT
+            c_ing.border = _CELL_BORDER
+            c_ing.number_format = "0.0000"
+            col += 1
+
+        for pname in ordered_proc_names:
+            pval = exp.process_params.get(pname)
+            c_proc = ws_log.cell(
+                row=row_idx,
+                column=col,
+                value=round(float(pval), 4) if pval is not None else None,
+            )
+            c_proc.font = _BODY_FONT
+            c_proc.border = _CELL_BORDER
+            c_proc.number_format = "0.00"
+            col += 1
+
+        for _target in non_cost_targets:
+            c_tgt = ws_log.cell(row=row_idx, column=col, value=None)
+            c_tgt.font = _BODY_FONT
+            c_tgt.border = _CELL_BORDER
+            c_tgt.fill = _LAB_INPUT_FILL
+            col += 1
+
+        c_note = ws_log.cell(row=row_idx, column=col, value=None)
+        c_note.font = _BODY_FONT
+        c_note.border = _CELL_BORDER
+        c_note.fill = _LAB_INPUT_FILL
+
+    ws_log.freeze_panes = "C2"
+    _autofit_columns(ws_log, min_width=12, max_width=34)
+
+    if targets:
+        ws_specs = wb.create_sheet(title="Допуски_ГОСТ_ТУ")
+        spec_headers = [
+            "Параметр",
+            "Единица",
+            "Мин_допуск",
+            "Макс_допуск",
+            "Цель_оптимизации",
+        ]
+        for col_idx, header in enumerate(spec_headers, start=1):
+            ws_specs.cell(row=1, column=col_idx, value=header)
+        _style_header_row(ws_specs, 1, len(spec_headers))
+
+        for row_idx, tspec in enumerate(targets, start=2):
+            row_values: list[str | float | None] = [
+                _safe_excel_text(tspec.property_name),
+                _safe_excel_text(tspec.unit) if tspec.unit else None,
+                float(tspec.min_limit) if tspec.min_limit is not None else None,
+                float(tspec.max_limit) if tspec.max_limit is not None else None,
+                tspec.direction,
+            ]
+            for col_idx, val in enumerate(row_values, start=1):
+                cell = ws_specs.cell(row=row_idx, column=col_idx, value=val)
+                cell.font = _BODY_FONT
+                cell.border = _CELL_BORDER
+                if col_idx in (3, 4) and val is not None:
+                    cell.number_format = "0.00"
+        _autofit_columns(ws_specs, min_width=14, max_width=36)
 
     buf = BytesIO()
     wb.save(buf)

@@ -190,10 +190,12 @@ export function EsolOodBadge({
   status,
   maxTanimoto,
   compact = false,
+  domainLabel = "ESOL",
 }: {
   status: EsolOodStatus | null | undefined;
   maxTanimoto?: number | null;
   compact?: boolean;
+  domainLabel?: string;
 }) {
   if (!status) {
     return <span className="muted">—</span>;
@@ -206,10 +208,10 @@ export function EsolOodBadge({
     return (
       <span
         className="status-tag is-ok"
-        title={`Сходство Tanimoto к обучающей выборке ESOL${simText}`}
+        title={`Сходство Tanimoto к обучающей выборке ${domainLabel}${simText}`}
       >
         <span className="status-dot" aria-hidden="true" />
-        {compact ? "В домене" : "В домене ESOL"}
+        {compact ? "В домене" : `В домене ${domainLabel}`}
         {!compact && simText}
       </span>
     );
@@ -218,10 +220,10 @@ export function EsolOodBadge({
     return (
       <span
         className="status-tag is-warn"
-        title={`Пограничное сходство Tanimoto к выборке ESOL${simText}`}
+        title={`Пограничное сходство Tanimoto к выборке ${domainLabel}${simText}`}
       >
         <span className="status-dot" aria-hidden="true" />
-        {compact ? "Граница" : "Граница ESOL"}
+        {compact ? "Граница" : `Граница ${domainLabel}`}
         {!compact && simText}
       </span>
     );
@@ -229,10 +231,10 @@ export function EsolOodBadge({
   return (
     <span
       className="status-tag is-err"
-      title={`Структура далеко от обучающей выборки ESOL${simText}: прогноз растворимости ориентировочный`}
+      title={`Структура далеко от обучающей выборки ${domainLabel}${simText}: прогноз ориентировочный`}
     >
       <span className="status-dot" aria-hidden="true" />
-      {compact ? "Вне ESOL" : "Вне домена ESOL"}
+      {compact ? `Вне ${domainLabel}` : `Вне домена ${domainLabel}`}
       {!compact && simText}
     </span>
   );

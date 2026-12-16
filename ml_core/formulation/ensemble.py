@@ -7,6 +7,7 @@ This module MUST NEVER import ``torch``, ``torch.cuda``, or ``tabpfn`` at module
 from __future__ import annotations
 
 import importlib.util
+import os
 from typing import Any
 
 import numpy as np
@@ -60,6 +61,7 @@ def _build_tree_learners(
         xgb_depth = 2
         xgb_lr = 0.06
         xgb_lambda = 5.0
+        n_threads = 1
     elif n_samples < 100:
         cb_iters = 45 if oof_mode else 90
         cb_depth = 4
@@ -72,7 +74,8 @@ def _build_tree_learners(
         xgb_depth = 3
         xgb_lr = 0.06
         xgb_lambda = 3.5
-    else:
+        n_threads = 1
+    elif n_samples < 800:
         cb_iters = 60 if oof_mode else 120
         cb_depth = 5
         cb_l2 = 3.0
@@ -84,6 +87,21 @@ def _build_tree_learners(
         xgb_depth = 3
         xgb_lr = 0.05
         xgb_lambda = 3.0
+        n_threads = 1
+    else:
+        # Large industrial dataset scale (n_samples >= 800): fast bounded-RAM multi-threaded fit.
+        cb_iters = 45 if oof_mode else 90
+        cb_depth = 5
+        cb_l2 = 3.0
+        cb_lr = 0.07
+        et_trees = 25 if oof_mode else 50
+        et_depth = 10
+        et_min_leaf = 2
+        xgb_trees = 40 if oof_mode else 80
+        xgb_depth = 4
+        xgb_lr = 0.07
+        xgb_lambda = 3.0
+        n_threads = min(4, os.cpu_count() or 1)
 
     cb_model = CatBoostRegressor(
         iterations=cb_iters,
@@ -94,14 +112,14 @@ def _build_tree_learners(
         random_seed=random_state,
         verbose=0,
         allow_writing_files=False,
-        thread_count=1,
+        thread_count=n_threads,
     )
     et_model = ExtraTreesRegressor(
         n_estimators=et_trees,
         max_depth=et_depth,
         min_samples_leaf=et_min_leaf,
         random_state=random_state,
-        n_jobs=1,
+        n_jobs=n_threads,
     )
 
     third_name: str
@@ -120,7 +138,7 @@ def _build_tree_learners(
             tree_method="hist",
             max_bin=64,
             random_state=random_state,
-            n_jobs=1,
+            n_jobs=n_threads,
             verbosity=0,
         )
     else:

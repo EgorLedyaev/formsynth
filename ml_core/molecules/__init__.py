@@ -12,6 +12,12 @@ from ml_core.molecules.cheminformatics import (
     screen_structural_alerts,
     validate_molecule,
 )
+from ml_core.molecules.custom_qsar import (
+    CustomMolecularQsarPredictor,
+    list_project_custom_qsar_models,
+    predict_project_custom_qsar,
+    resolve_custom_qsar_dir,
+)
 from ml_core.molecules.generator import (
     DEFAULT_CPU_MOLECULE_MODEL_VERSION,
     DEFAULT_GPU_MOLECULE_MODEL_VERSION,
@@ -43,6 +49,7 @@ __all__ = [
     "DEFAULT_STOCK_CSV_PATH",
     "BuildingBlockRecord",
     "BuildingBlockStock",
+    "CustomMolecularQsarPredictor",
     "EsolSolubilityPredictor",
     "classify_esol_ood_status",
     "compute_descriptors",
@@ -58,8 +65,11 @@ __all__ = [
     "is_aizynthfinder_available",
     "is_chemprop_available",
     "is_reinvent_available",
+    "list_project_custom_qsar_models",
     "parse_and_canonicalize",
+    "predict_project_custom_qsar",
     "render_molecule_svg",
+    "resolve_custom_qsar_dir",
     "resolve_esol_cache_dir",
     "screen_structural_alerts",
     "solve_retrosynthesis",

@@ -1984,3 +1984,123 @@ textarea:focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- Package G: Cold-Start DoE, Ingredient Passport Properties & Custom QSAR ---------- */
+
+.modal-dialog.modal-xl {
+  max-width: 960px;
+}
+
+.doe-controls-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cold-start-banner {
+  flex-wrap: wrap;
+}
+
+.props-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.props-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.props-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.props-editor-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(90px, 0.85fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.props-edit-subrow td {
+  background: var(--bg-canvas);
+  padding-top: 6px;
+  padding-bottom: 10px;
+}
+
+.ing-props-tags {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  margin-top: 3px;
+  line-height: 1.35;
+}
+
+.qsar-pred-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.qsar-pred-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+}
+
+.qsar-pred-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qsar-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qsar-model-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.qsar-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qsar-model-metrics {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}

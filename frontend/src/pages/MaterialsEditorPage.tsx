@@ -1,4 +1,12 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
@@ -14,6 +22,11 @@ interface MaterialsEditorPageProps {
   project: ProjectOut;
 }
 
+interface PropertyPairDraft {
+  key: string;
+  value: string;
+}
+
 interface IngredientDraft {
   canonical_code: string;
   canonical_name: string;
@@ -21,6 +34,7 @@ interface IngredientDraft {
   min_pct: string;
   max_pct: string;
   synonyms: string;
+  properties: PropertyPairDraft[];
 }
 
 interface TargetDraft {
@@ -64,6 +78,140 @@ function formatNum(value: number | null, digits = 2): string {
   });
 }
 
+function formatPropValue(value: number): string {
+  if (!Number.isFinite(value)) {
+    return "—";
+  }
+  return value.toLocaleString("ru-RU", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 4,
+  });
+}
+
+function propertiesToDraft(
+  properties: Record<string, number> | undefined,
+): PropertyPairDraft[] {
+  if (!properties) {
+    return [];
+  }
+  return Object.entries(properties).map(([key, val]) => ({
+    key,
+    value: String(val),
+  }));
+}
+
+function parsePropertiesDraft(
+  pairs: readonly PropertyPairDraft[],
+): { ok: true; properties: Record<string, number> } | { ok: false; error: string } {
+  const properties: Record<string, number> = {};
+  for (const pair of pairs) {
+    const cleanKey = pair.key.trim();
+    const rawVal = pair.value.trim();
+    if (cleanKey.length === 0 && rawVal.length === 0) {
+      continue;
+    }
+    if (cleanKey.length === 0) {
+      return { ok: false, error: "Укажите название паспортного свойства сырья." };
+    }
+    if (rawVal.length === 0) {
+      return {
+        ok: false,
+        error: `Укажите числовое значение для свойства «${cleanKey}».`,
+      };
+    }
+    const parsed = Number(rawVal.replace(",", "."));
+    if (!Number.isFinite(parsed)) {
+      return {
+        ok: false,
+        error: `Некорректное число для свойства «${cleanKey}»: «${rawVal}».`,
+      };
+    }
+    properties[cleanKey] = parsed;
+  }
+  return { ok: true, properties };
+}
+
+interface PassportPropertiesEditorProps {
+  pairs: readonly PropertyPairDraft[];
+  onChange: (next: PropertyPairDraft[]) => void;
+}
+
+function PassportPropertiesEditor({
+  pairs,
+  onChange,
+}: PassportPropertiesEditorProps) {
+  function handleAddRow(): void {
+    onChange([...pairs, { key: "", value: "" }]);
+  }
+
+  function handleUpdateRow(
+    index: number,
+    field: "key" | "value",
+    nextValue: string,
+  ): void {
+    onChange(
+      pairs.map((row, idx) =>
+        idx === index ? { ...row, [field]: nextValue } : row,
+      ),
+    );
+  }
+
+  function handleRemoveRow(index: number): void {
+    onChange(pairs.filter((_, idx) => idx !== index));
+  }
+
+  return (
+    <div className="props-editor">
+      <div className="props-editor-head">
+        <span className="field-label">Паспортные свойства сырья</span>
+        <button
+          type="button"
+          className="btn-ghost btn-xs"
+          onClick={handleAddRow}
+        >
+          + Свойство
+        </button>
+      </div>
+      {pairs.length === 0 ? (
+        <div className="cell-sub">
+          Например: Плотность = 1.08, Вязкость = 450, Молекулярная масса = 2400
+        </div>
+      ) : (
+        <div className="props-editor-list">
+          {pairs.map((pair, idx) => (
+            <div key={idx} className="props-editor-row">
+              <input
+                type="text"
+                className="input input-sm"
+                placeholder="Свойство (напр. Плотность)"
+                aria-label="Название паспортного свойства"
+                value={pair.key}
+                onChange={(e) => handleUpdateRow(idx, "key", e.target.value)}
+              />
+              <input
+                type="text"
+                className="input input-sm mono"
+                placeholder="1.08"
+                aria-label="Числовое значение свойства"
+                value={pair.value}
+                onChange={(e) => handleUpdateRow(idx, "value", e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                aria-label="Удалить свойство"
+                onClick={() => handleRemoveRow(idx)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
   const csvInputRef = useRef<HTMLInputElement | null>(null);
   const cache = useProjectCache();
@@ -89,6 +237,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
     min_pct: "0",
     max_pct: "100",
     synonyms: "",
+    properties: [],
   });
   const [editingIngId, setEditingIngId] = useState<string | null>(null);
   const [editIngDraft, setEditIngDraft] = useState<IngredientDraft | null>(null);
@@ -215,6 +364,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       setErrorMessage("Проверьте цену и границы долей (мин ≤ макс).");
       return;
     }
+    const parsedProps = parsePropertiesDraft(newIng.properties);
+    if (!parsedProps.ok) {
+      setErrorMessage(parsedProps.error);
+      return;
+    }
 
     setSavingIng(true);
     try {
@@ -228,12 +382,13 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
           .split(",")
           .map((s) => s.trim())
           .filter((s) => s.length > 0),
+        properties: parsedProps.properties,
       });
       cache.updateEntry(project.id, (prev) => ({
         ...prev,
         ingredients: [...(prev.ingredients ?? []), created],
       }));
-      cache.invalidateScopes(project.id, ["optimization"]);
+      cache.invalidateScopes(project.id, ["retrotest", "optimization"]);
       setNewIng({
         canonical_code: "",
         canonical_name: "",
@@ -241,6 +396,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
         min_pct: "0",
         max_pct: "100",
         synonyms: "",
+        properties: [],
       });
       setShowAddIngredient(false);
     } catch (err: unknown) {
@@ -261,6 +417,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
       min_pct: String(ing.min_pct),
       max_pct: String(ing.max_pct),
       synonyms: ing.synonyms.join(", "),
+      properties: propertiesToDraft(ing.properties),
     });
   }
 
@@ -273,6 +430,11 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
     const maxP = parseOptionalNumber(editIngDraft.max_pct);
     if (price === null || minP === null || maxP === null || minP > maxP) {
       setErrorMessage("Проверьте цену и границы долей.");
+      return;
+    }
+    const parsedProps = parsePropertiesDraft(editIngDraft.properties);
+    if (!parsedProps.ok) {
+      setErrorMessage(parsedProps.error);
       return;
     }
 
@@ -288,6 +450,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
           .split(",")
           .map((s) => s.trim())
           .filter((s) => s.length > 0),
+        properties: parsedProps.properties,
       });
       cache.updateEntry(project.id, (prev) => ({
         ...prev,
@@ -295,7 +458,7 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
           i.id === updated.id ? updated : i,
         ),
       }));
-      cache.invalidateScopes(project.id, ["batches", "optimization"]);
+      cache.invalidateScopes(project.id, ["batches", "retrotest", "optimization"]);
       setEditingIngId(null);
       setEditIngDraft(null);
     } catch (err: unknown) {
@@ -738,6 +901,14 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                     />
                   </div>
                 </div>
+                <div style={{ marginTop: 10 }}>
+                  <PassportPropertiesEditor
+                    pairs={newIng.properties}
+                    onChange={(nextProps) =>
+                      setNewIng({ ...newIng, properties: nextProps })
+                    }
+                  />
+                </div>
                 <div className="inline-row" style={{ marginTop: 10, justifyContent: "flex-end" }}>
                   <button
                     type="button"
@@ -800,108 +971,132 @@ export function MaterialsEditorPage({ project }: MaterialsEditorPageProps) {
                       const isEditing = editingIngId === ing.id && editIngDraft !== null;
                       if (isEditing && editIngDraft !== null) {
                         return (
-                          <tr key={ing.id}>
-                            <td>
-                              <div className="cell-sub mono">{ing.canonical_code}</div>
-                              <input
-                                type="text"
-                                className="input input-sm"
-                                value={editIngDraft.canonical_name}
-                                onChange={(e) =>
-                                  setEditIngDraft({
-                                    ...editIngDraft,
-                                    canonical_name: e.target.value,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="num">
-                              <input
-                                type="text"
-                                className="input input-sm mono"
-                                style={{ width: 78 }}
-                                value={editIngDraft.price_rub_per_kg}
-                                onChange={(e) =>
-                                  setEditIngDraft({
-                                    ...editIngDraft,
-                                    price_rub_per_kg: e.target.value,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="num">
-                              <div className="inline-row" style={{ flexWrap: "nowrap", justifyContent: "flex-end", gap: 4 }}>
+                          <Fragment key={ing.id}>
+                            <tr>
+                              <td>
+                                <div className="cell-sub mono">{ing.canonical_code}</div>
                                 <input
                                   type="text"
-                                  className="input input-sm mono"
-                                  style={{ width: 54 }}
-                                  value={editIngDraft.min_pct}
+                                  className="input input-sm"
+                                  value={editIngDraft.canonical_name}
                                   onChange={(e) =>
                                     setEditIngDraft({
                                       ...editIngDraft,
-                                      min_pct: e.target.value,
+                                      canonical_name: e.target.value,
                                     })
                                   }
                                 />
-                                <span>–</span>
+                              </td>
+                              <td className="num">
                                 <input
                                   type="text"
                                   className="input input-sm mono"
-                                  style={{ width: 54 }}
-                                  value={editIngDraft.max_pct}
+                                  style={{ width: 78 }}
+                                  value={editIngDraft.price_rub_per_kg}
                                   onChange={(e) =>
                                     setEditIngDraft({
                                       ...editIngDraft,
-                                      max_pct: e.target.value,
+                                      price_rub_per_kg: e.target.value,
                                     })
                                   }
                                 />
-                              </div>
-                            </td>
-                            <td>
-                              <input
-                                type="text"
-                                className="input input-sm"
-                                value={editIngDraft.synonyms}
-                                onChange={(e) =>
-                                  setEditIngDraft({
-                                    ...editIngDraft,
-                                    synonyms: e.target.value,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="num">
-                              <div className="row-actions">
-                                <button
-                                  type="button"
-                                  className="btn-primary btn-xs"
-                                  disabled={savingIng}
-                                  onClick={() => void handleSaveIngredient(ing.id)}
-                                >
-                                  Сохранить
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn-ghost btn-xs"
-                                  onClick={() => {
-                                    setEditingIngId(null);
-                                    setEditIngDraft(null);
-                                  }}
-                                >
-                                  Отмена
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
+                              </td>
+                              <td className="num">
+                                <div className="inline-row" style={{ flexWrap: "nowrap", justifyContent: "flex-end", gap: 4 }}>
+                                  <input
+                                    type="text"
+                                    className="input input-sm mono"
+                                    style={{ width: 54 }}
+                                    value={editIngDraft.min_pct}
+                                    onChange={(e) =>
+                                      setEditIngDraft({
+                                        ...editIngDraft,
+                                        min_pct: e.target.value,
+                                      })
+                                    }
+                                  />
+                                  <span>–</span>
+                                  <input
+                                    type="text"
+                                    className="input input-sm mono"
+                                    style={{ width: 54 }}
+                                    value={editIngDraft.max_pct}
+                                    onChange={(e) =>
+                                      setEditIngDraft({
+                                        ...editIngDraft,
+                                        max_pct: e.target.value,
+                                      })
+                                    }
+                                  />
+                                </div>
+                              </td>
+                              <td>
+                                <input
+                                  type="text"
+                                  className="input input-sm"
+                                  value={editIngDraft.synonyms}
+                                  onChange={(e) =>
+                                    setEditIngDraft({
+                                      ...editIngDraft,
+                                      synonyms: e.target.value,
+                                    })
+                                  }
+                                />
+                              </td>
+                              <td className="num">
+                                <div className="row-actions">
+                                  <button
+                                    type="button"
+                                    className="btn-primary btn-xs"
+                                    disabled={savingIng}
+                                    onClick={() => void handleSaveIngredient(ing.id)}
+                                  >
+                                    Сохранить
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-xs"
+                                    onClick={() => {
+                                      setEditingIngId(null);
+                                      setEditIngDraft(null);
+                                    }}
+                                  >
+                                    Отмена
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            <tr className="props-edit-subrow">
+                              <td colSpan={5}>
+                                <PassportPropertiesEditor
+                                  pairs={editIngDraft.properties}
+                                  onChange={(nextProps) =>
+                                    setEditIngDraft({
+                                      ...editIngDraft,
+                                      properties: nextProps,
+                                    })
+                                  }
+                                />
+                              </td>
+                            </tr>
+                          </Fragment>
                         );
                       }
+
+                      const passportEntries = Object.entries(ing.properties ?? {});
 
                       return (
                         <tr key={ing.id}>
                           <td>
                             <div className="cell-primary">{ing.canonical_name}</div>
                             <div className="cell-sub mono">{ing.canonical_code}</div>
+                            {passportEntries.length > 0 && (
+                              <div className="ing-props-tags mono">
+                                {passportEntries
+                                  .map(([k, v]) => `${k}: ${formatPropValue(v)}`)
+                                  .join(" · ")}
+                              </div>
+                            )}
                           </td>
                           <td className="num mono">{formatNum(ing.price_rub_per_kg, 1)}</td>
                           <td className="num mono">

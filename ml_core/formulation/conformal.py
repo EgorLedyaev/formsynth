@@ -210,10 +210,15 @@ class MapieConformalPredictor:
             fold_model.fit(x_arr[tr_idx], y_arr[tr_idx])
             fold_models.append(fold_model)
 
-            oof_preds[val_idx] = np.asarray(
-                fold_model.predict(x_arr[val_idx]), dtype=np.float64
-            ).reshape(-1)
-            oof_raw_std[val_idx] = _predict_estimator_member_std(fold_model, x_arr[val_idx])
+            if n_train >= 800:
+                val_pred, val_std = _predict_estimator_with_std(fold_model, x_arr[val_idx])
+                oof_preds[val_idx] = val_pred
+                oof_raw_std[val_idx] = val_std
+            else:
+                oof_preds[val_idx] = np.asarray(
+                    fold_model.predict(x_arr[val_idx]), dtype=np.float64
+                ).reshape(-1)
+                oof_raw_std[val_idx] = _predict_estimator_member_std(fold_model, x_arr[val_idx])
             sample_folds[val_idx] = fold_idx
 
         abs_residuals = np.abs(y_arr - oof_preds)
@@ -359,18 +364,35 @@ class MapieConformalPredictor:
             # lower_i(x) = pred_{k(i)}(x) - s_i * sigma_{k(i)}(x)
             # upper_i(x) = pred_{k(i)}(x) + s_i * sigma_{k(i)}(x)
             n_cal = int(self._cv_norm_scores.shape[0])
-            sample_preds = fold_preds[self._cv_sample_folds]
-            sample_radii = (
-                self._cv_norm_scores.reshape(-1, 1) * fold_sigmas[self._cv_sample_folds]
-            )
-            lower_candidates = sample_preds - sample_radii
-            upper_candidates = sample_preds + sample_radii
-
             low_rank = max(0, math.floor(self.alpha * (n_cal + 1)) - 1)
             high_rank = min(n_cal - 1, math.ceil((1.0 - self.alpha) * (n_cal + 1)) - 1)
 
-            y_low = np.partition(lower_candidates, low_rank, axis=0)[low_rank]
-            y_high = np.partition(upper_candidates, high_rank, axis=0)[high_rank]
+            max_matrix_elems = 2_000_000
+            if n_cal * n_queries <= max_matrix_elems:
+                sample_preds = fold_preds[self._cv_sample_folds]
+                sample_radii = (
+                    self._cv_norm_scores.reshape(-1, 1) * fold_sigmas[self._cv_sample_folds]
+                )
+                lower_candidates = sample_preds - sample_radii
+                upper_candidates = sample_preds + sample_radii
+                y_low = np.partition(lower_candidates, low_rank, axis=0)[low_rank]
+                y_high = np.partition(upper_candidates, high_rank, axis=0)[high_rank]
+            else:
+                # Chunk query columns to keep peak RAM bounded on large N_cal (3k-5k+ rows).
+                chunk_size = max(64, max_matrix_elems // max(n_cal, 1))
+                y_low = np.empty(n_queries, dtype=np.float64)
+                y_high = np.empty(n_queries, dtype=np.float64)
+                norm_col = self._cv_norm_scores.reshape(-1, 1)
+                for start in range(0, n_queries, chunk_size):
+                    end = min(n_queries, start + chunk_size)
+                    sample_preds_c = fold_preds[self._cv_sample_folds, start:end]
+                    sample_radii_c = norm_col * fold_sigmas[self._cv_sample_folds, start:end]
+                    y_low[start:end] = np.partition(
+                        sample_preds_c - sample_radii_c, low_rank, axis=0
+                    )[low_rank]
+                    y_high[start:end] = np.partition(
+                        sample_preds_c + sample_radii_c, high_rank, axis=0
+                    )[high_rank]
         elif self._mapie_model is not None:
             y_pred_raw, y_pis_raw = self._mapie_model.predict_interval(
                 x_arr,

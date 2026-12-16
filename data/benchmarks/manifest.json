@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "notes": "All 12 open_real_lab benchmarks are derived directly from verified CC BY 4.0 / MIT laboratory repositories with exact physical simplex normalization (sum = 100.0000 wt% or mol%) and ZERO fabricated rows. Wholesale prices in prices_limits.csv represent Russian industrial reference assumptions (RUB/kg) for multi-objective cost-property Pareto optimization. One synthetic_demo template (pp_compound_synthetic) is retained explicitly as a dirty-Excel ETL and forbidden-pair showcase.",
   "templates": [
     {
@@ -621,6 +621,240 @@
         "demo_slice": "data/benchmarks/npk_fertilizer_casebase_zenodo/demo_slice.csv",
         "prices_limits": "data/benchmarks/npk_fertilizer_casebase_zenodo/prices_limits.csv",
         "targets": "data/benchmarks/npk_fertilizer_casebase_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "liion_electrolytes_zenodo",
+      "title": "Электролиты Li-ion батарей (5 035 EIS-опытов, Zenodo)",
+      "vertical": "petrochem_specialties",
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "description": "Крупномасштабный лабораторный массив из 5 035 измерений импедансной спектроскопии (EIS) ионной проводимости жидких электролитов Li-ion (PC/EC/EMC + LiPF6) в диапазоне температур от −30 до +60 °C (CC BY 4.0). Исходный CSV содержит 3-строчную шапку, кортежи погрешностей и списки спектров.",
+      "data_provenance": "open_real_lab",
+      "source_name": "5035 Conductivity Experiments for Li-ion Electrolytes, Zenodo DOI 10.5281/zenodo.7244939",
+      "source_url": "https://doi.org/10.5281/zenodo.7244939",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 120,
+      "n_batches_full": 5035,
+      "ingredient_count": 4,
+      "ingredient_codes": [
+        "PC_SOLV",
+        "EC_SOLV",
+        "EMC_SOLV",
+        "LIPF6_SALT"
+      ],
+      "process_param_columns": [
+        "Температура испытания, °C"
+      ],
+      "target_names": [
+        "Ионная проводимость (EIS), мСм/см"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "real_laboratory_metadata_date",
+      "normalization_note": "Навески компонентов PC, EC, EMC и LiPF6 (в граммах) пересчитаны в точные массовые доли Σ = 100,0000 wt%; проводимость переведена из S/cm в мСм/см (×1000).",
+      "tags": [
+        "Li-ion",
+        "электролиты",
+        "5035 строк",
+        "EIS",
+        "спецхимия",
+        "Zenodo"
+      ],
+      "highlights": [
+        "5 035 реальных лабораторных EIS-опытов (CC BY 4.0, демо-срез N=120)",
+        "Широкий температурный коридор от −30 °C до +60 °C + дорогая соль LiPF6 (3 850 ₽/кг)",
+        "Стресс-тест масштаба 5 000+ строк и парсинга грязного CSV со списками и кортежами"
+      ],
+      "files": {
+        "raw": "data/benchmarks/liion_electrolytes_zenodo/raw_liion_dirty_excerpt.csv",
+        "normalized_batches": "data/benchmarks/liion_electrolytes_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/liion_electrolytes_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/liion_electrolytes_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/liion_electrolytes_zenodo/targets.json"
+      }
+    },
+    {
+      "template_id": "steel_mechanical_mendeley",
+      "title": "Механические свойства легированных сталей (3 234 сплава, Mendeley)",
+      "vertical": "petrochem_specialties",
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "description": "Промышленная база 3 234 марок и режимов термообработки конструкционных и легированных сталей (18 химических элементов: Fe, C, Cr, Ni, Mo, Mn, Si, V и др.) с 3 механическими показателями: предел прочности UTS, предел текучести YS и относительное удлинение (Mendeley Data, CC BY 4.0).",
+      "data_provenance": "open_real_lab",
+      "source_name": "A database of mechanical properties of steels, Mendeley Data DOI 10.17632/jmwb9ddd43.1",
+      "source_url": "https://doi.org/10.17632/jmwb9ddd43.1",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 120,
+      "n_batches_full": 3234,
+      "ingredient_count": 18,
+      "ingredient_codes": [
+        "FE_BASE",
+        "C_EL",
+        "MN_EL",
+        "SI_EL",
+        "CR_EL",
+        "NI_EL",
+        "MO_EL",
+        "V_EL",
+        "CU_EL",
+        "AL_EL",
+        "TI_EL",
+        "NB_EL",
+        "CO_EL",
+        "P_EL",
+        "S_EL",
+        "N_EL",
+        "ZR_EL",
+        "B_EL"
+      ],
+      "process_param_columns": [
+        "Макс. температура термообработки, °C",
+        "Температура отпуска, °C",
+        "Кластер термообработки"
+      ],
+      "target_names": [
+        "Предел прочности (UTS), МПа",
+        "Предел текучести (YS), МПа",
+        "Относительное удлинение, %"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_catalog_sequence_2020_2024",
+      "normalization_note": "Химический состав 18 элементов (wt%) нормирован к Σ = 100,0000 wt%; из текстового описания термообработки извлечены макс. температура нагрева и температура отпуска (°C).",
+      "tags": [
+        "стали",
+        "сплавы",
+        "3234 строки",
+        "18 элементов",
+        "Mendeley",
+        "металлургия"
+      ],
+      "highlights": [
+        "3 234 реальных испытания легированных сталей (CC BY 4.0, демо-срез N=120)",
+        "Высокая размерность: 18 элементов + 3 технологических параметра термообработки",
+        "3 целевых механических показателя (UTS, YS, удлинение) с оптимизацией стоимости Ni/Mo/Cr"
+      ],
+      "files": {
+        "raw": "data/benchmarks/steel_mechanical_mendeley/raw_Steel_database.xlsx",
+        "normalized_batches": "data/benchmarks/steel_mechanical_mendeley/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/steel_mechanical_mendeley/demo_slice.csv",
+        "prices_limits": "data/benchmarks/steel_mechanical_mendeley/prices_limits.csv",
+        "targets": "data/benchmarks/steel_mechanical_mendeley/targets.json"
+      }
+    },
+    {
+      "template_id": "geopolymer_concrete_zenodo",
+      "title": "Геополимерные бетоны на золе-уносе (FA-ACC + Ratio Constraints, Zenodo)",
+      "vertical": "coatings_construction",
+      "vertical_label_ru": "ЛКМ, клеи и стройхимия",
+      "description": "Гармонизированная база испытаний бесцементных щелочно-активированных геополимерных бетонов на золе-уносе (FA-ACC, CC BY 4.0) с преднастроенными жёсткими ограничениями на соотношения компонентов (Ratio Constraints: Na2SiO3/NaOH и активатор/зола). Исходный XLSX содержит 11-строчный блок сводной статистики над шапкой и лист Bibliography.",
+      "data_provenance": "open_real_lab",
+      "source_name": "Geometry-Harmonized Fly-Ash Alkali-Activated Concrete Dataset, Zenodo DOI 10.5281/zenodo.15313953",
+      "source_url": "https://doi.org/10.5281/zenodo.15313953",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 100,
+      "n_batches_full": 642,
+      "ingredient_count": 7,
+      "ingredient_codes": [
+        "FLY_ASH",
+        "COARSE_AGGR",
+        "FINE_AGGR",
+        "NA2SIO3_SOL",
+        "NAOH_SOL",
+        "WATER_ADD",
+        "SUPERPLASTICIZER"
+      ],
+      "process_param_columns": [
+        "Концентрация NaOH, M",
+        "Температура твердения, °C",
+        "Время твердения, сут",
+        "Отношение SiO2/Al2O3 золы"
+      ],
+      "target_names": [
+        "Прочность при сжатии 7 сут, МПа",
+        "Прочность при сжатии 28 сут, МПа"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "deterministic_literature_compilation_2022_2025",
+      "normalization_note": "Дозировки 7 компонентов в кг/м³ (зола-уноса, щебень, песок, Na2SiO3, NaOH, вода, СП) нормированы к Σ = 100,0000 wt%. Включены Ratio Constraints (Na2SiO3/NaOH ∈ [0.4, 3.0]).",
+      "tags": [
+        "геополимер",
+        "бетон",
+        "зола-уноса",
+        "Ratio Constraints",
+        "стройхимия",
+        "Zenodo"
+      ],
+      "highlights": [
+        "642 реальных лабораторных составов геополимерного бетона (CC BY 4.0, демо N=100)",
+        "Преднастроенные Ratio Constraints (Na2SiO3/NaOH и Na2SiO3/Зола) проверяются при оптимизации",
+        "Исходный грязный XLSX с 11 строками статистики над заголовком и листом Bibliography"
+      ],
+      "files": {
+        "raw": "data/benchmarks/geopolymer_concrete_zenodo/raw_FA-ACC_dataset.xlsx",
+        "normalized_batches": "data/benchmarks/geopolymer_concrete_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/geopolymer_concrete_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/geopolymer_concrete_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/geopolymer_concrete_zenodo/targets.json",
+        "ratio_constraints": "data/benchmarks/geopolymer_concrete_zenodo/ratio_constraints.json"
+      }
+    },
+    {
+      "template_id": "wbm_drilling_fluids_v2_zenodo",
+      "title": "Буровые растворы WBM V2 (7-листовой XLSX с термостарением, Zenodo 2026)",
+      "vertical": "petrochem_specialties",
+      "vertical_label_ru": "Нефтегаз, полимеры и спецхимия",
+      "description": "Расширенная версия V2 (2026) многолистового лабораторного журнала буровых растворов WBM (7 листов: Cover_Page, Full_Dataset, Data_Dictionary, Statistical_Summary и др., 620 замесов, 33 колонки). Включает режимы горячего старения (часы и температура) и 10-минутную гель-прочность.",
+      "data_provenance": "open_real_lab",
+      "source_name": "WBM Rheological Dataset 2023–2024 (V2, 7 sheets), Zenodo DOI 10.5281/zenodo.23336102",
+      "source_url": "https://doi.org/10.5281/zenodo.23336102",
+      "license": "CC BY 4.0",
+      "n_batches_demo": 80,
+      "n_batches_full": 620,
+      "ingredient_count": 12,
+      "ingredient_codes": [
+        "WATER_BASE",
+        "BENTONITE",
+        "BARITE",
+        "CMC_HV",
+        "CMC_LV",
+        "PAC_R",
+        "PAC_L",
+        "XCD_POLYMER",
+        "KCL",
+        "NACL",
+        "KOH",
+        "LUBRICANT"
+      ],
+      "process_param_columns": [
+        "Температура испытания, °C",
+        "Температура старения, °C",
+        "Время старения, ч"
+      ],
+      "target_names": [
+        "Пластическая вязкость PV, сП",
+        "ДНС (Yield Point), фунт/100 фут²",
+        "Фильтрация API, мл/30 мин",
+        "Гель-прочность 10 мин, фунт/100 фут²"
+      ],
+      "has_forbidden_pairs": false,
+      "date_provenance": "real_laboratory_test_date",
+      "normalization_note": "Исходный 7-листовой XLSX автоматически разбирается с пропуском Cover_Page / Data_Dictionary / Statistical_Summary; рецептуры ppb пересчитаны в Σ = 100,0000 wt%.",
+      "tags": [
+        "буровые растворы",
+        "WBM V2",
+        "многолистовой XLSX",
+        "термостарение",
+        "Zenodo"
+      ],
+      "highlights": [
+        "Реальный 7-листовой промышленный XLSX (автопропуск Data_Dictionary и Cover_Page)",
+        "620 реальных лабораторных замесов с режимами термостарения и 4 реологическими целями",
+        "Проверено на реальном ETL-парсере FormSynth без ручного редактирования книги"
+      ],
+      "files": {
+        "raw": "data/benchmarks/wbm_drilling_fluids_v2_zenodo/raw_WBM_V2.xlsx",
+        "normalized_batches": "data/benchmarks/wbm_drilling_fluids_v2_zenodo/normalized_batches.csv",
+        "demo_slice": "data/benchmarks/wbm_drilling_fluids_v2_zenodo/demo_slice.csv",
+        "prices_limits": "data/benchmarks/wbm_drilling_fluids_v2_zenodo/prices_limits.csv",
+        "targets": "data/benchmarks/wbm_drilling_fluids_v2_zenodo/targets.json"
       }
     },
     {

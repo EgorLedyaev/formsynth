@@ -1,0 +1,34 @@
+[
+  {
+    "property_name": "Предел прочности (UTS), МПа",
+    "unit": "МПа",
+    "min_limit": 700.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Предел текучести (YS), МПа",
+    "unit": "МПа",
+    "min_limit": 500.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Относительное удлинение, %",
+    "unit": "%",
+    "min_limit": 12.0,
+    "max_limit": null,
+    "direction": "maximize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость шихты, ₽/т",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": null,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

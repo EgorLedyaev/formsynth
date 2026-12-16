@@ -501,6 +501,12 @@ async def create_retrotest_run(
             ),
         }
 
+    ing_props_map = {
+        ing.canonical_code: {str(k): float(v) for k, v in ing.properties_json.items()}
+        for ing in ingredients
+        if isinstance(ing.properties_json, dict) and ing.properties_json
+    }
+
     try:
         retrotest_req = RetrotestRequest(
             feature_names=feature_names,
@@ -513,6 +519,7 @@ async def create_retrotest_run(
             mode=MlSplitMode(payload.mode),
             alpha=payload.alpha,
             n_splits=payload.n_splits,
+            ingredient_properties=ing_props_map or None,
         )
     except (ValidationError, ValueError) as exc:
         raise HTTPException(

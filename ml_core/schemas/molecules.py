@@ -17,6 +17,38 @@ class EsolOODStatus(StrEnum):
     OUT_OF_DOMAIN = "OUT_OF_DOMAIN"
 
 
+class CustomQsarModelMetadata(BaseModel):
+    """Metadata and 5-fold GroupKFold CV summary for a project-specific custom CSV QSAR model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str = Field(min_length=1)
+    property_name: str = Field(min_length=1)
+    target_column: str = Field(min_length=1)
+    smiles_column: str = Field(min_length=1)
+    unit: str | None = None
+    alpha: float = Field(default=0.10, gt=0.0, lt=0.5)
+    n_samples: int = Field(ge=1)
+    n_unique_inchikeys: int = Field(ge=1)
+    cv_r2: float
+    cv_mae: float = Field(ge=0.0)
+    cv_rmse: float = Field(ge=0.0)
+    cv_picp: float = Field(ge=0.0, le=1.0)
+    created_at: str = Field(min_length=1)
+
+
+class CustomQsarPrediction(BaseModel):
+    """Single custom QSAR prediction with MAPIE conformal interval and Tanimoto OOD status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    property_name: str = Field(min_length=1)
+    unit: str | None = None
+    interval: ConformalInterval
+    max_tanimoto: float = Field(ge=0.0, le=1.0)
+    ood_status: EsolOODStatus
+
+
 class MoleculeDescriptors(BaseModel):
     """RDKit physicochemical descriptors and synthetic accessibility score."""
 
@@ -82,6 +114,7 @@ class MoleculeValidateResponse(BaseModel):
     max_tanimoto_esol: float | None = Field(default=None, ge=0.0, le=1.0)
     esol_ood_status: EsolOODStatus | None = None
     predicted_properties: dict[str, ConformalInterval] = Field(default_factory=dict)
+    custom_qsar_predictions: dict[str, CustomQsarPrediction] = Field(default_factory=dict)
 
 
 class MoleculeGenerateRequest(BaseModel):
@@ -167,6 +200,7 @@ class MoleculeCandidate(BaseModel):
     max_tanimoto_excluded: float | None = Field(default=None, ge=0.0, le=1.0)
     max_tanimoto_esol: float | None = Field(default=None, ge=0.0, le=1.0)
     esol_ood_status: EsolOODStatus | None = None
+    custom_qsar_predictions: dict[str, CustomQsarPrediction] = Field(default_factory=dict)
     novelty_passed: bool = True
     composite_score: float = 0.0
 
@@ -187,6 +221,8 @@ RetrosynthesisNode.model_rebuild()
 
 __all__ = [
     "ConformalInterval",
+    "CustomQsarModelMetadata",
+    "CustomQsarPrediction",
     "EsolOODStatus",
     "MoleculeCandidate",
     "MoleculeDescriptors",

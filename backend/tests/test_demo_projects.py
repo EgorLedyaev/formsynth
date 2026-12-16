@@ -49,6 +49,10 @@ _ALL_TEMPLATE_EXPECTATIONS: list[tuple[str, str, str, int, int, int, tuple[str, 
     ),
     ("surfactant_mixed_micelles_p2surf", "cosmetics_household", "open_real_lab", 7, 104, 2, None),
     ("npk_fertilizer_casebase_zenodo", "agrochem", "open_real_lab", 4, 80, 4, None),
+    ("liion_electrolytes_zenodo", "petrochem_specialties", "open_real_lab", 4, 120, 2, None),
+    ("steel_mechanical_mendeley", "petrochem_specialties", "open_real_lab", 18, 120, 4, None),
+    ("geopolymer_concrete_zenodo", "coatings_construction", "open_real_lab", 7, 100, 3, None),
+    ("wbm_drilling_fluids_v2_zenodo", "petrochem_specialties", "open_real_lab", 12, 80, 5, None),
     (
         "pp_compound_synthetic",
         "petrochem_specialties",
@@ -84,12 +88,19 @@ def test_airgapped_demo_assets_and_zero_http_client_imports() -> None:
     assert _MANIFEST_PATH.is_file(), f"Missing local manifest: {_MANIFEST_PATH}"
     manifest = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
     templates = manifest["templates"]
-    assert len(templates) == 13
+    assert len(templates) == 17
 
     root_resolved = _REPO_ROOT.resolve()
     for tpl in templates:
         files_block: dict[str, str | None] = tpl["files"]
-        for key in ("raw", "normalized_batches", "demo_slice", "prices_limits", "targets"):
+        for key in (
+            "raw",
+            "normalized_batches",
+            "demo_slice",
+            "prices_limits",
+            "targets",
+            "ratio_constraints",
+        ):
             rel_path = files_block.get(key)
             if rel_path is None:
                 continue
@@ -104,10 +115,10 @@ def test_airgapped_demo_assets_and_zero_http_client_imports() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_demo_templates_all_13_metadata_and_auth(
+async def test_list_demo_templates_all_17_metadata_and_auth(
     test_env: tuple[AsyncClient, SeededTestEnv],
 ) -> None:
-    """GET /api/v1/demo-templates returns all 13 local templates across 5 verticals."""
+    """GET /api/v1/demo-templates returns all 17 local templates across 5 verticals."""
     client, env = test_env
 
     # Unauthenticated request -> 401
@@ -125,7 +136,7 @@ async def test_list_demo_templates_all_13_metadata_and_auth(
     assert resp.status_code == 200, resp.text
     templates: list[dict[str, Any]] = resp.json()
 
-    assert len(templates) == 13
+    assert len(templates) == 17
     by_id = {tpl["template_id"]: tpl for tpl in templates}
     expected_ids = {row[0] for row in _ALL_TEMPLATE_EXPECTATIONS}
     assert set(by_id.keys()) == expected_ids
@@ -141,7 +152,7 @@ async def test_list_demo_templates_all_13_metadata_and_auth(
 
     open_real = [t for t in templates if t["data_provenance"] == "open_real_lab"]
     synthetic = [t for t in templates if t["data_provenance"] == "synthetic_demo"]
-    assert len(open_real) == 12
+    assert len(open_real) == 16
     assert len(synthetic) == 1
 
     for tpl in templates:
@@ -224,7 +235,7 @@ async def test_list_demo_templates_vertical_and_provenance_filtering(
     )
     assert open_resp.status_code == 200, open_resp.text
     open_items = open_resp.json()
-    assert len(open_items) == 12
+    assert len(open_items) == 16
     assert all(t["data_provenance"] == "open_real_lab" for t in open_items)
 
     syn_resp = await client.get(
@@ -244,11 +255,14 @@ async def test_list_demo_templates_vertical_and_provenance_filtering(
     )
     assert combined_resp.status_code == 200, combined_resp.text
     combined = combined_resp.json()
-    assert len(combined) == 3
+    assert len(combined) == 6
     assert {t["template_id"] for t in combined} == {
         "wbm_drilling_fluids_zenodo",
         "asphalt_binder_fatigue_zenodo",
         "oxide_glass_uci",
+        "liion_electrolytes_zenodo",
+        "steel_mechanical_mendeley",
+        "wbm_drilling_fluids_v2_zenodo",
     }
 
     empty_resp = await client.get(
@@ -268,10 +282,10 @@ async def test_list_demo_templates_vertical_and_provenance_filtering(
 
 
 @pytest.mark.asyncio
-async def test_instantiate_all_13_demo_templates_clean_import_and_simplex_balance(
+async def test_instantiate_all_17_demo_templates_clean_import_and_simplex_balance(
     test_env: tuple[AsyncClient, SeededTestEnv],
 ) -> None:
-    """All 13 templates instantiate cleanly with simplex balance and forbidden pairs."""
+    """All 17 templates instantiate cleanly with simplex balance, pairs, and ratio constraints."""
     client, env = test_env
     headers_tech = await login_headers(
         client,
@@ -368,6 +382,22 @@ async def test_instantiate_all_13_demo_templates_clean_import_and_simplex_balanc
             )
         else:
             assert pairs == [], f"{template_id} expected no forbidden pairs, got {pairs}"
+
+        ratio_resp = await client.get(
+            f"/api/v1/projects/{project_id}/ratio-constraints",
+            headers=headers_tech,
+        )
+        assert ratio_resp.status_code == 200
+        ratios = ratio_resp.json()
+        if template_id == "geopolymer_concrete_zenodo":
+            assert len(ratios) == 2, f"{template_id} expected 2 ratio constraints, got {ratios}"
+            ratio_pairs = {(r["numerator_code"], r["denominator_code"]) for r in ratios}
+            assert ratio_pairs == {
+                ("NA2SIO3_SOL", "NAOH_SOL"),
+                ("NA2SIO3_SOL", "FLY_ASH"),
+            }
+        else:
+            assert ratios == [], f"{template_id} expected no ratio constraints, got {ratios}"
 
 
 @pytest.mark.asyncio

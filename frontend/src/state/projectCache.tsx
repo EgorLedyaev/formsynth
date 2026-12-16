@@ -10,6 +10,7 @@ import type { ReactNode } from "react";
 import { apiClient } from "../api/client";
 import type {
   BatchOut,
+  CustomQsarModelOut,
   EtlSummaryOut,
   ForbiddenPairOut,
   GroupConstraintOut,
@@ -45,6 +46,7 @@ export interface ProjectCacheEntry {
   optDetails: Record<string, OptimizationRunDetailOut>;
   molRuns: MolecularDesignRunSummaryOut[] | null;
   molDetails: Record<string, MolecularDesignRunDetailOut>;
+  customQsarModels: CustomQsarModelOut[] | null;
 }
 
 const EMPTY_ENTRY: ProjectCacheEntry = {
@@ -61,6 +63,7 @@ const EMPTY_ENTRY: ProjectCacheEntry = {
   optDetails: {},
   molRuns: null,
   molDetails: {},
+  customQsarModels: null,
 };
 
 function makeEmptyEntry(): ProjectCacheEntry {
@@ -78,6 +81,7 @@ function makeEmptyEntry(): ProjectCacheEntry {
     optDetails: {},
     molRuns: null,
     molDetails: {},
+    customQsarModels: null,
   };
 }
 
@@ -98,7 +102,7 @@ function isScopeLoaded(entry: ProjectCacheEntry, scope: CacheScope): boolean {
     case "optimization":
       return entry.optRuns !== null;
     case "molecules":
-      return entry.molRuns !== null;
+      return entry.molRuns !== null && entry.customQsarModels !== null;
   }
 }
 
@@ -205,6 +209,7 @@ export function ProjectCacheProvider({ children }: { children: ReactNode }) {
         } else if (scope === "molecules") {
           next.molRuns = null;
           next.molDetails = {};
+          next.customQsarModels = null;
         }
       }
       entriesRef.current.set(projectId, next);
@@ -297,7 +302,10 @@ export function ProjectCacheProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      const runs = await apiClient.listMolecularDesignRuns(projectId);
+      const [runs, customQsarModels] = await Promise.all([
+        apiClient.listMolecularDesignRuns(projectId),
+        apiClient.listCustomQsarModels(projectId),
+      ]);
       const latest =
         runs.find((r) => r.status === "SUCCEEDED") ?? runs[0] ?? null;
       let detail: MolecularDesignRunDetailOut | null = null;
@@ -311,6 +319,7 @@ export function ProjectCacheProvider({ children }: { children: ReactNode }) {
           detail !== null
             ? { ...prev.molDetails, [detail.id]: detail }
             : prev.molDetails,
+        customQsarModels,
       }));
     },
     [updateEntry],

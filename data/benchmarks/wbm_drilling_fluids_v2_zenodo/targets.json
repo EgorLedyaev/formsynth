@@ -1,0 +1,42 @@
+[
+  {
+    "property_name": "Пластическая вязкость PV, сП",
+    "unit": "сП",
+    "min_limit": 10.0,
+    "max_limit": 35.0,
+    "direction": "target_range",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "ДНС (Yield Point), фунт/100 фут²",
+    "unit": "фунт/100 фут²",
+    "min_limit": 12.0,
+    "max_limit": 45.0,
+    "direction": "target_range",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Фильтрация API, мл/30 мин",
+    "unit": "мл/30 мин",
+    "min_limit": null,
+    "max_limit": 8.0,
+    "direction": "minimize",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Гель-прочность 10 мин, фунт/100 фут²",
+    "unit": "фунт/100 фут²",
+    "min_limit": 8.0,
+    "max_limit": 35.0,
+    "direction": "target_range",
+    "is_cost_target": false
+  },
+  {
+    "property_name": "Себестоимость раствора, ₽/т",
+    "unit": "₽/т",
+    "min_limit": null,
+    "max_limit": null,
+    "direction": "minimize",
+    "is_cost_target": true
+  }
+]

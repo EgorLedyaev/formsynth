@@ -18,6 +18,7 @@ from uuid import UUID
 import openpyxl
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
 from ml_core.contracts.errors import ComputeBackendError
+from ml_core.formulation.doe import generate_cold_start_doe
 from ml_core.formulation.what_if import (
     FormulationWhatIfModel,
     fit_what_if_model,
@@ -25,6 +26,7 @@ from ml_core.formulation.what_if import (
 )
 from ml_core.schemas.common import OptimizationDirection
 from ml_core.schemas.formulation import (
+    DoeRequest,
     ForbiddenPairSchema,
     FormulationSampleSchema,
     GroupConstraintSchema,
@@ -47,6 +49,9 @@ from app.api.schemas import (
     ActiveLearningFeedbackOut,
     ActiveLearningFeedbackRequest,
     ComputeBackendMode,
+    DoeExperimentPointOut,
+    DoeGenerateRequest,
+    DoeGenerateResponse,
     GoalComplianceStatus,
     JobStatus,
     OodStatus,
@@ -66,6 +71,7 @@ from app.api.v1.passport_export import (
     PassportIngredientSpec,
     PassportTargetSpec,
     build_batch_sheet_xlsx,
+    build_doe_logbook_xlsx,
     build_passport_pdf,
     build_passport_xlsx,
 )
@@ -742,6 +748,12 @@ async def _launch_optimization_run(
             max_pct=float(ing.max_pct),
             category=ing.category,
             is_import_replaced=bool(ing.is_import_replaced),
+            properties={
+                str(k): float(v)
+                for k, v in (
+                    ing.properties_json.items() if isinstance(ing.properties_json, dict) else ()
+                )
+            },
         )
         for ing in ingredients
     ]
@@ -1902,6 +1914,12 @@ async def predict_single_formulation(
             max_pct=float(ing.max_pct),
             category=ing.category,
             is_import_replaced=bool(ing.is_import_replaced),
+            properties={
+                str(k): float(v)
+                for k, v in (
+                    ing.properties_json.items() if isinstance(ing.properties_json, dict) else ()
+                )
+            },
         )
         for ing in ingredients
     ]
@@ -2001,7 +2019,20 @@ async def predict_single_formulation(
         json.dumps(batches_fp_raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     targets_fp_raw = {
-        "ingredients": [ing.canonical_code for ing in ingredients],
+        "ingredients": [
+            (
+                ing.canonical_code,
+                sorted(
+                    (str(k), float(v))
+                    for k, v in (
+                        ing.properties_json.items()
+                        if isinstance(ing.properties_json, dict)
+                        else ()
+                    )
+                ),
+            )
+            for ing in ingredients
+        ],
         "targets": [
             (t.property_name, t.min_limit, t.max_limit, t.direction.value)
             for t in valid_target_schemas
@@ -2245,4 +2276,248 @@ async def export_candidate_batch_sheet(
                 f'attachment; filename="batch_sheet_{safe_code}_{mass_int}g.xlsx"'
             ),
         },
+    )
+
+
+@router.post("/doe/generate", response_model=DoeGenerateResponse)
+async def generate_project_doe(
+    project_id: UUID,
+    current_user: WriteUserDep,
+    session: TenantSessionDep,
+    payload: DoeGenerateRequest | None = None,
+    export_format: Annotated[Literal["json", "xlsx"], Query(alias="format")] = "json",
+) -> DoeGenerateResponse | Response:
+    """Generate a constrained Cold-Start Maximin Space-Filling DoE plan (JSON or ETL XLSX)."""
+    req = payload or DoeGenerateRequest()
+    project = await _ensure_project(
+        session, tenant_id=current_user.tenant_id, project_id=project_id
+    )
+    tenant_id = current_user.tenant_id
+
+    ingredients = list(
+        (
+            await session.execute(
+                select(Ingredient)
+                .where(Ingredient.project_id == project_id, Ingredient.tenant_id == tenant_id)
+                .order_by(Ingredient.canonical_code.asc())
+            )
+        ).scalars()
+    )
+    if not ingredients:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Каталог сырья проекта пуст — сначала загрузите прайс-лист и границы сырья "
+                "(Project has no ingredients configured)."
+            ),
+        )
+    code_by_ing_id = {ing.id: ing.canonical_code for ing in ingredients}
+
+    forbidden_pairs_db = list(
+        (
+            await session.execute(
+                select(ForbiddenIngredientPair).where(
+                    ForbiddenIngredientPair.project_id == project_id,
+                    ForbiddenIngredientPair.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    group_constraints_db = list(
+        (
+            await session.execute(
+                select(IngredientGroupConstraint).where(
+                    IngredientGroupConstraint.project_id == project_id,
+                    IngredientGroupConstraint.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    ratio_constraints_db = list(
+        (
+            await session.execute(
+                select(IngredientRatioConstraint).where(
+                    IngredientRatioConstraint.project_id == project_id,
+                    IngredientRatioConstraint.tenant_id == tenant_id,
+                )
+            )
+        ).scalars()
+    )
+    proc_defs_db = list(
+        (
+            await session.execute(
+                select(ProcessParamDefinition)
+                .where(
+                    ProcessParamDefinition.project_id == project_id,
+                    ProcessParamDefinition.tenant_id == tenant_id,
+                )
+                .order_by(ProcessParamDefinition.name.asc())
+            )
+        ).scalars()
+    )
+    targets_db = list(
+        (
+            await session.execute(
+                select(TargetSpec)
+                .where(TargetSpec.project_id == project_id, TargetSpec.tenant_id == tenant_id)
+                .order_by(TargetSpec.is_cost_target.asc(), TargetSpec.property_name.asc())
+            )
+        ).scalars()
+    )
+
+    ing_schemas = [
+        IngredientConstraintSchema(
+            canonical_code=ing.canonical_code,
+            price_rub_per_kg=float(ing.price_rub_per_kg),
+            min_pct=float(ing.min_pct),
+            max_pct=float(ing.max_pct),
+            category=ing.category,
+            is_import_replaced=bool(ing.is_import_replaced),
+            properties={
+                str(k): float(v)
+                for k, v in (
+                    ing.properties_json.items() if isinstance(ing.properties_json, dict) else ()
+                )
+            },
+        )
+        for ing in ingredients
+    ]
+
+    forbidden_schemas: list[ForbiddenPairSchema] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for fp in forbidden_pairs_db:
+        code_a = code_by_ing_id.get(fp.ingredient_a_id)
+        code_b = code_by_ing_id.get(fp.ingredient_b_id)
+        if code_a and code_b and code_a != code_b:
+            pair_key = (min(code_a, code_b), max(code_a, code_b))
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                forbidden_schemas.append(
+                    ForbiddenPairSchema(
+                        ingredient_a_code=pair_key[0],
+                        ingredient_b_code=pair_key[1],
+                    )
+                )
+
+    group_schemas: list[GroupConstraintSchema] = []
+    for gc in group_constraints_db:
+        codes_in_group = (
+            [code_by_ing_id[iid] for iid in gc.ingredient_ids if iid in code_by_ing_id]
+            if gc.ingredient_ids
+            else [ing.canonical_code for ing in ingredients if ing.category == gc.category]
+        )
+        deduped_codes = list(dict.fromkeys(codes_in_group))
+        if deduped_codes:
+            group_schemas.append(
+                GroupConstraintSchema(
+                    name=gc.name,
+                    ingredient_codes=deduped_codes,
+                    min_sum_pct=float(gc.min_sum_pct),
+                    max_sum_pct=float(gc.max_sum_pct),
+                )
+            )
+
+    ratio_schemas: list[RatioConstraintSchema] = []
+    for rc in ratio_constraints_db:
+        num_code = code_by_ing_id.get(rc.numerator_ingredient_id)
+        den_code = code_by_ing_id.get(rc.denominator_ingredient_id)
+        if num_code and den_code and num_code != den_code:
+            ratio_schemas.append(
+                RatioConstraintSchema(
+                    name=rc.name,
+                    numerator_code=num_code,
+                    denominator_code=den_code,
+                    min_ratio=float(rc.min_ratio) if rc.min_ratio is not None else None,
+                    max_ratio=float(rc.max_ratio) if rc.max_ratio is not None else None,
+                )
+            )
+
+    proc_bounds_schemas = [
+        ProcessParamBoundsSchema(
+            name=p.name,
+            min_value=p.min_value,
+            max_value=p.max_value,
+            unit=p.unit,
+        )
+        for p in proc_defs_db
+        if p.min_value is not None or p.max_value is not None
+    ]
+
+    try:
+        doe_req = DoeRequest(
+            ingredients=ing_schemas,
+            forbidden_pairs=forbidden_schemas,
+            group_constraints=group_schemas,
+            ratio_constraints=ratio_schemas,
+            process_param_bounds=proc_bounds_schemas,
+            n_experiments=req.n_experiments,
+            mass_balance_epsilon=float(project.mass_balance_epsilon),
+            random_seed=req.random_seed,
+        )
+        doe_result = await asyncio.to_thread(generate_cold_start_doe, doe_req)
+    except (ComputeBackendError, ValidationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Не удалось сгенерировать план экспериментов DoE: {exc}",
+        ) from exc
+
+    if export_format == "xlsx":
+        ing_specs = [
+            PassportIngredientSpec(
+                canonical_code=ing.canonical_code,
+                canonical_name=ing.canonical_name,
+                category=ing.category,
+                price_rub_per_kg=float(ing.price_rub_per_kg),
+                min_pct=float(ing.min_pct),
+                max_pct=float(ing.max_pct),
+                is_import_replaced=bool(ing.is_import_replaced),
+            )
+            for ing in ingredients
+        ]
+        target_specs = [
+            PassportTargetSpec(
+                property_name=t.property_name,
+                unit=t.unit,
+                min_limit=t.min_limit,
+                max_limit=t.max_limit,
+                direction=t.direction,
+                is_cost_target=bool(t.is_cost_target),
+            )
+            for t in targets_db
+        ]
+        xlsx_bytes = build_doe_logbook_xlsx(
+            project_name=project.name,
+            doe_response=doe_result,
+            ingredients=ing_specs,
+            process_param_names=[p.name for p in proc_bounds_schemas],
+            targets=target_specs,
+        )
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="doe_plan_{doe_result.n_experiments}exp.xlsx"'
+                ),
+            },
+        )
+
+    return DoeGenerateResponse(
+        n_experiments=doe_result.n_experiments,
+        experiments=[
+            DoeExperimentPointOut(
+                run_order=exp.run_order,
+                experiment_code=exp.experiment_code,
+                ingredient_shares=dict(exp.ingredient_shares),
+                mass_sum_pct=exp.mass_sum_pct,
+                process_params=dict(exp.process_params),
+                cost_per_ton_rub=exp.cost_per_ton_rub,
+                min_dist_to_others=exp.min_dist_to_others,
+            )
+            for exp in doe_result.experiments
+        ],
+        min_pairwise_distance=doe_result.min_pairwise_distance,
+        mean_nearest_neighbor_distance=doe_result.mean_nearest_neighbor_distance,
+        space_filling_score=doe_result.space_filling_score,
+        warnings=list(doe_result.warnings),
     )

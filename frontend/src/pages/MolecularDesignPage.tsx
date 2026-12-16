@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
+  CustomQsarPredictionOut,
   MolecularCandidateOut,
   MolecularDesignRunDetailOut,
   MoleculeValidateResponse,
@@ -69,6 +70,74 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const OBVIOUS_SMILES_COLUMNS = new Set<string>([
+  "smiles",
+  "canonical_smiles",
+  "smi",
+  "structure",
+  "mol_smiles",
+  "isomeric_smiles",
+]);
+
+function isSmilesColumnName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (OBVIOUS_SMILES_COLUMNS.has(lower)) {
+    return true;
+  }
+  return lower.includes("smiles");
+}
+
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const fields: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      fields.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  fields.push(current.trim());
+  return fields.filter((col) => col.length > 0);
+}
+
+function parseCsvHeaders(snippet: string): {
+  targetCandidates: string[];
+  detectedSmilesColumn: string | null;
+} {
+  const clean = snippet.replace(/^\uFEFF/, "");
+  const firstLine = clean
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) {
+    return { targetCandidates: [], detectedSmilesColumn: null };
+  }
+
+  let bestCols: string[] = [];
+  for (const delim of [";", ",", "\t"]) {
+    const cols = splitCsvLine(firstLine, delim);
+    if (cols.length > bestCols.length) {
+      bestCols = cols;
+    }
+  }
+
+  const detectedSmilesColumn =
+    bestCols.find((col) => isSmilesColumnName(col)) ?? null;
+  const targetCandidates = bestCols.filter((col) => !isSmilesColumnName(col));
+  return { targetCandidates, detectedSmilesColumn };
+}
+
 export function MolecularDesignPage({
   project,
   onJobsUpdated,
@@ -76,6 +145,8 @@ export function MolecularDesignPage({
   const cache = useProjectCache();
   const entry = cache.getEntry(project.id);
   const runs = entry.molRuns ?? [];
+  const customQsarModels = entry.customQsarModels ?? [];
+  const qsarFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [seedSmiles, setSeedSmiles] = useState<string>(() =>
     getDefaultPresetForProject(project),
@@ -111,26 +182,41 @@ export function MolecularDesignPage({
   const [inspectedCode, setInspectedCode] = useState<string | null>(null);
   const [copiedSmiles, setCopiedSmiles] = useState<boolean>(false);
 
-  const validateCurrentSmiles = useCallback(async (smilesToCheck: string): Promise<void> => {
-    const trimmed = smilesToCheck.trim();
-    if (!trimmed) {
-      setValidation(null);
-      return;
-    }
-    setValidating(true);
-    try {
-      const res = await apiClient.validateMolecule({
-        smiles: trimmed,
-        predict_properties: true,
-        alpha: 0.1,
-      });
-      setValidation(res);
-    } catch {
-      setValidation(null);
-    } finally {
-      setValidating(false);
-    }
-  }, []);
+  // Custom QSAR CSV training state
+  const [qsarFile, setQsarFile] = useState<File | null>(null);
+  const [qsarColumns, setQsarColumns] = useState<string[]>([]);
+  const [qsarSmilesCol, setQsarSmilesCol] = useState<string | null>(null);
+  const [qsarTargetCol, setQsarTargetCol] = useState<string>("");
+  const [qsarPropName, setQsarPropName] = useState<string>("");
+  const [qsarUnit, setQsarUnit] = useState<string>("");
+  const [qsarTraining, setQsarTraining] = useState<boolean>(false);
+  const [qsarError, setQsarError] = useState<string | null>(null);
+  const [qsarNotice, setQsarNotice] = useState<string | null>(null);
+
+  const validateCurrentSmiles = useCallback(
+    async (smilesToCheck: string): Promise<void> => {
+      const trimmed = smilesToCheck.trim();
+      if (!trimmed) {
+        setValidation(null);
+        return;
+      }
+      setValidating(true);
+      try {
+        const res = await apiClient.validateMolecule({
+          smiles: trimmed,
+          project_id: project.id,
+          predict_properties: true,
+          alpha: 0.1,
+        });
+        setValidation(res);
+      } catch {
+        setValidation(null);
+      } finally {
+        setValidating(false);
+      }
+    },
+    [project.id],
+  );
 
   const loadRunDetail = useCallback(
     async (runId: string, force = false): Promise<void> => {
@@ -164,6 +250,14 @@ export function MolecularDesignPage({
   useEffect(() => {
     setInspectedCode(null);
     setSelectedRunId(null);
+    setQsarFile(null);
+    setQsarColumns([]);
+    setQsarSmilesCol(null);
+    setQsarTargetCol("");
+    setQsarPropName("");
+    setQsarUnit("");
+    setQsarError(null);
+    setQsarNotice(null);
     setSeedSmiles(getDefaultPresetForProject(project));
     void loadRuns(false);
   }, [project.id, project.vertical, project.name, project.description, loadRuns]);
@@ -315,6 +409,116 @@ export function MolecularDesignPage({
     }
   }
 
+  async function handleSelectQsarFile(file: File | null): Promise<void> {
+    setQsarError(null);
+    setQsarNotice(null);
+    if (!file) {
+      setQsarFile(null);
+      setQsarColumns([]);
+      setQsarSmilesCol(null);
+      setQsarTargetCol("");
+      return;
+    }
+    try {
+      const snippet = await file.slice(0, 10240).text();
+      const { targetCandidates, detectedSmilesColumn } = parseCsvHeaders(snippet);
+      if (targetCandidates.length === 0) {
+        setQsarFile(null);
+        setQsarColumns([]);
+        setQsarSmilesCol(null);
+        setQsarTargetCol("");
+        setQsarError(
+          "Не удалось определить столбцы в CSV. Проверьте наличие заголовка (разделитель «,», «;» или Tab).",
+        );
+        return;
+      }
+      setQsarFile(file);
+      setQsarColumns(targetCandidates);
+      setQsarSmilesCol(detectedSmilesColumn);
+      setQsarTargetCol(targetCandidates[0]);
+      setQsarPropName(targetCandidates[0]);
+    } catch {
+      setQsarError("Не удалось прочитать заголовки CSV-файла.");
+    }
+  }
+
+  async function handleTrainQsar(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    if (!qsarFile) {
+      setQsarError("Выберите CSV-файл с колонкой SMILES и целевым свойством.");
+      return;
+    }
+    if (!qsarTargetCol) {
+      setQsarError("Выберите целевой столбец.");
+      return;
+    }
+    const cleanPropName = qsarPropName.trim();
+    if (!cleanPropName) {
+      setQsarError("Укажите название свойства.");
+      return;
+    }
+
+    setQsarTraining(true);
+    setQsarError(null);
+    setQsarNotice(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", qsarFile);
+      formData.append("target_column", qsarTargetCol);
+      formData.append("property_name", cleanPropName);
+      if (qsarUnit.trim().length > 0) {
+        formData.append("unit", qsarUnit.trim());
+      }
+      if (qsarSmilesCol !== null) {
+        formData.append("smiles_column", qsarSmilesCol);
+      }
+
+      const trained = await apiClient.trainCustomQsar(project.id, formData);
+      const updatedModels = await apiClient
+        .listCustomQsarModels(project.id)
+        .catch(() => [
+          trained,
+          ...customQsarModels.filter((m) => m.model_id !== trained.model_id),
+        ]);
+      cache.updateEntry(project.id, (prev) => ({
+        ...prev,
+        customQsarModels: updatedModels,
+      }));
+      setQsarFile(null);
+      setQsarColumns([]);
+      setQsarSmilesCol(null);
+      setQsarTargetCol("");
+      setQsarPropName("");
+      setQsarUnit("");
+      setQsarNotice(
+        `Модель «${trained.property_name}» обучена (R² ${formatNum(trained.cv_r2, 3)}, n = ${trained.n_samples}).`,
+      );
+      void validateCurrentSmiles(seedSmiles);
+    } catch (err: unknown) {
+      setQsarError(
+        err instanceof ApiError
+          ? err.detail
+          : "Не удалось обучить QSAR-модель на выбранном CSV.",
+      );
+    } finally {
+      setQsarTraining(false);
+    }
+  }
+
+  const liveCustomQsarEntries: [string, CustomQsarPredictionOut][] = useMemo(() => {
+    if (!validation?.custom_qsar_predictions) {
+      return [];
+    }
+    return Object.entries(validation.custom_qsar_predictions);
+  }, [validation]);
+
+  const inspectedCustomQsarEntries: [string, CustomQsarPredictionOut][] = useMemo(() => {
+    if (!inspectedCandidate?.custom_qsar_predictions) {
+      return [];
+    }
+    return Object.entries(inspectedCandidate.custom_qsar_predictions);
+  }, [inspectedCandidate]);
+
   const inspectedIndex =
     inspectedCandidate !== null
       ? candidates.findIndex((c) => c.candidate_code === inspectedCandidate.candidate_code)
@@ -361,8 +565,9 @@ export function MolecularDesignPage({
       )}
 
       <div className="split-36-64">
-        {/* LEFT PANE (36%): Seed SMILES + Live 2D Preview + Search Parameters */}
-        <section className="surface" aria-label="Исходная структура и параметры поиска">
+        {/* LEFT PANE (36%): Seed SMILES + Live 2D Preview + Search Parameters + Custom QSAR */}
+        <div className="stack">
+          <section className="surface" aria-label="Исходная структура и параметры поиска">
           <div className="surface-header">
             <h2>Исходная структура</h2>
             {validating && <span className="muted" style={{ fontSize: 12 }}>Проверка…</span>}
@@ -485,6 +690,37 @@ export function MolecularDesignPage({
                     </span>
                   </div>
                 )}
+
+                {liveCustomQsarEntries.length > 0 && (
+                  <div className="qsar-pred-list">
+                    <div className="field-label">Свои QSAR-модели (90% интервал)</div>
+                    {liveCustomQsarEntries.map(([key, pred]) => (
+                      <div key={key} className="qsar-pred-item">
+                        <div className="qsar-pred-row">
+                          <span className="cell-primary">
+                            {pred.property_name}
+                            {pred.unit ? `, ${pred.unit}` : ""}
+                          </span>
+                          <span className="mono">
+                            {formatNum(pred.interval.y_hat, 2)}{" "}
+                            <span className="muted">
+                              [{formatNum(pred.interval.y_low, 2)};{" "}
+                              {formatNum(pred.interval.y_high, 2)}]
+                            </span>
+                          </span>
+                        </div>
+                        <div className="qsar-pred-row">
+                          <span className="cell-sub">Область применимости</span>
+                          <EsolOodBadge
+                            status={pred.ood_status}
+                            maxTanimoto={pred.max_tanimoto}
+                            domainLabel="QSAR"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -586,6 +822,162 @@ export function MolecularDesignPage({
             </button>
           </form>
         </section>
+
+          {/* Custom QSAR (CSV) card */}
+          <section className="surface" aria-label="Своя QSAR-модель (CSV)">
+            <div className="surface-header">
+              <h2>Своя QSAR-модель (CSV)</h2>
+              <span className="count-muted">
+                {customQsarModels.length > 0 ? `${customQsarModels.length} шт.` : "0"}
+              </span>
+            </div>
+
+            <div className="surface-body stack">
+              <form className="stack-sm" onSubmit={(e) => void handleTrainQsar(e)}>
+                <input
+                  ref={qsarFileInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  className="file-input-hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    void handleSelectQsarFile(f);
+                    e.target.value = "";
+                  }}
+                />
+                <div className="file-drop">
+                  <div className="stack-sm" style={{ gap: 2 }}>
+                    <span className="cell-primary">
+                      {qsarFile ? qsarFile.name : "Загрузить CSV (SMILES + свойство)"}
+                    </span>
+                    <span className="cell-sub">
+                      {qsarFile
+                        ? `Найдено столбцов: ${qsarColumns.length}${
+                            qsarSmilesCol ? ` · SMILES: ${qsarSmilesCol}` : ""
+                          }`
+                        : "Минимум 15 строк, 5-fold GroupKFold по InChIKey"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={qsarTraining}
+                    onClick={() => qsarFileInputRef.current?.click()}
+                  >
+                    {qsarFile ? "Другой файл" : "Выбрать CSV"}
+                  </button>
+                </div>
+
+                {qsarColumns.length > 0 && (
+                  <>
+                    <div className="field">
+                      <label htmlFor="qsar-target-col" className="field-label">
+                        Целевой столбец
+                      </label>
+                      <select
+                        id="qsar-target-col"
+                        className="select select-sm"
+                        value={qsarTargetCol}
+                        disabled={qsarTraining}
+                        onChange={(e) => {
+                          const nextCol = e.target.value;
+                          setQsarTargetCol(nextCol);
+                          setQsarPropName((prev) =>
+                            prev.trim() === "" || prev === qsarTargetCol ? nextCol : prev,
+                          );
+                        }}
+                      >
+                        {qsarColumns.map((col) => (
+                          <option key={col} value={col}>
+                            {col}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="form-grid-2">
+                      <div className="field">
+                        <label htmlFor="qsar-prop-name" className="field-label">
+                          Название свойства
+                        </label>
+                        <input
+                          id="qsar-prop-name"
+                          type="text"
+                          className="input input-sm"
+                          placeholder="Напр. Ткип"
+                          value={qsarPropName}
+                          disabled={qsarTraining}
+                          onChange={(e) => setQsarPropName(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="qsar-unit" className="field-label">
+                          Ед. изм.
+                        </label>
+                        <input
+                          id="qsar-unit"
+                          type="text"
+                          className="input input-sm"
+                          placeholder="°C, МПа…"
+                          value={qsarUnit}
+                          disabled={qsarTraining}
+                          onChange={(e) => setQsarUnit(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="btn-secondary btn-sm"
+                      disabled={qsarTraining || !qsarFile || !qsarTargetCol || !qsarPropName.trim()}
+                    >
+                      {qsarTraining ? "Обучение QSAR…" : "Обучить QSAR"}
+                    </button>
+                  </>
+                )}
+
+                {qsarError !== null && (
+                  <div className="banner banner-err" role="alert">
+                    <span>{qsarError}</span>
+                  </div>
+                )}
+
+                {qsarNotice !== null && (
+                  <div className="banner banner-ok" role="status">
+                    <span>{qsarNotice}</span>
+                  </div>
+                )}
+              </form>
+
+              {customQsarModels.length > 0 && (
+                <div className="stack-sm">
+                  <div className="field-label">Обученные модели проекта</div>
+                  <div className="qsar-model-list">
+                    {customQsarModels.map((model) => (
+                      <div key={model.model_id} className="qsar-model-card">
+                        <div className="qsar-model-head">
+                          <span className="cell-primary">
+                            {model.property_name}
+                            {model.unit ? `, ${model.unit}` : ""}
+                          </span>
+                          <span className="inline-badge mono">n = {model.n_samples}</span>
+                        </div>
+                        <div className="qsar-model-metrics mono">
+                          <span>R² {formatNum(model.cv_r2, 3)}</span>
+                          <span>MAE {formatNum(model.cv_mae, 3)}</span>
+                          <span>
+                            Надёжность интервала {(model.cv_picp * 100).toFixed(1)}%
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
 
         {/* RIGHT PANE (64%): Analogues Table */}
         <section className="surface" aria-label="Подобранные аналоги">
@@ -915,6 +1307,51 @@ export function MolecularDesignPage({
                             </tr>
                           ),
                         )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {inspectedCustomQsarEntries.length > 0 && (
+                <div className="inspector-section">
+                  <div className="inspector-section-title">
+                    <span>Свои QSAR-модели (90% интервал)</span>
+                  </div>
+                  <div className="surface">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Свойство</th>
+                          <th className="num">Прогноз</th>
+                          <th className="num">Интервал 90%</th>
+                          <th>Домен</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {inspectedCustomQsarEntries.map(([key, pred]) => (
+                          <tr key={key}>
+                            <td>
+                              <div className="cell-primary">{pred.property_name}</div>
+                              {pred.unit && <div className="cell-sub">{pred.unit}</div>}
+                            </td>
+                            <td className="num mono cell-primary">
+                              {formatNum(pred.interval.y_hat, 2)}
+                            </td>
+                            <td className="num mono muted">
+                              [{formatNum(pred.interval.y_low, 2)};{" "}
+                              {formatNum(pred.interval.y_high, 2)}]
+                            </td>
+                            <td>
+                              <EsolOodBadge
+                                status={pred.ood_status}
+                                maxTanimoto={pred.max_tanimoto}
+                                domainLabel="QSAR"
+                                compact
+                              />
+                            </td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
                   </div>

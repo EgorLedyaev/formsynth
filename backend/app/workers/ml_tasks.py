@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, TypeVar
 from uuid import UUID
 
 from ml_core.compute.factory import get_compute_backend
 from ml_core.formulation.optimizer import build_pareto_points
+from ml_core.molecules.cheminformatics import parse_and_canonicalize
+from ml_core.molecules.custom_qsar import (
+    list_project_custom_qsar_models,
+    predict_project_custom_qsar,
+)
 from ml_core.schemas.formulation import OptimizeRequest, RetrotestRequest
-from ml_core.schemas.molecules import MoleculeGenerateRequest
+from ml_core.schemas.molecules import CustomQsarPrediction, MoleculeGenerateRequest
 from sqlalchemy import delete, select
 
 from app.core.config import get_settings
@@ -450,6 +456,38 @@ async def _execute_molecular_design(
                 colab_timeout_seconds=settings.colab_timeout_seconds,
             )
             response = backend.run_molecules_generate(request)
+
+            storage_dir = Path(settings.storage_dir)
+            custom_preds_by_idx: list[dict[str, CustomQsarPrediction]] = [
+                {} for _ in response.candidates
+            ]
+            if response.candidates and list_project_custom_qsar_models(
+                str(project_id), storage_dir=storage_dir
+            ):
+                parsed_mols = []
+                valid_indices: list[int] = []
+                for idx, cand in enumerate(response.candidates):
+                    try:
+                        mol, _, _ = parse_and_canonicalize(cand.canonical_smiles)
+                        parsed_mols.append(mol)
+                        valid_indices.append(idx)
+                    except ValueError:
+                        continue
+                if parsed_mols:
+                    preds_batch = predict_project_custom_qsar(
+                        str(project_id),
+                        parsed_mols,
+                        storage_dir=storage_dir,
+                    )
+                    for idx, pred_map in zip(valid_indices, preds_batch, strict=True):
+                        custom_preds_by_idx[idx] = pred_map
+                        response.candidates[idx].custom_qsar_predictions.update(pred_map)
+                        for prop_name, pred in pred_map.items():
+                            response.candidates[idx].predicted_intervals[prop_name] = pred.interval
+                            response.candidates[idx].predicted_properties[prop_name] = (
+                                pred.interval.y_hat
+                            )
+
             result_dict: dict[str, Any] = response.model_dump(mode="json")
 
             async with get_tenant_session(tenant_id, session_factory=session_factory) as session:
@@ -460,7 +498,34 @@ async def _execute_molecular_design(
                     )
                 )
 
-                for cand in response.candidates:
+                for cand_idx, cand in enumerate(response.candidates):
+                    cand_custom = custom_preds_by_idx[cand_idx]
+                    predicted_props_payload: dict[str, Any] = {
+                        prop: interval.model_dump(mode="json")
+                        for prop, interval in cand.predicted_intervals.items()
+                    }
+                    for prop_name, pred in cand_custom.items():
+                        predicted_props_payload[prop_name] = pred.interval.model_dump(mode="json")
+                    if cand_custom:
+                        predicted_props_payload["_custom_qsar"] = {
+                            prop_name: pred.model_dump(mode="json")
+                            for prop_name, pred in cand_custom.items()
+                        }
+                    if (
+                        cand.max_tanimoto_esol is not None
+                        or cand.esol_ood_status is not None
+                        or cand.precursor_cost_rub_per_kg is not None
+                    ):
+                        predicted_props_payload["_esol_ood"] = {
+                            "max_tanimoto_esol": cand.max_tanimoto_esol,
+                            "esol_ood_status": (
+                                str(cand.esol_ood_status.value)
+                                if cand.esol_ood_status is not None
+                                else None
+                            ),
+                            "precursor_cost_rub_per_kg": cand.precursor_cost_rub_per_kg,
+                        }
+
                     session.add(
                         MolecularCandidate(
                             tenant_id=tenant_id,
@@ -476,33 +541,7 @@ async def _execute_molecular_design(
                                 if cand.descriptors is not None
                                 else None
                             ),
-                            predicted_properties_json={
-                                **{
-                                    prop: interval.model_dump(mode="json")
-                                    for prop, interval in cand.predicted_intervals.items()
-                                },
-                                **(
-                                    {
-                                        "_esol_ood": {
-                                            "max_tanimoto_esol": cand.max_tanimoto_esol,
-                                            "esol_ood_status": (
-                                                str(cand.esol_ood_status.value)
-                                                if cand.esol_ood_status is not None
-                                                else None
-                                            ),
-                                            "precursor_cost_rub_per_kg": (
-                                                cand.precursor_cost_rub_per_kg
-                                            ),
-                                        }
-                                    }
-                                    if (
-                                        cand.max_tanimoto_esol is not None
-                                        or cand.esol_ood_status is not None
-                                        or cand.precursor_cost_rub_per_kg is not None
-                                    )
-                                    else {}
-                                ),
-                            },
+                            predicted_properties_json=predicted_props_payload,
                             pains_alerts_json=list(cand.pains_alerts),
                             brenk_alerts_json=list(cand.brenk_alerts),
                             tanimoto_to_seed=cand.tanimoto_similarity,

@@ -17,6 +17,7 @@ from sklearn.preprocessing import StandardScaler
 
 from ml_core.contracts.errors import ComputeBackendError
 from ml_core.formulation.conformal import MapieConformalPredictor
+from ml_core.formulation.descriptors import augment_feature_matrix_with_descriptors
 from ml_core.formulation.ensemble import build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
 from ml_core.formulation.physics import is_non_negative_physical_property
@@ -186,6 +187,28 @@ def run_blind_retrotest(
         dtype=np.float64,
     )
 
+    if request.ingredient_properties:
+        ing_col_indices: list[int] = []
+        ing_codes: list[str] = []
+        for col_idx, fname in enumerate(request.feature_names):
+            if fname.startswith("ing:"):
+                code = fname[4:]
+                if code:
+                    ing_col_indices.append(col_idx)
+                    ing_codes.append(code)
+        if not ing_col_indices:
+            for col_idx, fname in enumerate(request.feature_names):
+                if fname in request.ingredient_properties:
+                    ing_col_indices.append(col_idx)
+                    ing_codes.append(fname)
+        if ing_col_indices:
+            x_all, _ = augment_feature_matrix_with_descriptors(
+                x_all,
+                ing_col_indices,
+                ing_codes,
+                request.ingredient_properties,
+            )
+
     metrics: list[RetrotestMetricRow] = []
     predictions: dict[str, list[RetrotestPredictionPoint]] = {}
     warnings: list[str] = []
@@ -247,7 +270,8 @@ def run_blind_retrotest(
             x_tr, y_tr = x_valid[train_idx], y_valid[train_idx]
             x_val, y_val = x_valid[val_idx], y_valid[val_idx]
 
-            inner_cv = min(5, int(train_idx.shape[0]))
+            n_tr = int(train_idx.shape[0])
+            inner_cv = 3 if n_tr >= 1200 else min(5, n_tr)
             primary_pipe = build_formulation_pipeline(
                 use_tabpfn=use_tabpfn,
                 device=device,

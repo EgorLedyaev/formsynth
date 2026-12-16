@@ -13,6 +13,7 @@ import type {
 } from "../api/types";
 import { ActualVsPredictedChart } from "../components/ActualVsPredictedChart";
 import type { AppRoute } from "../components/AppShell";
+import { DoeGeneratorModal } from "../components/DoeGeneratorModal";
 import { FeatureContributionBars } from "../components/FeatureContributionBars";
 import { ParetoFrontChart } from "../components/ParetoFrontChart";
 import {
@@ -205,6 +206,9 @@ export function ModelAndDesignPage({
   const [whatIfOpen, setWhatIfOpen] = useState<boolean>(false);
   const [whatIfSeed, setWhatIfSeed] = useState<WhatIfSeed | null>(null);
 
+  // Cold-Start DoE modal
+  const [doeOpen, setDoeOpen] = useState<boolean>(false);
+
   // Lab weigh-out calculator inside Candidate Inspector (grams)
   const [weighGramsStr, setWeighGramsStr] = useState<string>("1000");
 
@@ -281,6 +285,7 @@ export function ModelAndDesignPage({
     setCompareModalOpen(false);
     setWhatIfOpen(false);
     setWhatIfSeed(null);
+    setDoeOpen(false);
     setParityExpanded(false);
     setNotice(null);
     setSelectedRetroRunId(null);
@@ -369,7 +374,10 @@ export function ModelAndDesignPage({
     setCompareModalOpen(false);
   }, []);
 
-  useEscapeKey(inspectedCandidate !== null || compareModalOpen, closeInspector);
+  useEscapeKey(
+    (inspectedCandidate !== null || compareModalOpen) && !doeOpen,
+    closeInspector,
+  );
   useBodyScrollLock(inspectedCandidate !== null || compareModalOpen);
 
   const comparedCandidates = useMemo<OptimizationCandidateOut[]>(() => {
@@ -429,7 +437,12 @@ export function ModelAndDesignPage({
     inspectedCode,
     getCandidateKey,
     handleSelectCandidateObj,
-    candidates.length > 0,
+    candidates.length > 0 && !doeOpen,
+  );
+
+  const activeBatchCount = useMemo(
+    () => batches.filter((b) => !b.excluded_from_training).length,
+    [batches],
   );
 
   const baselineBatch = useMemo<BatchOut | null>(() => {
@@ -855,18 +868,35 @@ export function ModelAndDesignPage({
         <div className="surface">
           <div className="empty-block">
             <p>
-              Для обучения модели и подбора рецептур нужны исторические замесы.
-              Загрузите журнал испытаний в разделе «Журнал замесов».
+              В проекте нет исторических замесов (для обучения модели требуется минимум 5
+              активных варок). Сформируйте стартовый план эксперимента (DoE) с равномерным
+              покрытием допустимой области рецептур или загрузите лабораторный журнал.
             </p>
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              onClick={() => onNavigate("batches")}
-            >
-              Перейти в журнал замесов
-            </button>
+            <div className="inline-row">
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setDoeOpen(true)}
+              >
+                Стартовый план эксперимента (DoE)
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => onNavigate("batches")}
+              >
+                Перейти в журнал замесов
+              </button>
+            </div>
           </div>
         </div>
+
+        <DoeGeneratorModal
+          open={doeOpen}
+          project={project}
+          ingredients={ingredients}
+          onClose={() => setDoeOpen(false)}
+        />
       </div>
     );
   }
@@ -914,6 +944,32 @@ export function ModelAndDesignPage({
       {notice !== null && (
         <div className="banner banner-ok" role="status">
           <span>{notice}</span>
+        </div>
+      )}
+
+      {activeBatchCount < 5 && (
+        <div className="banner banner-warn cold-start-banner" role="status">
+          <span>
+            Недостаточно данных для обучения: активных замесов {activeBatchCount} из
+            минимум 5. Сгенерируйте стартовый план эксперимента (DoE) или пополните
+            лабораторный журнал.
+          </span>
+          <div className="inline-row">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => setDoeOpen(true)}
+            >
+              Стартовый план эксперимента (DoE)
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => onNavigate("batches")}
+            >
+              Перейти в журнал замесов
+            </button>
+          </div>
         </div>
       )}
 
@@ -2026,6 +2082,13 @@ export function ModelAndDesignPage({
           </div>
         </div>
       )}
+
+      <DoeGeneratorModal
+        open={doeOpen}
+        project={project}
+        ingredients={ingredients}
+        onClose={() => setDoeOpen(false)}
+      />
     </div>
   );
 }

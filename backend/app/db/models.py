@@ -186,6 +186,7 @@ class Ingredient(Base):
         default=False,
         server_default=text("false"),
     )
+    properties_json: Mapped[dict[str, float] | None] = mapped_column(JSONBType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
