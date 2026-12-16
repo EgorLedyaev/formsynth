@@ -68,7 +68,7 @@ _OOD_MORGAN_RADIUS = 2
 _OOD_MORGAN_BITS = 2048
 _OOD_IN_DOMAIN_THRESHOLD = 0.45
 _OOD_BORDERLINE_THRESHOLD = 0.25
-_CACHE_SCHEMA_VERSION = "esol-native-cache-v2"
+_CACHE_SCHEMA_VERSION = "esol-native-cache-v3"
 _MIN_RESIDUAL_SCALE_RATIO = 1e-6
 _MIN_RESIDUAL_ABS_FLOOR = 1e-9
 
@@ -632,7 +632,7 @@ class EsolSolubilityPredictor:
         if self._try_load_from_disk_cache(target_alpha):
             return self
 
-        x_all, y_all, _ = self._ensure_dataset_loaded()
+        x_all, y_all, inchikeys = self._ensure_dataset_loaded()
         ood_fps = self._ensure_ood_fps_loaded()
         pipeline = _build_esol_pipeline(
             random_seed=self.random_seed,
@@ -644,7 +644,7 @@ class EsolSolubilityPredictor:
             cv=self.mapie_cv,
             random_state=self.random_seed,
         )
-        conformal.fit(x_all, y_all)
+        conformal.fit(x_all, y_all, groups=inchikeys)
         native_model = _NativeEsolConformalModel.from_mapie_conformal(conformal)
         with self._lock:
             self._conformal_models[target_alpha] = native_model
@@ -699,7 +699,7 @@ class EsolSolubilityPredictor:
                 cv=self.mapie_cv,
                 random_state=self.random_seed + fold_idx,
             )
-            conformal.fit(x_all[train_idx], y_all[train_idx])
+            conformal.fit(x_all[train_idx], y_all[train_idx], groups=groups[train_idx])
             y_hat, y_low, y_high = conformal.predict_interval(x_all[test_idx])
             oof_hat[test_idx] = y_hat
             oof_low[test_idx] = y_low

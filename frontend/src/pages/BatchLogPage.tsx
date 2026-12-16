@@ -678,6 +678,7 @@ export function BatchLogPage({ project, onJobsUpdated }: BatchLogPageProps) {
         open={importOpen}
         project={project}
         ingredients={ingredients}
+        existingTargets={entry.targets ?? []}
         onClose={() => setImportOpen(false)}
         onImported={handleImported}
         onJobsUpdated={onJobsUpdated}

@@ -18,7 +18,7 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge, RidgeCV
-from sklearn.model_selection import KFold
+from sklearn.model_selection import GroupKFold, KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import check_array, check_is_fitted, check_X_y
@@ -182,6 +182,27 @@ def _solve_simplex_nnls(oof_preds: NDArray[np.float64], y: NDArray[np.float64]) 
     return [float(w) for w in norm_weights]
 
 
+def _build_ridge_cv(
+    x_arr: NDArray[np.float64],
+    y_arr: NDArray[np.float64],
+    groups_arr: NDArray[Any] | None,
+    random_state: int,
+) -> RidgeCV:
+    """Build RidgeCV using GroupKFold splits when replicate groups exist, else GCV."""
+    n_samples = int(x_arr.shape[0])
+    if groups_arr is not None and len(groups_arr) == n_samples:
+        n_unique = int(np.unique(groups_arr).size)
+        if n_unique < n_samples and n_unique >= 3:
+            n_splits = min(5, n_unique)
+            gkf = GroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+            splits = [
+                (np.asarray(tr, dtype=np.intp), np.asarray(val, dtype=np.intp))
+                for tr, val in gkf.split(x_arr, y_arr, groups=groups_arr)
+            ]
+            return RidgeCV(alphas=_RIDGE_ALPHAS, cv=splits)
+    return RidgeCV(alphas=_RIDGE_ALPHAS)
+
+
 def _fit_ridge_precision_inverse(
     x_arr: NDArray[np.float64],
     alpha: float,
@@ -235,8 +256,18 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         self.random_state = random_state
         self.allow_cpu_fallback = allow_cpu_fallback
 
-    def fit(self, X: ArrayLike, y: ArrayLike) -> FormulationEnsembleRegressor:
-        """Fit the OOF-stacked surrogate ensemble strictly on the provided training fold."""
+    def fit(
+        self,
+        X: ArrayLike,
+        y: ArrayLike,
+        groups: ArrayLike | None = None,
+    ) -> FormulationEnsembleRegressor:
+        """Fit the OOF-stacked surrogate ensemble strictly on the provided training fold.
+
+        When ``groups`` is supplied and contains repeated formulations/entities with
+        enough unique groups, inner 3-fold OOF stacking and ``RidgeCV`` alpha tuning
+        automatically switch to ``GroupKFold`` to eliminate replicate leakage.
+        """
         x_arr_raw, y_arr_raw = check_X_y(
             X,
             y,
@@ -249,10 +280,21 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         n_samples = int(x_arr.shape[0])
         self.n_features_in_: int = int(x_arr.shape[1])
 
+        groups_arr: NDArray[Any] | None = None
+        if groups is not None:
+            g_cand = np.asarray(groups).reshape(-1)
+            if g_cand.shape[0] != n_samples:
+                raise ValueError(
+                    f"groups length ({g_cand.shape[0]}) must match X rows ({n_samples})."
+                )
+            groups_arr = g_cand
+
         # Constant target or ultra-tiny fold (< 4 rows): regularized linear model only.
         if float(np.ptp(y_arr)) <= _CONSTANT_TARGET_TOL or n_samples < _MIN_TINY_ENSEMBLE_ROWS:
             base_ridge: Any = (
-                RidgeCV(alphas=_RIDGE_ALPHAS) if n_samples >= 3 else Ridge(alpha=1.0)
+                _build_ridge_cv(x_arr, y_arr, groups_arr, self.random_state)
+                if n_samples >= 3
+                else Ridge(alpha=1.0)
             )
             base_ridge.fit(x_arr, y_arr)
             ridge_alpha = float(getattr(base_ridge, "alpha_", 1.0))
@@ -312,7 +354,7 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
 
         # Safe regularized fallback for ultra-small folds (4 <= n_samples < 10).
         if n_samples < _MIN_OOF_STACK_ROWS:
-            ridge_tiny = RidgeCV(alphas=_RIDGE_ALPHAS)
+            ridge_tiny = _build_ridge_cv(x_arr, y_arr, groups_arr, self.random_state)
             ridge_tiny.fit(x_arr, y_arr)
             lin_preds = np.asarray(ridge_tiny.predict(x_arr), dtype=np.float64).reshape(-1)
             residuals = y_arr - lin_preds
@@ -351,20 +393,37 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
 
         # Leakage-free 3-fold inner OOF stacking strictly inside the provided training fold.
         n_oof_splits = 3
-        oof_splitter = KFold(
-            n_splits=n_oof_splits,
-            shuffle=True,
-            random_state=self.random_state,
+        use_grouped_oof = (
+            groups_arr is not None
+            and int(np.unique(groups_arr).size) < n_samples
+            and int(np.unique(groups_arr).size) >= n_oof_splits
         )
+        oof_splitter: GroupKFold | KFold
+        if use_grouped_oof:
+            oof_splitter = GroupKFold(
+                n_splits=n_oof_splits,
+                shuffle=True,
+                random_state=self.random_state,
+            )
+            oof_iter = oof_splitter.split(x_arr, y_arr, groups=groups_arr)
+        else:
+            oof_splitter = KFold(
+                n_splits=n_oof_splits,
+                shuffle=True,
+                random_state=self.random_state,
+            )
+            oof_iter = oof_splitter.split(x_arr)
+
         template_trees = _build_tree_learners(n_samples, self.random_state, oof_mode=False)
         n_models = 1 + len(template_trees)  # [ridge_cv, ridge+cb, ridge+et, ridge+xgb/hgb]
         oof_matrix = np.zeros((n_samples, n_models), dtype=np.float64)
 
-        for fold_idx, (tr_idx, val_idx) in enumerate(oof_splitter.split(x_arr)):
+        for fold_idx, (tr_idx, val_idx) in enumerate(oof_iter):
             x_tr, y_tr = x_arr[tr_idx], y_arr[tr_idx]
             x_val = x_arr[val_idx]
+            g_tr = groups_arr[tr_idx] if groups_arr is not None else None
 
-            fold_ridge = RidgeCV(alphas=_RIDGE_ALPHAS)
+            fold_ridge = _build_ridge_cv(x_tr, y_tr, g_tr, self.random_state + fold_idx)
             fold_ridge.fit(x_tr, y_tr)
             tr_lin = np.asarray(fold_ridge.predict(x_tr), dtype=np.float64).reshape(-1)
             val_lin = np.asarray(fold_ridge.predict(x_val), dtype=np.float64).reshape(-1)
@@ -393,7 +452,7 @@ class FormulationEnsembleRegressor(BaseEstimator, RegressorMixin):
         oof_noise = float(np.sqrt(np.mean((y_arr - oof_blend) ** 2)))
 
         # Fit final base linear model + residual tree models on 100% of the training fold.
-        final_ridge = RidgeCV(alphas=_RIDGE_ALPHAS)
+        final_ridge = _build_ridge_cv(x_arr, y_arr, groups_arr, self.random_state)
         final_ridge.fit(x_arr, y_arr)
         final_lin = np.asarray(final_ridge.predict(x_arr), dtype=np.float64).reshape(-1)
         final_res = y_arr - final_lin

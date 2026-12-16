@@ -273,6 +273,7 @@ async def upload_file_preview(
         group_headers=parsed.group_headers,
         catalog=catalog_entries,
         detected_targets=parsed.detected_targets,
+        sample_rows=parsed.rows[:25],
     )
     suggested_items = [
         ColumnMappingItem(
@@ -392,6 +393,7 @@ async def preview_upload(
         group_headers=parsed.group_headers,
         catalog=catalog_entries,
         detected_targets=parsed.detected_targets,
+        sample_rows=parsed.rows[:25],
     )
     suggested_items = [
         ColumnMappingItem(

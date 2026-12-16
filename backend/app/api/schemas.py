@@ -384,6 +384,11 @@ class UploadCommitRequest(BaseModel):
     import_detected_targets: bool = True
     mass_balance_epsilon: float | None = Field(default=None, gt=0.0, le=5.0)
     gt_multiplier: float = Field(default=1.0, gt=0.0, le=10.0)
+    auto_create_missing_entities: bool = True
+    auto_normalize_shares_to_100: bool | None = None
+
+
+EtlCommitRequest = UploadCommitRequest
 
 
 class UploadCommitResponse(BaseModel):
@@ -573,6 +578,10 @@ class RetrotestRunSummaryOut(BaseModel):
     target_names: list[str]
     metrics: list[RetrotestMetricOut]
     error_message: str | None
+    split_strategy_applied: str | None = None
+    n_unique_formulations: int | None = None
+    duplicate_formulation_rows: int | None = None
+    overlap_formulations_pct: float | None = None
     created_at: datetime
     updated_at: datetime
 

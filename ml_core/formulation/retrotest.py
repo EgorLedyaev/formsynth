@@ -8,10 +8,10 @@ from datetime import date
 from typing import Literal
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
-from sklearn.model_selection import KFold
+from sklearn.model_selection import GroupKFold, KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -125,6 +125,47 @@ def _safe_r2_from_residuals(
     return float(1.0 - ss_res / ss_tot)
 
 
+def compute_formulation_groups(
+    x_ingredients: ArrayLike,
+    decimals: int = 4,
+) -> NDArray[np.int64]:
+    """Assign deterministic integer group IDs to identical ingredient compositions.
+
+    Two rows share the same formulation group if and only if their rounded ingredient
+    share vectors (to ``decimals`` decimal places, normalizing ``-0.0`` to ``0.0`` and
+    treating non-finite entries consistently) are identical.
+    """
+    arr = np.asarray(x_ingredients, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr.reshape(-1, 1)
+    if arr.ndim != 2:
+        raise ValueError(f"x_ingredients must be 2D, got shape {arr.shape}.")
+
+    sig_to_id: dict[tuple[float | None, ...], int] = {}
+    group_ids = np.empty(arr.shape[0], dtype=np.int64)
+    for row_idx in range(arr.shape[0]):
+        row = arr[row_idx]
+        sig: tuple[float | None, ...] = tuple(
+            round(float(val), decimals) + 0.0 if math.isfinite(float(val)) else None
+            for val in row
+        )
+        gid = sig_to_id.get(sig)
+        if gid is None:
+            gid = len(sig_to_id)
+            sig_to_id[sig] = gid
+        group_ids[row_idx] = gid
+    return group_ids
+
+
+def _extract_ingredient_column_indices(feature_names: Sequence[str]) -> list[int]:
+    """Identify raw ingredient share columns in ``RetrotestRequest.feature_names``."""
+    prefixed = [idx for idx, fname in enumerate(feature_names) if fname.startswith("ing:")]
+    if prefixed:
+        return prefixed
+    non_proc = [idx for idx, fname in enumerate(feature_names) if not fname.startswith("proc:")]
+    return non_proc if non_proc else list(range(len(feature_names)))
+
+
 def _build_outer_folds(
     *,
     mode: SplitMode,
@@ -132,15 +173,43 @@ def _build_outer_folds(
     valid_indices: list[int],
     n_splits: int,
     dates: list[date | None] | None,
-) -> list[tuple[NDArray[np.intp], NDArray[np.intp]]]:
-    """Generate leakage-free outer (train_pos, val_pos) index splits."""
+    groups: NDArray[np.int64] | None = None,
+) -> tuple[list[tuple[NDArray[np.intp], NDArray[np.intp]]], str, float]:
+    """Generate leakage-free outer ``(train_pos, val_pos)`` splits plus strategy and overlap %."""
     if mode == SplitMode.KFOLD:
         effective_splits = min(n_splits, n_valid)
+        if groups is not None:
+            n_unique = int(np.unique(groups).size)
+            if n_unique < n_valid and n_unique >= effective_splits:
+                gkf = GroupKFold(
+                    n_splits=effective_splits,
+                    shuffle=True,
+                    random_state=_RANDOM_STATE,
+                )
+                folds = [
+                    (np.asarray(train_idx, dtype=np.intp), np.asarray(val_idx, dtype=np.intp))
+                    for train_idx, val_idx in gkf.split(np.arange(n_valid), groups=groups)
+                ]
+                return folds, "group_kfold_by_formulation", 0.0
+
         kf = KFold(n_splits=effective_splits, shuffle=True, random_state=_RANDOM_STATE)
-        return [
+        folds = [
             (np.asarray(train_idx, dtype=np.intp), np.asarray(val_idx, dtype=np.intp))
             for train_idx, val_idx in kf.split(np.arange(n_valid))
         ]
+        if groups is not None:
+            overlap_rows = 0
+            total_val_rows = 0
+            for tr_idx, val_idx in folds:
+                tr_groups = set(groups[tr_idx].tolist())
+                overlap_rows += sum(1 for g in groups[val_idx].tolist() if g in tr_groups)
+                total_val_rows += int(val_idx.shape[0])
+            overlap_pct = (
+                round(100.0 * overlap_rows / total_val_rows, 2) if total_val_rows > 0 else 0.0
+            )
+        else:
+            overlap_pct = 0.0
+        return folds, "kfold", overlap_pct
 
     order = list(range(n_valid))
     if dates is not None:
@@ -150,6 +219,7 @@ def _build_outer_folds(
             key=lambda pos: (
                 dates[valid_indices[pos]] is not None,
                 dates[valid_indices[pos]] or date.min,
+                int(groups[pos]) if groups is not None else 0,
                 valid_indices[pos],
             )
         )
@@ -158,9 +228,55 @@ def _build_outer_folds(
     if n_valid - n_test < 3:
         n_test = max(1, n_valid - 3)
 
-    train_pos = np.asarray(order[:-n_test], dtype=np.intp)
-    test_pos = np.asarray(order[-n_test:], dtype=np.intp)
-    return [(train_pos, test_pos)]
+    split_pos = n_valid - n_test
+
+    # Guard against slicing identical-date or identical-(date, formulation) replicates
+    # across the 80/20 chronological boundary.
+    if 0 < split_pos < n_valid:
+        def _same_boundary_tie(left_pos: int, right_pos: int) -> bool:
+            l_orig = valid_indices[order[left_pos]]
+            r_orig = valid_indices[order[right_pos]]
+            l_date = dates[l_orig] if dates is not None else None
+            r_date = dates[r_orig] if dates is not None else None
+            if l_date is not None and r_date is not None and l_date == r_date:
+                return True
+            return bool(
+                l_date is None
+                and r_date is None
+                and groups is not None
+                and int(groups[order[left_pos]]) == int(groups[order[right_pos]])
+            )
+
+        if _same_boundary_tie(split_pos - 1, split_pos):
+            left_shift = split_pos - 1
+            while left_shift > 3 and _same_boundary_tie(left_shift - 1, left_shift):
+                left_shift -= 1
+            right_shift = split_pos + 1
+            while right_shift < n_valid and _same_boundary_tie(right_shift - 1, right_shift):
+                right_shift += 1
+
+            candidates: list[int] = []
+            if left_shift >= 3 and left_shift < n_valid and not _same_boundary_tie(
+                left_shift - 1, left_shift
+            ):
+                candidates.append(left_shift)
+            if right_shift >= 3 and right_shift < n_valid and not _same_boundary_tie(
+                right_shift - 1, right_shift
+            ):
+                candidates.append(right_shift)
+            if candidates:
+                split_pos = min(candidates, key=lambda pos: abs(pos - (n_valid - n_test)))
+
+    train_pos = np.asarray(order[:split_pos], dtype=np.intp)
+    test_pos = np.asarray(order[split_pos:], dtype=np.intp)
+
+    overlap_pct = 0.0
+    if groups is not None and test_pos.shape[0] > 0:
+        tr_groups = set(groups[train_pos].tolist())
+        n_overlap = sum(1 for g in groups[test_pos].tolist() if g in tr_groups)
+        overlap_pct = round(100.0 * n_overlap / float(test_pos.shape[0]), 2)
+
+    return [(train_pos, test_pos)], "time_split", overlap_pct
 
 
 def run_blind_retrotest(
@@ -186,6 +302,12 @@ def run_blind_retrotest(
         [[np.nan if val is None else float(val) for val in row] for row in request.X],
         dtype=np.float64,
     )
+
+    ing_group_col_indices = _extract_ingredient_column_indices(request.feature_names)
+    formulation_groups_all = compute_formulation_groups(x_all[:, ing_group_col_indices], decimals=4)
+    n_total_rows = int(x_all.shape[0])
+    n_unique_formulations = int(np.unique(formulation_groups_all).size)
+    duplicate_formulation_rows = max(0, n_total_rows - n_unique_formulations)
 
     if request.ingredient_properties:
         ing_col_indices: list[int] = []
@@ -220,6 +342,9 @@ def run_blind_retrotest(
     any_used_tabpfn = False
     any_tabpfn_gpu = False
     any_used_mapie = False
+    applied_strategies: list[str] = []
+    overlap_pcts: list[float] = []
+    warned_too_few_groups = False
 
     for target_name in request.target_names:
         raw_target = request.y[target_name]
@@ -237,6 +362,7 @@ def run_blind_retrotest(
         valid_indices = [idx for idx, _ in valid_pairs]
         x_valid = x_all[valid_indices]
         y_valid = np.asarray([val for _, val in valid_pairs], dtype=np.float64)
+        groups_valid = formulation_groups_all[valid_indices]
 
         censored_mask: list[bool] | None = (
             request.censored_masks.get(target_name)
@@ -249,13 +375,29 @@ def run_blind_retrotest(
             else None
         )
 
-        outer_folds = _build_outer_folds(
+        outer_folds, target_strategy, target_overlap_pct = _build_outer_folds(
             mode=request.mode,
             n_valid=len(valid_indices),
             valid_indices=valid_indices,
             n_splits=request.n_splits,
             dates=request.dates,
+            groups=groups_valid,
         )
+        applied_strategies.append(target_strategy)
+        overlap_pcts.append(target_overlap_pct)
+
+        if (
+            request.mode == SplitMode.KFOLD
+            and target_strategy == "kfold"
+            and duplicate_formulation_rows > 0
+            and not warned_too_few_groups
+        ):
+            n_unique_target = int(np.unique(groups_valid).size)
+            warnings.append(
+                f"Dataset has {n_unique_target} unique formulations (< {request.n_splits} folds); "
+                "using standard KFold instead of GroupKFold."
+            )
+            warned_too_few_groups = True
 
         y_true_list: list[float] = []
         y_hat_list: list[float] = []
@@ -269,6 +411,7 @@ def run_blind_retrotest(
         for train_idx, val_idx in outer_folds:
             x_tr, y_tr = x_valid[train_idx], y_valid[train_idx]
             x_val, y_val = x_valid[val_idx], y_valid[val_idx]
+            groups_tr = groups_valid[train_idx]
 
             n_tr = int(train_idx.shape[0])
             inner_cv = 3 if n_tr >= 1200 else min(5, n_tr)
@@ -290,7 +433,7 @@ def run_blind_retrotest(
                 random_state=_RANDOM_STATE,
                 lower_bound=lower_bound,
             )
-            conformal.fit(x_tr, y_tr)
+            conformal.fit(x_tr, y_tr, groups=groups_tr)
             if conformal.used_tabpfn:
                 any_used_tabpfn = True
                 if conformal.actual_engine == "tabpfn_v2_gpu":
@@ -433,6 +576,17 @@ def run_blind_retrotest(
         ood_high_risk_count=ood_high_risk_count,
     )
 
+    if request.mode == SplitMode.TIME_SPLIT:
+        split_strategy_applied = "time_split"
+    elif "group_kfold_by_formulation" in applied_strategies:
+        split_strategy_applied = "group_kfold_by_formulation"
+    else:
+        split_strategy_applied = "kfold"
+
+    overlap_formulations_pct: float | None = (
+        round(float(np.mean(overlap_pcts)), 2) if overlap_pcts else 0.0
+    )
+
     return RetrotestResponse(
         mode=request.mode,
         alpha=request.alpha,
@@ -442,4 +596,8 @@ def run_blind_retrotest(
         predictions=predictions,
         ood_summary=ood_summary,
         warnings=warnings,
+        split_strategy_applied=split_strategy_applied,
+        n_unique_formulations=n_unique_formulations,
+        duplicate_formulation_rows=duplicate_formulation_rows,
+        overlap_formulations_pct=overlap_formulations_pct,
     )

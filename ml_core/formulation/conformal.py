@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Any
 
@@ -9,7 +10,7 @@ import numpy as np
 from mapie.regression import CrossConformalRegressor
 from numpy.typing import ArrayLike, NDArray
 from sklearn.base import BaseEstimator, clone
-from sklearn.model_selection import KFold
+from sklearn.model_selection import GroupKFold, KFold
 
 from ml_core.formulation.physics import clip_non_negative_predictions
 
@@ -33,6 +34,55 @@ def _supports_member_std(estimator: Any) -> bool:
     """Return True if the estimator (or its Pipeline terminal step) exposes predict_member_std."""
     terminal = _unwrap_terminal_model(estimator)
     return callable(getattr(terminal, "predict_member_std", None))
+
+
+def _accepts_groups_param(estimator: Any) -> bool:
+    """Return True if ``estimator.fit`` accepts a ``groups`` keyword argument."""
+    fit_fn = getattr(estimator, "fit", None)
+    if not callable(fit_fn):
+        return False
+    try:
+        sig = inspect.signature(fit_fn)
+    except (TypeError, ValueError):
+        return False
+    return "groups" in sig.parameters
+
+
+def _fit_estimator_with_groups(
+    estimator: Any,
+    x_arr: NDArray[np.float64],
+    y_arr: NDArray[np.float64],
+    groups_arr: NDArray[Any] | None,
+) -> None:
+    """Fit ``estimator``, forwarding ``groups`` into a Pipeline terminal step when supported."""
+    if groups_arr is None:
+        estimator.fit(x_arr, y_arr)
+        return
+    if hasattr(estimator, "steps") and estimator.steps:
+        step_name, terminal = estimator.steps[-1]
+        if _accepts_groups_param(terminal):
+            estimator.fit(x_arr, y_arr, **{f"{step_name}__groups": groups_arr})
+            return
+        estimator.fit(x_arr, y_arr)
+        return
+    if _accepts_groups_param(estimator):
+        estimator.fit(x_arr, y_arr, groups=groups_arr)
+        return
+    estimator.fit(x_arr, y_arr)
+
+
+def _resolve_cv_splitter(
+    n_samples: int,
+    n_splits: int,
+    groups_arr: NDArray[Any] | None,
+    random_state: int,
+) -> tuple[GroupKFold | KFold, bool]:
+    """Select ``GroupKFold`` when replicate groups exist with >= ``n_splits`` unique groups."""
+    if groups_arr is not None and len(groups_arr) == n_samples:
+        n_unique = int(np.unique(groups_arr).size)
+        if n_unique < n_samples and n_unique >= n_splits:
+            return GroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state), True
+    return KFold(n_splits=n_splits, shuffle=True, random_state=random_state), False
 
 
 def _predict_estimator_with_std(
@@ -195,19 +245,28 @@ class MapieConformalPredictor:
         x_arr: NDArray[np.float64],
         y_arr: NDArray[np.float64],
         inner_cv: int,
+        groups_arr: NDArray[Any] | None = None,
     ) -> None:
         """Fit locally-weighted CV+ strictly inside ``(x_arr, y_arr)``."""
         n_train = int(x_arr.shape[0])
-        splitter = KFold(n_splits=inner_cv, shuffle=True, random_state=self.random_state)
+        splitter, use_groups = _resolve_cv_splitter(
+            n_train, inner_cv, groups_arr, self.random_state
+        )
+        split_iter = (
+            splitter.split(x_arr, y_arr, groups=groups_arr)
+            if use_groups
+            else splitter.split(x_arr)
+        )
 
         fold_models: list[Any] = []
         oof_preds = np.empty(n_train, dtype=np.float64)
         oof_raw_std = np.empty(n_train, dtype=np.float64)
         sample_folds = np.empty(n_train, dtype=np.int64)
 
-        for fold_idx, (tr_idx, val_idx) in enumerate(splitter.split(x_arr)):
+        for fold_idx, (tr_idx, val_idx) in enumerate(split_iter):
             fold_model = clone(self.estimator)
-            fold_model.fit(x_arr[tr_idx], y_arr[tr_idx])
+            g_tr = groups_arr[tr_idx] if groups_arr is not None else None
+            _fit_estimator_with_groups(fold_model, x_arr[tr_idx], y_arr[tr_idx], g_tr)
             fold_models.append(fold_model)
 
             if n_train >= 800:
@@ -242,8 +301,19 @@ class MapieConformalPredictor:
         self._used_mapie = True
         self._used_heteroscedastic = True
 
-    def fit(self, X_train: ArrayLike, y_train: ArrayLike) -> MapieConformalPredictor:
-        """Fit estimator and calibrate conformal intervals strictly inside training data."""
+    def fit(
+        self,
+        X_train: ArrayLike,
+        y_train: ArrayLike,
+        groups: ArrayLike | None = None,
+    ) -> MapieConformalPredictor:
+        """Fit estimator and calibrate conformal intervals strictly inside training data.
+
+        When ``groups`` is provided and contains repeated entities (formulations or
+        molecular ``InChIKey``s) with at least ``inner_cv`` unique groups, inner CV+
+        calibration automatically uses ``GroupKFold`` and forwards ``groups`` into
+        nested learners so replicates never leak across calibration folds.
+        """
         x_arr = np.asarray(X_train, dtype=np.float64)
         if x_arr.ndim != 2 or x_arr.shape[0] < 2:
             raise ValueError(
@@ -258,6 +328,15 @@ class MapieConformalPredictor:
             raise ValueError("y_train must contain only finite numeric values.")
 
         n_train = int(x_arr.shape[0])
+        groups_arr: NDArray[Any] | None = None
+        if groups is not None:
+            g_cand = np.asarray(groups).reshape(-1)
+            if g_cand.shape[0] != n_train:
+                raise ValueError(
+                    f"groups length ({g_cand.shape[0]}) must match X_train rows ({n_train})."
+                )
+            groups_arr = g_cand
+
         self._y_train_std = float(np.std(y_arr)) if n_train > 1 else 0.0
         self._mapie_model = None
         self._cv_fold_models = []
@@ -273,22 +352,28 @@ class MapieConformalPredictor:
         can_run_cv_plus = n_train >= self._min_mapie_samples() and inner_cv >= 2
 
         if can_run_cv_plus and self.heteroscedastic and _supports_member_std(self.estimator):
-            self._fit_heteroscedastic_cv_plus(x_arr, y_arr, inner_cv)
+            self._fit_heteroscedastic_cv_plus(x_arr, y_arr, inner_cv, groups_arr=groups_arr)
             self._is_fitted = True
             return self
 
         if can_run_cv_plus:
             confidence_level = 1.0 - self.alpha
+            cv_obj, use_groups = _resolve_cv_splitter(
+                n_train, inner_cv, groups_arr, self.random_state
+            )
             mapie_reg = CrossConformalRegressor(
                 estimator=clone(self.estimator),
                 confidence_level=confidence_level,
                 conformity_score="absolute",
                 method="plus",
-                cv=inner_cv,
+                cv=cv_obj if use_groups else inner_cv,
                 random_state=self.random_state,
             )
             try:
-                mapie_reg.fit_conformalize(x_arr, y_arr)
+                if use_groups:
+                    mapie_reg.fit_conformalize(x_arr, y_arr, groups=groups_arr)
+                else:
+                    mapie_reg.fit_conformalize(x_arr, y_arr)
                 self._mapie_model = mapie_reg
                 self._used_mapie = True
                 self._is_fitted = True
@@ -297,7 +382,7 @@ class MapieConformalPredictor:
                 # Finite-sample boundary safeguard: fall back cleanly to inner-CV quantile.
                 pass
 
-        self._fit_tiny_fold_fallback(x_arr, y_arr)
+        self._fit_tiny_fold_fallback(x_arr, y_arr, groups_arr=groups_arr)
         self._is_fitted = True
         return self
 
@@ -305,11 +390,12 @@ class MapieConformalPredictor:
         self,
         x_train: NDArray[np.float64],
         y_train: NDArray[np.float64],
+        groups_arr: NDArray[Any] | None = None,
     ) -> None:
         """Leakage-free inner-CV conformal calibration for ultra-tiny folds (n_train < 1/alpha)."""
         n_train = int(x_train.shape[0])
         point_model = clone(self.estimator)
-        point_model.fit(x_train, y_train)
+        _fit_estimator_with_groups(point_model, x_train, y_train, groups_arr)
         self._fallback_model = point_model
 
         if n_train < 4:
@@ -319,12 +405,20 @@ class MapieConformalPredictor:
             return
 
         inner_splits = min(self.cv, 3, n_train)
-        inner_kf = KFold(n_splits=inner_splits, shuffle=True, random_state=self.random_state)
+        inner_splitter, use_groups = _resolve_cv_splitter(
+            n_train, inner_splits, groups_arr, self.random_state
+        )
+        split_iter = (
+            inner_splitter.split(x_train, y_train, groups=groups_arr)
+            if use_groups
+            else inner_splitter.split(x_train)
+        )
         oof_preds = np.empty(n_train, dtype=np.float64)
 
-        for inner_tr, inner_val in inner_kf.split(x_train):
+        for inner_tr, inner_val in split_iter:
             fold_model = clone(self.estimator)
-            fold_model.fit(x_train[inner_tr], y_train[inner_tr])
+            g_tr = groups_arr[inner_tr] if groups_arr is not None else None
+            _fit_estimator_with_groups(fold_model, x_train[inner_tr], y_train[inner_tr], g_tr)
             oof_preds[inner_val] = np.asarray(
                 fold_model.predict(x_train[inner_val]),
                 dtype=np.float64,

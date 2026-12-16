@@ -486,6 +486,10 @@ class RetrotestResponse(BaseModel):
     predictions: dict[str, list[RetrotestPredictionPoint]]
     ood_summary: OODSummarySchema | None = None
     warnings: list[str] = Field(default_factory=list)
+    split_strategy_applied: str = Field(default="kfold", min_length=1)
+    n_unique_formulations: int | None = Field(default=None, ge=1)
+    duplicate_formulation_rows: int = Field(default=0, ge=0)
+    overlap_formulations_pct: float | None = Field(default=None, ge=0.0, le=100.0)
 
 
 class OptimizeRequest(BaseModel):

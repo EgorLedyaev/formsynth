@@ -1041,6 +1041,36 @@ export function ModelAndDesignPage({
                 {(activeRetroMetric.picp * 100).toFixed(1)}%
               </span>
             </div>
+
+            {retroDetail.split_strategy_applied === "group_kfold_by_formulation" &&
+              retroDetail.n_unique_formulations !== null &&
+              retroDetail.n_unique_formulations !== undefined && (
+                <>
+                  <div className="trust-divider" aria-hidden="true" />
+                  <div className="trust-metric">
+                    <span className="trust-label">Схема проверки</span>
+                    <span className="cell-sub" style={{ color: "var(--text-primary)" }}>
+                      Групповая проверка по {retroDetail.n_unique_formulations} уник. рецептурам
+                      (без утечки повторов)
+                    </span>
+                  </div>
+                </>
+              )}
+
+            {retroDetail.mode === "time_split" &&
+              retroDetail.overlap_formulations_pct !== null &&
+              retroDetail.overlap_formulations_pct !== undefined &&
+              retroDetail.overlap_formulations_pct > 0 && (
+                <>
+                  <div className="trust-divider" aria-hidden="true" />
+                  <div className="trust-metric">
+                    <span className="trust-label">Повторы в тесте</span>
+                    <span className="cell-sub mono">
+                      {retroDetail.overlap_formulations_pct.toFixed(1)}% составов из истории
+                    </span>
+                  </div>
+                </>
+              )}
           </div>
         ) : (
           <div className="secondary">

@@ -184,7 +184,7 @@ async def test_etl_preview_and_auto_create_ingredient_and_actual_engine(
     # Eager mode must return SUCCEEDED immediately (not stale PENDING)
     assert commit_resp.json()["status"] == "SUCCEEDED"
 
-    # Verify both ingredients were auto-created with default bounds 0..100 and price 0
+    # Verify both ingredients were auto-created with default bounds 0..100 and default 100 RUB/kg
     ings_resp = await client.get(
         f"/api/v1/projects/{project_id}/ingredients",
         headers=headers,
@@ -197,7 +197,7 @@ async def test_etl_preview_and_auto_create_ingredient_and_actual_engine(
     assert "Наполнитель_Y" in by_name
     assert by_name["Новый_Полимер_X"]["min_pct"] == 0.0
     assert by_name["Новый_Полимер_X"]["max_pct"] == 100.0
-    assert by_name["Новый_Полимер_X"]["price_rub_per_kg"] == 0.0
+    assert by_name["Новый_Полимер_X"]["price_rub_per_kg"] == 100.0
 
     # Verify all 6 batches preserved both ingredients (zero silent loss!)
     batches_resp = await client.get(f"/api/v1/projects/{project_id}/batches", headers=headers)
@@ -214,18 +214,17 @@ async def test_etl_preview_and_auto_create_ingredient_and_actual_engine(
     audit_raw_names = {row["raw_name"] for row in summary_resp.json()["synonym_audit"]}
     assert {"Новый_Полимер_X", "Наполнитель_Y"}.issubset(audit_raw_names)
 
-    # Create target spec so we can run retrotest + optimization + molecular design
-    tgt_resp = await client.post(
-        f"/api/v1/projects/{project_id}/targets",
+    # Target spec is now auto-created by ETL commit; refine its min_limit via PATCH
+    targets_resp = await client.get(f"/api/v1/projects/{project_id}/targets", headers=headers)
+    assert targets_resp.status_code == 200
+    auto_targets = targets_resp.json()
+    strength_target = next(t for t in auto_targets if t["property_name"] == "Прочность, МПа")
+    tgt_resp = await client.patch(
+        f"/api/v1/projects/{project_id}/targets/{strength_target['id']}",
         headers=headers,
-        json={
-            "property_name": "Прочность, МПа",
-            "unit": "МПа",
-            "min_limit": 38.0,
-            "direction": "maximize",
-        },
+        json={"unit": "МПа", "min_limit": 38.0, "direction": "maximize"},
     )
-    assert tgt_resp.status_code == 201, tgt_resp.text
+    assert tgt_resp.status_code == 200, tgt_resp.text
 
     # Retrotest -> verify actual_engine propagated
     rt_start = await client.post(

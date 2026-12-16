@@ -542,7 +542,9 @@ def run_dataset_retrotests(
     """Run blind retrotests across configured N slices in both kfold and time_split modes."""
     records: list[RetrotestRecord] = []
     slice_sizes = compute_retrotest_slices(dataset.template_id, len(dataset.batch_codes))
-    feature_names = list(dataset.ingredient_codes) + list(dataset.process_param_columns)
+    feature_names = [f"ing:{c}" for c in dataset.ingredient_codes] + [
+        f"proc:{p}" for p in dataset.process_param_columns
+    ]
 
     for n_rows in slice_sizes:
         indices = _evenly_spaced_indices(len(dataset.batch_codes), n_rows)

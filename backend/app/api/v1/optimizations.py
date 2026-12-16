@@ -1004,6 +1004,11 @@ async def _launch_optimization_run(
             failed_run.status = "FAILED"
             failed_run.error_message = str(exc)
         await session.commit()
+        if isinstance(exc, (ComputeBackendError, ValueError)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Не удалось выполнить оптимизацию при заданных ограничениях: {exc}",
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Task queue unavailable: {exc}",

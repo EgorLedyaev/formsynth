@@ -113,13 +113,13 @@ def _infer_actual_engine(model_version: str | None) -> str | None:
     return "catboost_et_hgb_cpu"
 
 
-async def _load_actual_engines_by_job_id(
+async def _load_retrotest_job_meta_by_job_id(
     session: AsyncSession,
     *,
     tenant_id: UUID,
     job_ids: list[UUID],
-) -> dict[UUID, str]:
-    """Read persisted actual_engine values from linked BackgroundJob.result_json records."""
+) -> dict[UUID, dict[str, Any]]:
+    """Read persisted engine & split-strategy metadata from BackgroundJob.result_json."""
     if not job_ids:
         return {}
     rows = (
@@ -130,21 +130,42 @@ async def _load_actual_engines_by_job_id(
             )
         )
     ).all()
-    resolved: dict[UUID, str] = {}
+    resolved: dict[UUID, dict[str, Any]] = {}
     for jid, result_json in rows:
         if isinstance(result_json, dict):
+            meta: dict[str, Any] = {}
             raw_engine = result_json.get("actual_engine")
             if isinstance(raw_engine, str) and raw_engine.strip():
-                resolved[jid] = raw_engine.strip()
+                meta["actual_engine"] = raw_engine.strip()
+            raw_strategy = result_json.get("split_strategy_applied")
+            if isinstance(raw_strategy, str) and raw_strategy.strip():
+                meta["split_strategy_applied"] = raw_strategy.strip()
+            raw_unique = result_json.get("n_unique_formulations")
+            if isinstance(raw_unique, int):
+                meta["n_unique_formulations"] = raw_unique
+            raw_dup = result_json.get("duplicate_formulation_rows")
+            if isinstance(raw_dup, int):
+                meta["duplicate_formulation_rows"] = raw_dup
+            raw_overlap = result_json.get("overlap_formulations_pct")
+            if isinstance(raw_overlap, (int, float)):
+                meta["overlap_formulations_pct"] = float(raw_overlap)
+            if meta:
+                resolved[jid] = meta
     return resolved
 
 
 def _serialize_summary(
     run: RetrotestRun,
     *,
-    actual_engine: str | None = None,
+    job_meta: dict[str, Any] | None = None,
 ) -> RetrotestRunSummaryOut:
-    resolved_engine = actual_engine or _infer_actual_engine(run.model_version)
+    meta = job_meta or {}
+    raw_engine = meta.get("actual_engine")
+    resolved_engine = (
+        str(raw_engine)
+        if isinstance(raw_engine, str) and raw_engine.strip()
+        else _infer_actual_engine(run.model_version)
+    )
     return RetrotestRunSummaryOut(
         id=run.id,
         project_id=run.project_id,
@@ -161,6 +182,10 @@ def _serialize_summary(
         target_names=list(run.target_names_json or []),
         metrics=_parse_metrics(run.metrics_json),
         error_message=run.error_message,
+        split_strategy_applied=meta.get("split_strategy_applied"),
+        n_unique_formulations=meta.get("n_unique_formulations"),
+        duplicate_formulation_rows=meta.get("duplicate_formulation_rows"),
+        overlap_formulations_pct=meta.get("overlap_formulations_pct"),
         created_at=run.created_at,
         updated_at=run.updated_at,
     )
@@ -169,9 +194,9 @@ def _serialize_summary(
 def _serialize_detail(
     run: RetrotestRun,
     *,
-    actual_engine: str | None = None,
+    job_meta: dict[str, Any] | None = None,
 ) -> RetrotestRunDetailOut:
-    summary = _serialize_summary(run, actual_engine=actual_engine)
+    summary = _serialize_summary(run, job_meta=job_meta)
     batch_map: dict[str, dict[str, Any]] = (
         run.batch_id_map_json if isinstance(run.batch_id_map_json, dict) else {}
     )
@@ -663,7 +688,7 @@ async def list_retrotest_runs(
         ).scalars()
     )
     job_ids = [r.job_id for r in runs if r.job_id is not None]
-    engine_by_job = await _load_actual_engines_by_job_id(
+    meta_by_job = await _load_retrotest_job_meta_by_job_id(
         session,
         tenant_id=current_user.tenant_id,
         job_ids=job_ids,
@@ -671,7 +696,7 @@ async def list_retrotest_runs(
     return [
         _serialize_summary(
             run,
-            actual_engine=engine_by_job.get(run.job_id) if run.job_id is not None else None,
+            job_meta=meta_by_job.get(run.job_id) if run.job_id is not None else None,
         )
         for run in runs
     ]
@@ -692,13 +717,13 @@ async def get_retrotest_run(
         project_id=project_id,
         run_id=run_id,
     )
-    engine_by_job = await _load_actual_engines_by_job_id(
+    meta_by_job = await _load_retrotest_job_meta_by_job_id(
         session,
         tenant_id=current_user.tenant_id,
         job_ids=[run.job_id] if run.job_id is not None else [],
     )
-    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
-    return _serialize_detail(run, actual_engine=actual_engine)
+    job_meta = meta_by_job.get(run.job_id) if run.job_id is not None else None
+    return _serialize_detail(run, job_meta=job_meta)
 
 
 @router.get("/retrotest/{run_id}/export")
@@ -728,13 +753,13 @@ async def export_retrotest_run(
             ),
         )
 
-    engine_by_job = await _load_actual_engines_by_job_id(
+    meta_by_job = await _load_retrotest_job_meta_by_job_id(
         session,
         tenant_id=current_user.tenant_id,
         job_ids=[run.job_id] if run.job_id is not None else [],
     )
-    actual_engine = engine_by_job.get(run.job_id) if run.job_id is not None else None
-    detail = _serialize_detail(run, actual_engine=actual_engine)
+    job_meta = meta_by_job.get(run.job_id) if run.job_id is not None else None
+    detail = _serialize_detail(run, job_meta=job_meta)
     filename_base = f"retrotest_{run.mode}_{str(run.id)[:8]}"
 
     if export_format == "xlsx":

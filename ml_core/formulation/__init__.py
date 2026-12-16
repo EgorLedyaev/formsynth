@@ -29,6 +29,7 @@ from ml_core.formulation.physics import (
 from ml_core.formulation.retrotest import (
     DEFAULT_CPU_MODEL_VERSION,
     DEFAULT_GPU_MODEL_VERSION,
+    compute_formulation_groups,
     run_blind_retrotest,
 )
 
@@ -44,6 +45,7 @@ __all__ = [
     "build_formulation_pipeline",
     "build_pareto_points",
     "clip_non_negative_predictions",
+    "compute_formulation_groups",
     "compute_mixture_descriptor_matrix",
     "enumerate_feasible_active_subsets",
     "generate_cold_start_doe",

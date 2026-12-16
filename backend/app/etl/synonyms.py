@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
+from app.etl.cleaner import parse_numeric_value
 from app.etl.parsers import DetectedTarget
 
 ColumnRole = Literal[
@@ -35,9 +36,22 @@ _BATCH_CODE_KEYWORDS: tuple[str, ...] = (
     "партия",
     "образец",
     "sample_id",
+    "sample id",
+    "test_id",
+    "run_id",
+    "mix_id",
+    "formulation_id",
+    "recipe_id",
     "код",
 )
-_DATE_KEYWORDS: tuple[str, ...] = ("дата", "date", "время испыт")
+_DATE_KEYWORDS: tuple[str, ...] = (
+    "дата",
+    "date",
+    "test_date",
+    "exp_date",
+    "timestamp",
+    "время испыт",
+)
 _NOTE_KEYWORDS: tuple[str, ...] = (
     "примечан",
     "комментар",
@@ -47,6 +61,35 @@ _NOTE_KEYWORDS: tuple[str, ...] = (
     "status",
     "итог",
     "заключен",
+)
+_IGNORE_TEXT_KEYWORDS: tuple[str, ...] = (
+    "operator",
+    "shift",
+    "formulation_family",
+    "family",
+    "viscometer",
+    "equipment",
+    "instrument",
+    "machine",
+    "laboratory",
+    "analyst",
+    "author",
+    "source",
+    "reference",
+    "doi",
+    "supplier",
+    "manufacturer",
+    "location",
+    "country",
+    "region",
+    "оператор",
+    "смена",
+    "лаборатор",
+    "оборудован",
+    "прибор",
+    "источник",
+    "поставщик",
+    "семейств",
 )
 _PROCESS_KEYWORDS: tuple[str, ...] = (
     "температур",
@@ -58,6 +101,17 @@ _PROCESS_KEYWORDS: tuple[str, ...] = (
     "скорост",
     "экструз",
     "время смеш",
+    "aging_hours",
+    "aging_temp",
+    "test_temp",
+    "curing_temp",
+    "curing_time",
+    "temperature",
+    "pressure",
+    "shear_rate",
+    "выдержк",
+    "старен",
+    "возраст",
     "°c",
     "°с",
 )
@@ -77,6 +131,72 @@ _PROPERTY_KEYWORDS: tuple[str, ...] = (
     "кдж",
     "мпа",
     "г/10мин",
+    "распадаем",
+    "фильтрац",
+    "pv_cp",
+    "yp_",
+    "av_cp",
+    "gs_10",
+    "fl_api",
+    "filtration",
+    "flowindex",
+    "consistencyindex",
+    "viscosity",
+    "mw_ppg",
+    "mbt_",
+    "strength",
+    "hardness",
+    "elongation",
+    "conductivity",
+    "slump",
+    "disintegr",
+)
+_PROPERTY_EXACT_TOKENS: frozenset[str] = frozenset(
+    {"ph", "uts", "ys", "pv", "yp", "av", "ri", "cmc"}
+)
+_INGREDIENT_UNIT_MARKERS: tuple[str, ...] = (
+    "_ppb",
+    "_pct",
+    "_wt",
+    "wt%",
+    "mol%",
+    "vol%",
+    "_phr",
+    "water_volume",
+)
+_INGREDIENT_FALLBACK_KEYWORDS: tuple[str, ...] = (
+    *_INGREDIENT_UNIT_MARKERS,
+    "bentonite",
+    "barite",
+    "cmc_",
+    "pac_",
+    "xcd_",
+    "kcl_",
+    "nacl_",
+    "koh_",
+    "lubricant",
+    "cement",
+    "slag",
+    "fly_ash",
+    "silica",
+    "sand",
+    "aggregate",
+    "polymer",
+    "talc",
+    "resin",
+    "filler",
+    "solvent",
+    "surfactant",
+    "binder",
+    "additive",
+    "вода",
+    "цемент",
+    "шлак",
+    "зола",
+    "смола",
+    "тальк",
+    "полимер",
+    "эластомер",
 )
 
 _GROUP_INGREDIENT_KEYWORDS: tuple[str, ...] = (
@@ -264,12 +384,36 @@ def match_ingredient_name(
     return None
 
 
+def _is_mostly_text_column(
+    column_name: str,
+    sample_rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True if sampled non-empty values for ``column_name`` are predominantly non-numeric."""
+    if not sample_rows:
+        return False
+    non_empty = 0
+    numeric = 0
+    for row in sample_rows:
+        val = row.get(column_name)
+        if val is None:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        non_empty += 1
+        if not parse_numeric_value(val).is_missing:
+            numeric += 1
+    if non_empty == 0:
+        return False
+    return (numeric / non_empty) < 0.30
+
+
 def suggest_column_mapping(
     columns: Sequence[str],
     *,
     group_headers: dict[str, str | None],
     catalog: Sequence[CatalogIngredientEntry],
     detected_targets: Sequence[DetectedTarget] = (),
+    sample_rows: Sequence[Mapping[str, Any]] = (),
 ) -> list[SuggestedColumnMapping]:
     """Infer column roles and canonical ingredient matches for an uploaded table."""
     target_by_norm: dict[str, DetectedTarget] = {
@@ -280,6 +424,7 @@ def suggest_column_mapping(
     for col in columns:
         col_lower = col.strip().lower()
         col_norm = normalize_synonym_text(col)
+        col_tokens = _tokenize(col)
         group_lower = (group_headers.get(col) or "").strip().lower()
 
         # 1. Explicit metadata columns: date, batch_code, note
@@ -297,7 +442,7 @@ def suggest_column_mapping(
             )
             continue
 
-        if any(kw in col_lower for kw in _BATCH_CODE_KEYWORDS):
+        if any(kw in col_lower for kw in _BATCH_CODE_KEYWORDS) or col_norm == "id":
             suggestions.append(
                 SuggestedColumnMapping(
                     column_name=col,
@@ -318,6 +463,23 @@ def suggest_column_mapping(
                 SuggestedColumnMapping(
                     column_name=col,
                     role="note",
+                    canonical_ingredient_id=None,
+                    canonical_code=None,
+                    match_method=None,
+                    confidence=None,
+                    unit=None,
+                )
+            )
+            continue
+
+        # 1b. Non-numeric utility / operator / family / equipment text columns -> auto-ignore
+        if any(kw in col_lower for kw in _IGNORE_TEXT_KEYWORDS) or _is_mostly_text_column(
+            col, sample_rows
+        ):
+            suggestions.append(
+                SuggestedColumnMapping(
+                    column_name=col,
+                    role="ignore",
                     canonical_ingredient_id=None,
                     canonical_code=None,
                     match_method=None,
@@ -383,8 +545,25 @@ def suggest_column_mapping(
             )
             continue
 
-        # 5. Fallback: target property keywords
-        if any(kw in col_lower for kw in _PROPERTY_KEYWORDS):
+        # 4b. Explicit dosage-unit ingredient columns (e.g. CMC_HV_ppb, Water_Volume_mL)
+        if any(marker in col_lower for marker in _INGREDIENT_UNIT_MARKERS):
+            suggestions.append(
+                SuggestedColumnMapping(
+                    column_name=col,
+                    role="ingredient",
+                    canonical_ingredient_id=None,
+                    canonical_code=None,
+                    match_method=None,
+                    confidence=None,
+                    unit="%",
+                )
+            )
+            continue
+
+        # 5. Fallback: target property keywords / exact tokens
+        if any(kw in col_lower for kw in _PROPERTY_KEYWORDS) or bool(
+            col_tokens & _PROPERTY_EXACT_TOKENS
+        ):
             suggestions.append(
                 SuggestedColumnMapping(
                     column_name=col,
@@ -394,6 +573,21 @@ def suggest_column_mapping(
                     match_method=None,
                     confidence=None,
                     unit=_extract_unit_from_header(col),
+                )
+            )
+            continue
+
+        # 5b. Fallback: raw ingredient columns by dosage unit/material keywords (empty catalog)
+        if any(kw in col_lower for kw in _INGREDIENT_FALLBACK_KEYWORDS):
+            suggestions.append(
+                SuggestedColumnMapping(
+                    column_name=col,
+                    role="ingredient",
+                    canonical_ingredient_id=None,
+                    canonical_code=None,
+                    match_method=None,
+                    confidence=None,
+                    unit="%",
                 )
             )
             continue

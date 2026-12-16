@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -39,9 +40,33 @@ from app.etl.validators import (
     check_mass_balance,
     detect_outliers_for_property,
     evaluate_passed_spec,
+    normalize_shares_to_100,
 )
 
 _FOUR_DP = Decimal("0.0001")
+_MAX_RAW_SHARE_DECIMAL = Decimal("9999.9999")
+_DEFAULT_AUTO_INGREDIENT_PRICE = Decimal("100.00")
+_MINIMIZE_TARGET_KEYWORDS: tuple[str, ...] = (
+    "fl_api",
+    "filtration",
+    "фильтрац",
+    "loss",
+    "потер",
+    "shrink",
+    "усадк",
+    "defect",
+    "дефект",
+    "disintegr",
+    "распадаем",
+    "cost",
+    "себестоим",
+    "gwp",
+    "co2",
+    "углерод",
+    "выброс",
+    "wear",
+    "износ",
+)
 _VALID_MATCH_METHODS: frozenset[str] = frozenset({"exact", "normalized", "token_fuzzy", "manual"})
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
 _CYRILLIC_SLUG_MAP: dict[str, str] = {
@@ -133,10 +158,28 @@ class _StagedBatch:
     technologist_note: str | None
     mass_sum_pct: Decimal | None
     mass_balance_error: bool
+    mass_normalized: bool
     cost_per_ton_rub: Decimal | None
     ingredients: list[_StagedIngredient] = field(default_factory=list)
     process_params: list[_StagedProcessParam] = field(default_factory=list)
     properties: list[_StagedProperty] = field(default_factory=list)
+
+
+def _infer_auto_target_direction(property_name: str) -> str:
+    lowered = property_name.strip().lower()
+    if any(kw in lowered for kw in _MINIMIZE_TARGET_KEYWORDS):
+        return "minimize"
+    return "maximize"
+
+
+def _infer_unit_from_col(column_name: str, explicit_unit: Any) -> str | None:
+    if explicit_unit is not None and str(explicit_unit).strip():
+        return str(explicit_unit).strip()[:64]
+    if "," in column_name:
+        tail = column_name.rsplit(",", maxsplit=1)[1].strip()
+        if 0 < len(tail) <= 24:
+            return tail[:64]
+    return None
 
 
 async def run_etl_commit_pipeline(
@@ -192,6 +235,8 @@ async def run_etl_commit_pipeline(
     header_row_index = int(commit_payload.get("header_row_index", 0))
     import_detected_targets = bool(commit_payload.get("import_detected_targets", True))
     gt_multiplier = float(commit_payload.get("gt_multiplier", 1.0))
+    auto_create_missing_entities = bool(commit_payload.get("auto_create_missing_entities", True))
+    raw_auto_normalize = commit_payload.get("auto_normalize_shares_to_100")
 
     raw_epsilon = commit_payload.get("mass_balance_epsilon")
     epsilon = (
@@ -300,6 +345,12 @@ async def run_etl_commit_pipeline(
     }
 
     # 3. Parse user-confirmed column mapping
+    auto_normalize_shares_to_100 = (
+        len(ingredients_list) == 0 if raw_auto_normalize is None else bool(raw_auto_normalize)
+    )
+    auto_created_ingredients: list[str] = []
+    auto_created_targets: list[str] = []
+
     column_mapping: list[dict[str, Any]] = [
         dict(entry) for entry in commit_payload.get("column_mapping", [])
     ]
@@ -345,14 +396,19 @@ async def run_etl_commit_pipeline(
                     match_method = "normalized"
                     confidence = 0.95
                 else:
+                    if not auto_create_missing_entities:
+                        raise ValueError(
+                            f"Ingredient column '{col_name}' has no matching catalog ingredient "
+                            "and auto_create_missing_entities is disabled."
+                        )
                     slug_code = _slugify_canonical_code(col_name, existing_codes, max_len=64)
                     ing = Ingredient(
                         tenant_id=tenant_id,
                         project_id=project_id,
                         canonical_code=slug_code,
                         canonical_name=col_name[:255],
-                        category=None,
-                        price_rub_per_kg=Decimal("0.00"),
+                        category="Автосоздано (уточнить цену)",
+                        price_rub_per_kg=_DEFAULT_AUTO_INGREDIENT_PRICE,
                         min_pct=Decimal("0.000"),
                         max_pct=Decimal("100.000"),
                         is_import_replaced=False,
@@ -362,7 +418,8 @@ async def run_etl_commit_pipeline(
 
                     existing_codes.add(slug_code)
                     ingredients_by_id[ing.id] = ing
-                    prices_by_code[ing.canonical_code] = 0.0
+                    prices_by_code[ing.canonical_code] = float(_DEFAULT_AUTO_INGREDIENT_PRICE)
+                    auto_created_ingredients.append(slug_code)
                     if col_norm:
                         ingredients_by_norm[col_norm] = ing
                     code_norm = normalize_synonym_text(slug_code)
@@ -403,7 +460,26 @@ async def run_etl_commit_pipeline(
                 proc_defs_by_name[col_name] = proc_def
             process_param_mappings.append((col_name, proc_def))
         elif role == "target_property":
-            matched_spec = targets_by_norm.get(normalize_synonym_text(col_name))
+            col_norm = normalize_synonym_text(col_name)
+            matched_spec = targets_by_norm.get(col_norm)
+            if matched_spec is None and auto_create_missing_entities:
+                inferred_dir = _infer_auto_target_direction(col_name)
+                inferred_unit = _infer_unit_from_col(col_name, item.get("unit"))
+                matched_spec = TargetSpec(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    property_name=col_name[:255],
+                    unit=inferred_unit,
+                    min_limit=None,
+                    max_limit=None,
+                    direction=inferred_dir,
+                    is_cost_target=False,
+                )
+                session.add(matched_spec)
+                await session.flush()
+                existing_targets.append(matched_spec)
+                targets_by_norm[col_norm] = matched_spec
+                auto_created_targets.append(matched_spec.property_name)
             property_mappings.append((col_name, matched_spec))
 
     await session.flush()
@@ -437,9 +513,10 @@ async def run_etl_commit_pipeline(
             )
         )
 
-    # 6. First pass: parse rows, compute mass balance, bounds, and cost
+    # 6. First pass: parse rows, compute mass balance, optional 100% normalization, bounds, cost
     staged_batches: list[_StagedBatch] = []
     missing_counts: dict[str, int] = {}
+    normalization_scale_factors: list[float] = []
     tracked_columns = (
         [col for col, _, _, _ in ingredient_mappings]
         + [col for col, _ in process_param_mappings]
@@ -462,40 +539,75 @@ async def run_etl_commit_pipeline(
             note = None
 
         staged_ings: list[_StagedIngredient] = []
+        raw_unclipped_by_pos: dict[int, Decimal] = {}
         raw_shares_by_id: dict[UUID, Decimal] = {}
         shares_by_code: dict[str, float] = {}
 
-        for col_name, ing, _, _ in ingredient_mappings:
+        for ing_pos, (col_name, ing, _, _) in enumerate(ingredient_mappings):
             parsed_num = parse_numeric_value(row.get(col_name), gt_multiplier=gt_multiplier)
             if parsed_num.is_missing or parsed_num.value is None:
                 missing_counts[col_name] += 1
-                share_dec = Decimal("0.0000")
+                unclipped_dec = Decimal("0.0000")
             else:
-                share_dec = Decimal(str(max(0.0, parsed_num.value))).quantize(
+                unclipped_dec = Decimal(str(max(0.0, parsed_num.value))).quantize(
                     _FOUR_DP, rounding=ROUND_HALF_UP
                 )
 
-            raw_shares_by_id[ing.id] = raw_shares_by_id.get(ing.id, Decimal("0")) + share_dec
+            raw_unclipped_by_pos[ing_pos] = unclipped_dec
+            stored_raw_dec = min(unclipped_dec, _MAX_RAW_SHARE_DECIMAL)
+            raw_shares_by_id[ing.id] = raw_shares_by_id.get(ing.id, Decimal("0")) + unclipped_dec
             shares_by_code[ing.canonical_code] = (
-                shares_by_code.get(ing.canonical_code, 0.0) + float(share_dec)
+                shares_by_code.get(ing.canonical_code, 0.0) + float(unclipped_dec)
             )
-            oob = check_ingredient_bounds(share_dec, ing.min_pct, ing.max_pct)
+            oob = check_ingredient_bounds(stored_raw_dec, ing.min_pct, ing.max_pct)
             staged_ings.append(
                 _StagedIngredient(
                     ingredient_id=ing.id,
                     canonical_code=ing.canonical_code,
                     raw_column_name=col_name,
-                    raw_share_pct=share_dec,
-                    effective_share_pct=share_dec,
+                    raw_share_pct=stored_raw_dec,
+                    effective_share_pct=stored_raw_dec,
                     out_of_bounds_flag=oob,
                 )
             )
 
+        mass_normalized = False
         if raw_shares_by_id:
-            mass_sum_pct, mass_balance_error = check_mass_balance(
-                raw_shares_by_id, epsilon=epsilon
-            )
-            cost_per_ton = calculate_batch_cost(shares_by_code, prices_by_code)
+            raw_total = sum(raw_unclipped_by_pos.values(), Decimal("0"))
+            if (
+                auto_normalize_shares_to_100
+                and raw_total > Decimal("0")
+                and abs(raw_total - Decimal("100")) > _FOUR_DP
+            ):
+                norm_by_pos = normalize_shares_to_100(raw_unclipped_by_pos)
+                normalization_scale_factors.append(float(Decimal("100") / raw_total))
+                shares_by_code = {}
+                eff_by_id: dict[UUID, Decimal] = {}
+                for ing_pos, staged_ing in enumerate(staged_ings):
+                    eff_val = norm_by_pos[ing_pos]
+                    staged_ing.effective_share_pct = eff_val
+                    cat_ing = ingredients_by_id[staged_ing.ingredient_id]
+                    staged_ing.out_of_bounds_flag = check_ingredient_bounds(
+                        eff_val, cat_ing.min_pct, cat_ing.max_pct
+                    )
+                    eff_by_id[staged_ing.ingredient_id] = (
+                        eff_by_id.get(staged_ing.ingredient_id, Decimal("0")) + eff_val
+                    )
+                    shares_by_code[staged_ing.canonical_code] = (
+                        shares_by_code.get(staged_ing.canonical_code, 0.0) + float(eff_val)
+                    )
+                mass_sum_pct, mass_balance_error = check_mass_balance(
+                    eff_by_id, epsilon=epsilon
+                )
+                mass_normalized = True
+                cost_per_ton = calculate_batch_cost(shares_by_code, prices_by_code)
+            else:
+                mass_sum_pct, mass_balance_error = check_mass_balance(
+                    raw_shares_by_id, epsilon=epsilon
+                )
+                if mass_sum_pct > _MAX_RAW_SHARE_DECIMAL:
+                    mass_sum_pct = _MAX_RAW_SHARE_DECIMAL
+                cost_per_ton = calculate_batch_cost(shares_by_code, prices_by_code)
         else:
             mass_sum_pct = None
             mass_balance_error = False
@@ -534,6 +646,7 @@ async def run_etl_commit_pipeline(
                 technologist_note=note,
                 mass_sum_pct=mass_sum_pct,
                 mass_balance_error=mass_balance_error,
+                mass_normalized=mass_normalized,
                 cost_per_ton_rub=cost_per_ton,
                 ingredients=staged_ings,
                 process_params=staged_proc_params,
@@ -610,7 +723,7 @@ async def run_etl_commit_pipeline(
             experiment_date=staged.experiment_date,
             mass_sum_pct=staged.mass_sum_pct,
             mass_balance_error=staged.mass_balance_error,
-            mass_normalized=False,
+            mass_normalized=staged.mass_normalized,
             outlier_suspect=batch_is_outlier,
             outlier_details_json={"items": outlier_details} if outlier_details else None,
             passed_spec=passed_spec,
@@ -677,6 +790,24 @@ async def run_etl_commit_pipeline(
         "censored_value_count": censored_value_count,
         "excluded_from_training_count": 0,
         "missing_ratio_by_column": missing_ratio_by_column,
+        "auto_created_ingredients": auto_created_ingredients,
+        "auto_created_targets": auto_created_targets,
+        "normalized_batch_count": len(normalization_scale_factors),
+        "normalization_scale_factor_median": (
+            round(float(statistics.median(normalization_scale_factors)), 6)
+            if normalization_scale_factors
+            else None
+        ),
+        "normalization_scale_factor_min": (
+            round(float(min(normalization_scale_factors)), 6)
+            if normalization_scale_factors
+            else None
+        ),
+        "normalization_scale_factor_max": (
+            round(float(max(normalization_scale_factors)), 6)
+            if normalization_scale_factors
+            else None
+        ),
     }
 
     upload.selected_sheet = parsed_table.selected_sheet

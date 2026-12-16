@@ -114,6 +114,10 @@ async def _execute_retrotest(
                         "alpha": result_dict["alpha"],
                         "model_version": result_dict["model_version"],
                         "actual_engine": response.actual_engine,
+                        "split_strategy_applied": response.split_strategy_applied,
+                        "n_unique_formulations": response.n_unique_formulations,
+                        "duplicate_formulation_rows": response.duplicate_formulation_rows,
+                        "overlap_formulations_pct": response.overlap_formulations_pct,
                         "metrics": result_dict["metrics"],
                         "ood_summary": result_dict["ood_summary"],
                     }

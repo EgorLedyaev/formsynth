@@ -312,7 +312,7 @@ class CustomMolecularQsarPredictor:
                 cv=min(mapie_cv, int(train_idx.shape[0])),
                 random_state=random_seed + fold_idx,
             )
-            cv_conformal.fit(x_all[train_idx], y_all[train_idx])
+            cv_conformal.fit(x_all[train_idx], y_all[train_idx], groups=groups[train_idx])
             y_hat_f, y_low_f, y_high_f = cv_conformal.predict_interval(x_all[test_idx])
             oof_hat[test_idx] = y_hat_f
             oof_low[test_idx] = y_low_f
@@ -334,7 +334,7 @@ class CustomMolecularQsarPredictor:
             cv=min(mapie_cv, n_samples),
             random_state=random_seed,
         )
-        final_conformal.fit(x_all, y_all)
+        final_conformal.fit(x_all, y_all, groups=groups)
         native_model = _NativeEsolConformalModel.from_mapie_conformal(final_conformal)
 
         resolved_model_id = (

@@ -30,6 +30,7 @@ from ml_core.formulation.descriptors import (
 from ml_core.formulation.ensemble import build_formulation_pipeline
 from ml_core.formulation.ood import LedoitWolfKnnOODDetector
 from ml_core.formulation.physics import is_non_negative_physical_property
+from ml_core.formulation.retrotest import compute_formulation_groups
 from ml_core.schemas.common import OODStatus
 from ml_core.schemas.formulation import (
     ForbiddenPairSchema,
@@ -173,6 +174,9 @@ def fit_what_if_model(
 
         x_valid = x_hist[valid_rows]
         y_valid = np.asarray(valid_vals, dtype=np.float64)
+        groups_valid = compute_formulation_groups(
+            x_hist_base[valid_rows][:, : len(ingredient_codes)], decimals=4
+        )
         n_valid = len(valid_rows)
         inner_cv = 3 if n_valid >= 1200 else max(2, min(5, n_valid))
         pipe = build_formulation_pipeline(
@@ -197,7 +201,7 @@ def fit_what_if_model(
             random_state=random_seed + target_idx,
             lower_bound=lower_bound,
         )
-        conformal.fit(x_valid, y_valid)
+        conformal.fit(x_valid, y_valid, groups=groups_valid)
         predictors[spec.property_name] = conformal
         fitted_targets.append(spec)
 

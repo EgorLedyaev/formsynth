@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiClient } from "../api/client";
 import type {
   ColumnMappingItem,
   ColumnRole,
   IngredientOut,
   ProjectOut,
+  TargetSpecOut,
   UploadPreviewOut,
 } from "../api/types";
 import { useBodyScrollLock, useEscapeKey } from "./useEscapeKey";
@@ -13,6 +14,7 @@ interface EtlImportDrawerProps {
   open: boolean;
   project: ProjectOut;
   ingredients: IngredientOut[];
+  existingTargets?: TargetSpecOut[];
   onClose: () => void;
   onImported: () => Promise<void>;
   onJobsUpdated: () => Promise<void>;
@@ -43,10 +45,56 @@ function waitMs(ms: number): Promise<void> {
   });
 }
 
+function isNumericLikeCell(raw: string | number | null | undefined): boolean {
+  if (raw === null || raw === undefined) {
+    return false;
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw);
+  }
+  const trimmed = raw
+    .trim()
+    .replace(/^[<>]=?\s*/, "")
+    .replace(/\s+/g, "")
+    .replace(",", ".")
+    .replace(/%$/, "");
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const num = Number(trimmed);
+  return Number.isFinite(num);
+}
+
+function isMostlyTextColumn(
+  colName: string,
+  previewRows: readonly Record<string, string | number | null>[],
+): boolean {
+  let nonEmpty = 0;
+  let numeric = 0;
+  for (const row of previewRows) {
+    const val = row[colName];
+    if (val === null || val === undefined) {
+      continue;
+    }
+    if (typeof val === "string" && val.trim().length === 0) {
+      continue;
+    }
+    nonEmpty += 1;
+    if (isNumericLikeCell(val)) {
+      numeric += 1;
+    }
+  }
+  if (nonEmpty === 0) {
+    return true;
+  }
+  return numeric / nonEmpty < 0.3;
+}
+
 export function EtlImportDrawer({
   open,
   project,
   ingredients,
+  existingTargets = [],
   onClose,
   onImported,
   onJobsUpdated,
@@ -57,6 +105,10 @@ export function EtlImportDrawer({
   const [headerRowIndex, setHeaderRowIndex] = useState<number>(0);
   const [mapping, setMapping] = useState<ColumnMappingItem[]>([]);
   const [importDetectedTargets, setImportDetectedTargets] = useState<boolean>(true);
+  const [autoCreateMissingEntities, setAutoCreateMissingEntities] = useState<boolean>(true);
+  const [autoNormalizeSharesTo100, setAutoNormalizeSharesTo100] = useState<boolean>(
+    ingredients.length === 0,
+  );
   const [uploading, setUploading] = useState<boolean>(false);
   const [refreshingPreview, setRefreshingPreview] = useState<boolean>(false);
   const [committing, setCommitting] = useState<boolean>(false);
@@ -76,8 +128,49 @@ export function EtlImportDrawer({
     if (!open) {
       setErrorMessage(null);
       setStatusNote(null);
+    } else {
+      setAutoCreateMissingEntities(true);
+      setAutoNormalizeSharesTo100(ingredients.length === 0);
     }
-  }, [open]);
+  }, [open, ingredients.length]);
+
+  const autoCreatePreview = useMemo(() => {
+    const existingTargetNorms = new Set<string>(
+      existingTargets.map((t) => t.property_name.trim().toLowerCase()),
+    );
+    if (preview && importDetectedTargets) {
+      for (const dt of preview.detected_targets) {
+        existingTargetNorms.add(dt.property_name.trim().toLowerCase());
+      }
+    }
+    const existingIngNorms = new Set<string>();
+    for (const ing of ingredients) {
+      existingIngNorms.add(ing.canonical_code.trim().toLowerCase());
+      existingIngNorms.add(ing.canonical_name.trim().toLowerCase());
+      for (const syn of ing.synonyms) {
+        existingIngNorms.add(syn.trim().toLowerCase());
+      }
+    }
+
+    let newIngredients = 0;
+    let newTargets = 0;
+    for (const item of mapping) {
+      const colLower = item.column_name.trim().toLowerCase();
+      if (
+        item.role === "ingredient" &&
+        !item.canonical_ingredient_id &&
+        !existingIngNorms.has(colLower)
+      ) {
+        newIngredients += 1;
+      } else if (
+        item.role === "target_property" &&
+        !existingTargetNorms.has(colLower)
+      ) {
+        newTargets += 1;
+      }
+    }
+    return { newIngredients, newTargets };
+  }, [mapping, ingredients, existingTargets, preview, importDetectedTargets]);
 
   if (!open) {
     return null;
@@ -89,6 +182,40 @@ export function EtlImportDrawer({
     setHeaderRowIndex(data.detected_header_row);
     setMapping(data.suggested_mapping);
     setImportDetectedTargets(data.detected_targets.length > 0);
+  }
+
+  function handleSkipTextAndUnrecognized(): void {
+    if (!preview) {
+      return;
+    }
+    setMapping((prev) =>
+      prev.map((item) => {
+        if (
+          item.role === "batch_code" ||
+          item.role === "experiment_date" ||
+          item.role === "note" ||
+          item.role === "ignore"
+        ) {
+          return item;
+        }
+        const isText = isMostlyTextColumn(item.column_name, preview.preview_rows);
+        const isUnlinkedUnknown =
+          item.role === "ingredient" &&
+          !item.canonical_ingredient_id &&
+          item.match_method === null &&
+          isText;
+        if (isText || isUnlinkedUnknown) {
+          return {
+            ...item,
+            role: "ignore",
+            canonical_ingredient_id: null,
+            canonical_code: null,
+            match_method: "manual",
+          };
+        }
+        return item;
+      }),
+    );
   }
 
   async function handleFileSelected(file: File | null): Promise<void> {
@@ -185,45 +312,14 @@ export function EtlImportDrawer({
     setCommitting(true);
 
     try {
-      const existingByCode = new Map<string, IngredientOut>();
-      for (const ing of ingredients) {
-        existingByCode.set(ing.canonical_code.toUpperCase(), ing);
-      }
-
-      const resolvedMapping: ColumnMappingItem[] = [];
-      for (const item of mapping) {
-        if (item.role === "ingredient" && !item.canonical_ingredient_id) {
-          const baseCode = slugifyCode(item.column_name);
-          let matched = existingByCode.get(baseCode) ?? null;
-          if (matched === null) {
-            matched = await apiClient.createIngredient(project.id, {
-              canonical_code: baseCode,
-              canonical_name: item.column_name.trim() || baseCode,
-              price_rub_per_kg: 100,
-              min_pct: 0,
-              max_pct: 100,
-              synonyms: [item.column_name.trim()],
-            });
-            existingByCode.set(matched.canonical_code.toUpperCase(), matched);
-          }
-          resolvedMapping.push({
-            ...item,
-            canonical_ingredient_id: matched.id,
-            canonical_code: matched.canonical_code,
-            match_method: item.match_method ?? "manual",
-            confidence: item.confidence ?? 1.0,
-          });
-        } else {
-          resolvedMapping.push(item);
-        }
-      }
-
       const accepted = await apiClient.commitUpload(project.id, preview.upload_id, {
         sheet_name: selectedSheet || null,
         header_row_index: headerRowIndex,
-        column_mapping: resolvedMapping,
+        column_mapping: mapping,
         import_detected_targets: importDetectedTargets,
         mass_balance_epsilon: project.mass_balance_epsilon,
+        auto_create_missing_entities: autoCreateMissingEntities,
+        auto_normalize_shares_to_100: autoNormalizeSharesTo100,
       });
 
       await onJobsUpdated();
@@ -394,6 +490,14 @@ export function EtlImportDrawer({
               <div className="inspector-section">
                 <div className="inspector-section-title">
                   <span>Сопоставление колонок ({mapping.length})</span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    disabled={committing}
+                    onClick={handleSkipTextAndUnrecognized}
+                  >
+                    Пропустить все текстовые/неопознанные
+                  </button>
                 </div>
                 <div className="surface">
                   <div className="table-scroll">
@@ -464,17 +568,51 @@ export function EtlImportDrawer({
                 </div>
               </div>
 
-              {preview.detected_targets.length > 0 && (
+              <div className="stack-sm">
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
-                    checked={importDetectedTargets}
+                    checked={autoCreateMissingEntities}
                     disabled={committing}
-                    onChange={(e) => setImportDetectedTargets(e.target.checked)}
+                    onChange={(e) => setAutoCreateMissingEntities(e.target.checked)}
                   />
-                  Импортировать найденные допуски ГОСТ/ТУ ({preview.detected_targets.length} шт.)
+                  Автоматически создать недостающее сырьё (100 ₽/кг) и целевые показатели
                 </label>
-              )}
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={autoNormalizeSharesTo100}
+                    disabled={committing}
+                    onChange={(e) => setAutoNormalizeSharesTo100(e.target.checked)}
+                  />
+                  Нормализовать положительные доли компонентов к 100% (для г, кг/т, ppb)
+                </label>
+
+                {autoCreateMissingEntities &&
+                  (autoCreatePreview.newIngredients > 0 ||
+                    autoCreatePreview.newTargets > 0) && (
+                    <div className="banner" role="status">
+                      <span>
+                        Будет создано автоматически: сырья —{" "}
+                        <strong>{autoCreatePreview.newIngredients}</strong>, целевых
+                        показателей — <strong>{autoCreatePreview.newTargets}</strong>.
+                      </span>
+                    </div>
+                  )}
+
+                {preview.detected_targets.length > 0 && (
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={importDetectedTargets}
+                      disabled={committing}
+                      onChange={(e) => setImportDetectedTargets(e.target.checked)}
+                    />
+                    Импортировать найденные допуски ГОСТ/ТУ ({preview.detected_targets.length} шт.)
+                  </label>
+                )}
+              </div>
 
               {preview.preview_rows.length > 0 && (
                 <details className="surface">

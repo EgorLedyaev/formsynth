@@ -267,6 +267,8 @@ export interface UploadCommitRequest {
   import_detected_targets: boolean;
   mass_balance_epsilon?: number;
   gt_multiplier?: number;
+  auto_create_missing_entities?: boolean;
+  auto_normalize_shares_to_100?: boolean;
 }
 
 export interface UploadCommitResponse {
@@ -448,6 +450,10 @@ export interface RetrotestRunSummaryOut {
   target_names: string[];
   metrics: RetrotestMetricOut[];
   error_message: string | null;
+  split_strategy_applied?: string | null;
+  n_unique_formulations?: number | null;
+  duplicate_formulation_rows?: number | null;
+  overlap_formulations_pct?: number | null;
   created_at: string;
   updated_at: string;
 }
